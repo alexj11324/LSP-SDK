@@ -203,6 +203,9 @@ class ShotTests(unittest.TestCase):
 
     def test_named_releases_hold_water_actor_and_opening_frames(self):
         cap, inputs = shot("change-setting")
+        cap = cap.model_copy(
+            update={"program": cap.program.model_copy(update={"clean": None})}
+        )
         req = Request.model_validate_json(
             json.dumps(
                 {

@@ -1,7 +1,7 @@
 {
   "schema_id": "lsp.capability/v1",
   "id": "change-setting",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "sdk": "0.1.0",
   "model": {
     "id": "MiniMaxAI/MiniMax-H3",
@@ -20,7 +20,8 @@
       "frame": 17,
       "ramp": 24,
       "before": 0.0
-    }
+    },
+    "clean": true
   },
   "validation": "pending",
   "cues": [

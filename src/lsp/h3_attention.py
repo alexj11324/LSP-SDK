@@ -45,14 +45,19 @@ def steer_request(pipe, request):
                     **options,
                 )
             else:
-                ctx = temporal_attention(pipe, **options)
+                ctx = temporal_attention(
+                    pipe, history=getattr(selection, "history", None) or 1, **options
+                )
             events = active.enter_context(ctx)
         yield events
 
 
-def temporal_attention(pipe, *, layers, start, stop, mask, bias):
-    """Boost selected later video queries toward selected first-frame keys in [start, stop)."""
-    return _attention(pipe, layers, start, stop, mask, bias, None)
+def temporal_attention(pipe, *, layers, start, stop, mask, bias, history=1):
+    """Guide later queries toward masked keys in the first history latent frames.
+
+    With FL2VA keyframes, only history=1 is supported and uses the first anchor.
+    """
+    return _attention(pipe, layers, start, stop, mask, bias, None, history)
 
 
 def text_attention(pipe, *, prompt, phrase, layers, start, stop, mask, bias):
@@ -85,7 +90,7 @@ def _phrase_tokens(tokenizer, prompt, phrase):
 
 
 @contextmanager
-def _attention(pipe, layers, start, stop, mask, bias, text):
+def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
     model, scheduler = pipe.transformer, pipe.scheduler
     if (
         type(model) is not MiniMaxH3Transformer3DModel
@@ -120,10 +125,17 @@ def _attention(pipe, layers, start, stop, mask, bias, text):
         raise ValueError("expected a nonempty boolean THW mask up to 37296 tokens")
 
     if text is None:
-        if not mask[0].any() or not mask[1:].any():
+        if type(history) is not int or not 1 <= history <= 36 or history >= len(mask):
+            raise ValueError(
+                "history must select 1 to 36 latent frames and leave a target"
+            )
+        reference_mask, target_mask = mask[:history], mask[history:]
+        if not reference_mask.any() or not target_mask.any():
             raise ValueError("temporal attention needs reference and target tokens")
-        keys = mask[0].flatten().nonzero(as_tuple=True)[0]
-        queries = mask[1:].flatten().nonzero(as_tuple=True)[0] + mask[0].numel()
+        keys = reference_mask.flatten().nonzero(as_tuple=True)[0]
+        queries = (
+            target_mask.flatten().nonzero(as_tuple=True)[0] + reference_mask.numel()
+        )
     else:
         prompt_ids, keys = _phrase_tokens(pipe.tokenizer, *text)
         queries = mask.flatten().nonzero(as_tuple=True)[0]
@@ -151,6 +163,10 @@ def _attention(pipe, layers, start, stop, mask, bias, text):
         # FL2VA packs text, keyframes, audio, then the generated video.
         frame_size = mask[0].numel()
         count = len(video) - mask.numel()
+        if count > 0 and history != 1:
+            raise ValueError(
+                "multi-frame history requires video without keyframe conditions"
+            )
         conditions, video = video[:count], video[count:]
         packed = torch.cat(
             (kwargs["text_indices"], conditions, kwargs["audio_indices"], video)
@@ -176,11 +192,23 @@ def _attention(pipe, layers, start, stop, mask, bias, text):
             scheduler.timesteps is None
             or stop > len(scheduler.timesteps)
             or step >= len(scheduler.timesteps)
-            or not torch.equal(times, scheduler.timesteps[step].expand_as(times))
         ):
             raise ValueError("unexpected MiniMax-H3 video timestep or interval")
+        expected_time = scheduler.timesteps[step].expand_as(times)
+        locked = getattr(pipe, "_lsp_clean_rows", None)
+        if locked is not None:
+            expected_time = torch.where(
+                locked, expected_time.clamp_min(pipe.keyframe_noise_aug), expected_time
+            )
+        if not torch.equal(times, expected_time):
+            raise ValueError("unexpected MiniMax-H3 video timestep or interval")
         if start <= step < stop:
-            rows = video[queries.to(video.device)]
+            selected_rows = queries.to(video.device)
+            if locked is not None:
+                selected_rows = selected_rows[~locked[selected_rows]]
+                if not selected_rows.numel():
+                    raise ValueError("attention selects only locked H3 patches")
+            rows = video[selected_rows]
             scores = model.context_embedder.weight.new_zeros(
                 (1, length), device=video.device
             )

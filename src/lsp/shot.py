@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,39 +56,56 @@ def read_clip(directory, size=None):
         path = path / "video.mp4"
     else:
         report = {"sha256": digests["source_sha256"], "sample_sha256": None}
-    # A nominal 24 fps stream may still be variable-rate. Reject dropped or
-    # duplicated frames before applying any pixel-indexed guides.
-    stream = imageio_ffmpeg.read_frames(
-        str(path),
-        output_params=[
-            "-map",
-            "0:v:0",
-            "-fps_mode",
-            "passthrough",
-            "-vf",
-            r"select=lte(abs(t-start_t-n/24)\,0.001)",
-            "-frames:v",
-            str(model.frames + 1),
+    # Inspect decoded timestamps, not packet order or the container's average
+    # frame rate. One extra frame is enough to reject an oversized source.
+    command = [
+        imageio_ffmpeg.get_ffmpeg_exe(),
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-xerror",
+        "-i",
+        str(path.resolve()),
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        str(model.frames + 1),
+        "-fps_mode",
+        "passthrough",
+    ]
+    info = subprocess.check_output(
+        command
+        + [
+            "-c:v",
+            "wrapped_avframe",
+            "-enc_time_base",
+            "1:24000",
+            "-f",
+            "framecrc",
+            "pipe:1",
         ],
+        text=True,
+    ).splitlines()
+    dimensions = next(
+        (line.split(": ")[1] for line in info if line.startswith("#dimensions 0: ")), ""
     )
-    try:
-        info = next(stream)
-        model.grid_shape(info["size"])
-        if (
-            (source and source.size != info["size"])
-            or (size and size != info["size"])
-            or abs(info["fps"] - 24) > 0.01
-        ):
-            raise ValueError(
-                "expected aligned 24 fps H3 footage at the requested resolution"
-            )
-        if imageio_ffmpeg.count_frames_and_secs(str(path))[0] != model.frames:
-            raise ValueError("wrong source frame count")
-        frames = [Image.frombytes("RGB", info["size"], data) for data in stream]
-        if len(frames) != model.frames:
-            raise ValueError("expected 124 frames at constant 24 fps")
-    finally:
-        stream.close()
+    canvas = tuple(map(int, dimensions.split("x")))
+    model.grid_shape(canvas)
+    if (source and source.size != canvas) or (size and size != canvas):
+        raise ValueError("source resolution does not match the requested H3 canvas")
+    pts = [int(line.split(",")[2]) for line in info if not line.startswith("#")]
+    if len(pts) != model.frames or any(
+        abs(t - pts[0] - i * 1000) > 24 for i, t in enumerate(pts)
+    ):
+        raise ValueError("expected 124 frames at constant 24 fps")
+    rgb = command + ["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+    with subprocess.Popen(rgb, stdout=subprocess.PIPE) as process:
+        length = canvas[0] * canvas[1] * 3
+        frames = [
+            Image.frombytes("RGB", canvas, process.stdout.read(length)) for _ in pts
+        ]
+        if process.stdout.read(1) or process.wait():
+            raise ValueError("inconsistent decoded frame count")
     return source, frames, report
 
 
@@ -150,7 +168,11 @@ def _guided(runtime, req, source, release):
     )
     result = runtime.execute(
         req.model_copy(update={"capability": inner, "inputs": inputs}),
-        hook=source.guide(release, seed=req.seed),
+        hook=source.guide(
+            release,
+            seed=req.seed,
+            clean=bool(cap.program.clean or cap.program.op == "continue"),
+        ),
         capture=True,
     )
     reference = source.grid.to(result.sample.grid.dtype)
@@ -162,6 +184,7 @@ def _guided(runtime, req, source, release):
         "editable": int((~locked).sum()),
         "total": locked.numel(),
         "locked_unchanged": True,
+        "stage": "after denoising, before optional return refinement and seam correction",
     }
     result.release = release
     return result
@@ -179,9 +202,10 @@ def _offsets(req):
     return offsets
 
 
-def _camera(req, source, original, foreground, depth, vae, offsets):
+def _camera(req, source, original, foreground, depth, vae, offsets, capture):
     model = req.capability.model
     release = None
+    camera = {"offsets": offsets.tolist()}
     if req.capability.program.op == "reframe-fast":
         grid = reframe(source.grid.cuda(), foreground, depth, offsets)
         if torch.equal(grid.cpu(), source.grid):
@@ -198,7 +222,7 @@ def _camera(req, source, original, foreground, depth, vae, offsets):
         for _, matte in layers:
             combined = torch.maximum(combined, matte)
         exposure = None
-        if req.capability.program.repair is not None:
+        if req.capability.program.repair is not None or capture:
             exposure = torch.zeros((2, *foreground.shape), dtype=torch.bool)
         edited = encode(
             vae,
@@ -221,9 +245,14 @@ def _camera(req, source, original, foreground, depth, vae, offsets):
                 & ~subject_mask(fixed.float())
                 & ~subject_mask(foreground)
             )
-            release = allowed.float() * req.capability.program.repair
+            camera["disocclusion"] = {
+                "cells": int(allowed.sum()),
+                "total": allowed.numel(),
+            }
+            if req.capability.program.repair is not None:
+                release = allowed.float() * req.capability.program.repair
         method = "H3 encoder.conv_in camera with temporal background recovery"
-    return edited, {"edit": method, "offsets": offsets.tolist()}, release
+    return edited, {**camera, "edit": method}, release
 
 
 def _boxes(tracks, size):
@@ -242,12 +271,73 @@ def _heal(frames, edited, foreground):
         edited[span] = [Image.fromarray(f) for f in pixels]
 
 
+def _extend(runtime, request, source, frames):
+    """Condition the next shot on a complete causal window of the previous one."""
+    program = request.capability.program
+    end = program.after_frames or len(frames)
+    start = end - program.overlap
+    index = start // 17 * 5
+    count = program.context_slices
+    audit = {}
+    if source is None or start % 17:
+        # Re-encode only when the chosen cut and the original temporal grid disagree.
+        vae = load_vae()
+        components = SimpleNamespace(components={"vae": vae})
+        before = weights(components)
+        clip = frames[start:end] + [frames[end - 1]] * (len(frames) - program.overlap)
+        source = encode(vae, request.capability.model, clip)
+        if before != weights(components):
+            raise RuntimeError("VAE weights changed")
+        audit["encoder"] = {"weights_before": before, "weights_after": before}
+        del vae, components
+        index = 0
+    grid = torch.zeros_like(source.grid)
+    grid[:, :, :count] = source.grid[:, :, index : index + count]
+    release = torch.ones(grid.shape[2:])
+    release[:count] = 0
+    result = _guided(runtime, request, Sample(source.model, grid), release)
+    result.sequence = frames[:end] + result.frames[program.overlap :]
+    result.metrics.update(
+        edit="clean temporal continuation",
+        context_frames=program.overlap,
+        context_slices=count,
+        source_cut=end,
+        **audit,
+    )
+    return result
+
+
 def edit(runtime, request, directory, *, capture):
     start = time.monotonic()
     cap, inputs = request.capability, request.inputs
+    continuing = cap.program.op == "continue"
     setting = cap.program.op == "change-setting"
-    offsets = None if setting else _offsets(request)
+    offsets = None if setting or continuing else _offsets(request)
     source, frames, report = read_clip(directory, inputs.size)
+    if continuing:
+        result = _extend(runtime, request, source, frames)
+    else:
+        result = _tracked(runtime, request, source, frames, offsets, capture)
+    result.metrics.update(
+        request=request.model_dump(mode="json"),
+        capability_digest=cap.digest,
+        custom_hook=False,
+        source_sha256=report["sha256"],
+        source_sample_sha256=report["sample_sha256"],
+        fps=24,
+        generator="MiniMax H3",
+        seconds=time.monotonic() - start,
+        device=torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
+    )
+    if not capture:
+        result.sample = None
+        result.release = None
+    return result
+
+
+def _tracked(runtime, request, source, frames, offsets, capture):
+    cap, inputs = request.capability, request.inputs
+    setting = cap.program.op == "change-setting"
     scale = (*inputs.size, *inputs.size)
     box = np.asarray(inputs.target_region) * scale
     protect = _boxes(inputs.protect, inputs.size)
@@ -262,7 +352,7 @@ def edit(runtime, request, directory, *, capture):
             source = encode(vae, cap.model, frames)
         if not setting:
             source, camera, release = _camera(
-                request, source, frames, foreground, depth, vae, offsets
+                request, source, frames, foreground, depth, vae, offsets, capture
             )
             repair = release is not None and bool(release.any())
             if not repair:
@@ -305,19 +395,10 @@ def edit(runtime, request, directory, *, capture):
         result.metrics["return_refinement"] = info
     _heal(frames, result.frames, foreground)
     result.metrics.update(
-        request=request.model_dump(mode="json"),
-        capability_digest=cap.digest,
-        custom_hook=False,
-        source_sha256=report["sha256"],
-        source_sample_sha256=report["sample_sha256"],
         segmentation=SAM2_REVISION,
         depth=DEPTH_REVISION,
-        fps=24,
-        generator="MiniMax H3",
         rgb_seam_width=16,
         sample_stage="before RGB seam correction",
-        seconds=time.monotonic() - start,
-        device=torch.cuda.get_device_name(),
     )
     if capture:
         result.guides = tuple(
@@ -328,7 +409,4 @@ def edit(runtime, request, directory, *, capture):
             )
             for i in (0, len(frames) // 2, len(frames) - 1)
         )
-    else:
-        result.sample = None
-        result.release = None
     return result
