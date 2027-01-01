@@ -4,6 +4,59 @@ Use `lsp.repair` on one static or motion-aligned shot at a time. It takes local
 tensors or NumPy arrays for evidence and requires PyTorch. No tracker, model
 download or generation runs during inspection.
 
+## Automatically repair H3 background flicker
+
+Use a trusted, time- and view-aligned reference for the same 124-frame shot.
+Pass RGB PIL frames or a CPU uint8 THWC array. Protect any intentional edits or
+unreliable reference areas. Split at cuts and check alignment before calling.
+The SDK cannot infer whether an unmarked, one-frame flash was intentional.
+
+```python
+from lsp.repair import auto_repair
+from lsp.scene import decode
+
+sample, report = auto_repair(
+    vae, sample, reference_frames,
+    subject=observed, expected=planned, source=original,
+    occluder=foreground, protect=locked,
+)
+frames = decode(vae, sample)
+```
+
+All masks are optional. Use the same silhouettes and translation `path` as
+in the inspection API below. `protect` must be boolean THW. An `occluder` on
+its own protects the foreground. The original silhouette requires a target
+or observed subject. When supplying `source`, use the original clip as the
+reference so `ghost` measures resemblance to the source. Shape, occlusion,
+disocclusion and ghost evidence is reported for review only. The original
+clip cannot show the background hidden behind a moved object.
+
+The first full decode identifies isolated spikes. A candidate must differ
+from its reference by at least `threshold` (default 0.12) in one channel.
+Both decoded neighbors must match that reference within half the threshold
+in every channel. The union of all masks excludes sites in any of the three
+frames and vetoes whole H3 cells in the loss and latent update.
+
+[`refine_region`](refine.md) fits the remaining sites through the frozen
+float32 decoder. Only selected latent cells can change. `iterations` defaults
+to 2 and accepts 1–8. `max_delta` defaults to 0.04 and accepts (0, 1]. A
+second full decode verifies a proposed change. On the initial selection,
+both reference MSE and MSE to the mean of the decoded neighbors must strictly
+decrease. Whole-clip reference MSE cannot increase. New confirmed spikes or
+any RGB8 change under a locked mask reject the candidate. A failed check or
+an empty selection returns the original sample unchanged.
+No RGB is repaired, pasted back or encoded in this loop.
+
+The JSON-compatible report includes `applied`, `reason`, intervention
+`stage`, mask and reference hashes, editable cell count, actual iteration
+count and maximum accepted change. `before` and `after` contain detection
+counts, `confirmed` sites and normalized `clip_mse`. The fixed-site
+`before_mse`, `after_mse` and corresponding flicker errors are null without
+a writable target. `candidate` records the attempted full decode, including
+when rejected. A smaller error can leave some spikes above the threshold.
+Review the final decode before delivery. The offline tests use a tiny,
+randomly initialized H3 and establish no production quality or memory budget.
+
 ## Inspect a draft
 
 `detect_artifacts(rgb, ...)` accepts THWC RGB in uint8 or floating [0, 1].

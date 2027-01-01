@@ -1,10 +1,12 @@
 """Inspect pixel evidence, then repair selected aligned features or H3 cells."""
 
+import hashlib
+
 import torch
 
 from .camera import subject_mask
 from .motion import track_centroids
-from .ops import center, checked
+from .ops import center, checked, frame_end
 from .transport import FeatureTransport, _translate
 
 
@@ -61,6 +63,25 @@ def _project(source, path):
     return expected
 
 
+def _evidence(shape, device, subject, expected, source, path, occluder, threshold):
+    if type(threshold) not in (int, float) or not 0 < threshold <= 1:
+        raise ValueError("expected threshold in (0, 1]")
+
+    def matte(value):
+        return None if value is None else _mask(value, shape, device=device, matte=True)
+
+    subject, expected, source, occluder = map(
+        matte, (subject, expected, source, occluder)
+    )
+    if path is not None:
+        if source is None or expected is not None:
+            raise ValueError("path needs source and replaces expected")
+        expected = _project(source, path)
+    if source is not None and expected is None and subject is None:
+        raise ValueError("source needs a target silhouette or path")
+    return subject, expected, source, occluder
+
+
 @torch.no_grad()
 def detect_artifacts(
     rgb,
@@ -80,28 +101,12 @@ def detect_artifacts(
     can predict expected for translations. Reference RGB is the original clip.
     """
     rgb = _rgb(rgb)
-    if type(threshold) not in (int, float) or not 0 < threshold <= 1:
-        raise ValueError("expected threshold in (0, 1]")
     shape = rgb.shape[:3]
-
-    def matte(value):
-        return (
-            None
-            if value is None
-            else _mask(value, shape, device=rgb.device, matte=True)
-        )
-
-    subject, expected, source, occluder = map(
-        matte, (subject, expected, source, occluder)
+    subject, expected, source, occluder = _evidence(
+        shape, rgb.device, subject, expected, source, path, occluder, threshold
     )
-    if path is not None:
-        if source is None or expected is not None:
-            raise ValueError("path needs source and replaces expected")
-        expected = _project(source, path)
     if occluder is not None and subject is None:
         raise ValueError("occlusion checks require an observed subject")
-    if source is not None and expected is None and subject is None:
-        raise ValueError("source needs a target silhouette or path")
     if reference is not None:
         reference = _rgb(reference)
         if (
@@ -110,10 +115,13 @@ def detect_artifacts(
             or source is None
         ):
             raise ValueError("expected aligned reference RGB and source silhouette")
+    return _issues(rgb, subject, expected, source, reference, occluder, threshold)
 
-    flicker = torch.zeros(shape, device=rgb.device, dtype=torch.bool)
+
+def _issues(rgb, subject, expected, source, reference, occluder, threshold):
+    flicker = torch.zeros(rgb.shape[:3], device=rgb.device, dtype=torch.bool)
     issues = {"flicker": flicker}
-    if occluder is not None:
+    if occluder is not None and subject is not None:
         issues["occlusion"] = subject & occluder
     if subject is not None and expected is not None:
         issues["shape"] = subject ^ expected
@@ -162,6 +170,173 @@ def repair_release(mask, *, protect=None, strength=1.0):
         locked = _mask(protect, mask.shape, device=mask.device)
         active &= ~subject_mask(locked.float())
     return active.float() * strength
+
+
+def _scores(rgb, reference, selected):
+    """Keep both objectives fixed to the initial sites, even if a spike moves."""
+    t, y, x = selected.nonzero(as_tuple=True)
+    now = rgb[t, y, x].float()
+    neighbors = (rgb[t - 1, y, x].float() + rgb[t + 1, y, x].float()) / 2
+    return tuple(
+        (now - target).square().mean(dtype=torch.float64).item() / 255**2
+        for target in (reference[t, y, x], neighbors)
+    )
+
+
+def auto_repair(
+    vae,
+    sample,
+    reference_frames,
+    *,
+    subject=None,
+    expected=None,
+    source=None,
+    path=None,
+    occluder=None,
+    protect=None,
+    threshold=0.12,
+    iterations=2,
+    max_delta=0.04,
+):
+    """Repair confirmed background flicker in an H3 sample with aligned RGB8 evidence.
+
+    All supplied silhouettes and protected pixels veto writes. A source silhouette
+    marks original content, so a matching ghost there is diagnostic only.
+    Return (sample, report), retaining the original on any failed acceptance check.
+    """
+    import numpy as np
+
+    from .contracts import MODELS
+    from .refine import _limits, refine_region
+    from .scene import Sample, decode
+
+    _limits(iterations, max_delta)
+    if (
+        not isinstance(sample, Sample)
+        or sample.model != MODELS["minimax-h3"]
+        or sample.grid.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+    ):
+        raise ValueError("expected a MiniMax H3 sample")
+    shape = (sample.model.frames, *sample.size[::-1])
+    frames = np.asarray(reference_frames)
+    if frames.dtype != np.uint8 or frames.shape != (*shape, 3):
+        raise ValueError("expected matching full RGB8 reference frames")
+    frames = np.ascontiguousarray(frames)
+    reference = torch.from_numpy(frames)
+    subject, expected, source, occluder = _evidence(
+        shape, "cpu", subject, expected, source, path, occluder, threshold
+    )
+    locked = torch.zeros(shape, dtype=torch.bool)
+    if protect is not None:
+        locked |= _mask(protect, shape, device="cpu")
+    for field in (subject, expected, source, occluder):
+        if field is not None:
+            locked |= field
+    locked_pixels = int(locked.count_nonzero())
+
+    def inspect(current):
+        rgb = torch.from_numpy(np.asarray(decode(vae, current)))
+        issues = _issues(rgb, subject, expected, source, reference, occluder, threshold)
+        counts = {key: int(mask.count_nonzero()) for key, mask in issues.items()}
+        confirmed = issues["flicker"]
+        # Trust a reference only where both observed neighbors corroborate it.
+        for t in range(1, len(rgb) - 1):
+            confirmed[t] &= ~(locked[t - 1] | locked[t] | locked[t + 1])
+            y, x = confirmed[t].nonzero(as_tuple=True)
+            delta = (
+                (rgb[t - 1 : t + 2, y, x].float() - reference[t, y, x]).abs().amax(-1)
+            )
+            confirmed[t, y, x] = (
+                (delta[1] >= threshold * 255)
+                & (delta[0] <= threshold * 255 / 2)
+                & (delta[2] <= threshold * 255 / 2)
+            )
+        counts["confirmed"] = int(confirmed.count_nonzero())
+        counts["clip_mse"] = sum(
+            (a.float() - b).square().sum(dtype=torch.float64).item()
+            for a, b in zip(rgb, reference)
+        ) / (rgb.numel() * 255**2)
+        return rgb, counts, confirmed
+
+    rgb, before, confirmed = inspect(sample)
+    report = {
+        "reference_sha256": hashlib.sha256(frames).hexdigest(),
+        "locked_sha256": hashlib.sha256(locked.numpy()).hexdigest(),
+        "locked_pixels": locked_pixels,
+        "threshold": threshold,
+        "max_delta": max_delta,
+        "before": before,
+        "after": before,
+        "before_mse": None,
+        "after_mse": None,
+        "before_flicker_mse": None,
+        "after_flicker_mse": None,
+        "selected_pixels": 0,
+        "editable_cells": 0,
+        "iterations": 0,
+        "max_abs_delta": 0.0,
+        "stage": None,
+        "applied": False,
+    }
+    if not before["confirmed"]:
+        return sample, dict(report, reason="no_confirmed_flicker")
+    editable = repair_release(
+        confirmed, protect=locked if locked_pixels else None
+    ).bool()
+    if not editable.any():
+        return sample, dict(report, reason="protected_cells")
+
+    # A locked cell must also veto its other pixels in the loss.
+    selected = confirmed.clone()
+    start = 0
+    for i, cells in enumerate(editable):
+        stop = frame_end(i) + 1
+        selected[start:stop] &= cells.repeat_interleave(16, 0).repeat_interleave(16, 1)
+        start = stop
+    mse, flicker = _scores(rgb, reference, selected)
+    candidate, fit = refine_region(
+        vae,
+        sample,
+        frames,
+        selected,
+        editable=editable,
+        iterations=iterations,
+        max_delta=max_delta,
+    )
+    report.update(
+        selected_pixels=int(selected.count_nonzero()),
+        selection_sha256=hashlib.sha256(selected.numpy()).hexdigest(),
+        editable_cells=int(editable.count_nonzero()),
+        iterations=fit["iterations"],
+        stage="h3_latent_decoder_feedback",
+        before_mse=mse,
+        after_mse=mse,
+        before_flicker_mse=flicker,
+        after_flicker_mse=flicker,
+    )
+    if not fit["applied"]:
+        return sample, dict(report, reason="no_improvement")
+
+    output, after, remaining = inspect(candidate)
+    error, residual = _scores(output, reference, selected)
+    report["candidate"] = dict(after, mse=error, flicker_mse=residual)
+    if locked_pixels and any(
+        ((a != b).any(-1) & mask).any() for a, b, mask in zip(rgb, output, locked)
+    ):
+        return sample, dict(report, reason="protected_output_changed")
+    if (remaining & ~confirmed).any():
+        return sample, dict(report, reason="new_flicker")
+    if error >= mse or residual >= flicker or after["clip_mse"] > before["clip_mse"]:
+        return sample, dict(report, reason="no_improvement")
+    return candidate, dict(
+        report,
+        applied=True,
+        reason="improved",
+        after=after,
+        after_mse=error,
+        after_flicker_mse=residual,
+        max_abs_delta=fit["max_abs_delta"],
+    )
 
 
 def restore_temporal(grid, mask, *, protect=None, strength=1.0):
