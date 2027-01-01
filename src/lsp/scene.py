@@ -1,5 +1,6 @@
 """Trusted local programs. A sample holds clean, normalized latents on CPU."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,6 +9,25 @@ from torch.nn import functional as F
 
 from .contracts import MODELS, Model, Program
 from .ops import checked, region_mask
+
+
+@dataclass
+class _CleanAnchor:
+    """A four-argument hook bound to H3's actual video noise for one run."""
+
+    seed: int
+    prepare: Callable
+    post: Callable | None = None
+
+    def __call__(self, grid, step, sigma, inputs):
+        if self.post is None:
+            raise RuntimeError("clean anchors require a live H3 denoising run")
+        return self.post(grid, step, sigma, inputs)
+
+
+def _clean_anchor(hook):
+    anchor = getattr(hook, "_h3_anchor", hook)
+    return anchor if isinstance(anchor, _CleanAnchor) else None
 
 
 def compose(*hooks):
@@ -21,6 +41,11 @@ def compose(*hooks):
             x = checked(grid, hook(x, step, sigma, inputs))
         return x
 
+    anchors = [anchor for h in hooks if (anchor := _clean_anchor(h)) is not None]
+    if len(anchors) > 1:
+        raise ValueError("compose accepts at most one H3 clean anchor")
+    if anchors:
+        program._h3_anchor = anchors[0]
     return program
 
 
@@ -69,11 +94,17 @@ class Sample:
                 raise ValueError("incompatible sample grid")
             return cls(model, source.get_tensor("grid"))
 
-    def guide(self, release, *, seed):
-        """Hold each THW cell on the source trajectory until sigma reaches its release level."""
+    def guide(self, release, *, seed, clean=False):
+        """Hold a cell while sigma > release. Zero keeps it through the final step.
+
+        With clean=True, H3 uses its own initial video noise and treats zero-release
+        cells as keyframe context before the first active step and after each update.
+        The seed must match the request.
+        """
         release = torch.as_tensor(release)
         if (
-            release.shape != self.grid.shape[2:]
+            type(clean) is not bool
+            or release.shape != self.grid.shape[2:]
             or not release.is_floating_point()
             or not torch.isfinite(release).all()
             or (release < 0).any()
@@ -83,6 +114,25 @@ class Sample:
         ):
             raise ValueError("expected a THW release map in [0, 1] and a valid seed")
         levels = release.detach().clone()
+        if clean:
+            if self.model != MODELS["minimax-h3"]:
+                raise ValueError("clean anchors require MiniMax H3")
+
+            def prepare(x, noise, step, sigma, inputs, anchor_time):
+                source = checked(x, self.grid.to(x))
+                threshold = levels.to(x.device)
+                locked = threshold == 0
+                fixed = source * anchor_time + noise * (1 - anchor_time)
+
+                def hold_clean(x, step, sigma, inputs):
+                    draft = torch.where(
+                        sigma > threshold, torch.lerp(source, noise, sigma), x
+                    )
+                    return torch.where(locked, source if sigma == 0 else fixed, draft)
+
+                return hold_clean(x, step, sigma, inputs), locked, hold_clean
+
+            return _CleanAnchor(seed, prepare)
         noise = torch.randn(
             self.grid.shape, generator=torch.Generator().manual_seed(seed)
         )

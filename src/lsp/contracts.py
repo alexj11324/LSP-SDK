@@ -136,13 +136,32 @@ class Transition(Contract):
 class ShotProgram(Contract):
     """Operations on an explicitly supplied H3 source clip."""
 
-    op: Literal["reframe", "reframe-fast", "change-setting"]
+    op: Literal["reframe", "reframe-fast", "change-setting", "continue"]
     change: Transition | None = None
     repair: float | None = Field(default=None, gt=0, le=1)
     refine_return: Literal[True] | None = None
+    clean: Literal[True] | None = None
+    overlap: Literal[5, 22, 39, 56, 73, 90] | None = None
+    after_frames: int | None = Field(default=None, ge=5, le=124)
+
+    @property
+    def context_slices(self):
+        # Each complete 17-frame clip contributes five slices, its 5-frame tail two.
+        return 0 if self.overlap is None else self.overlap // 17 * 5 + 2
 
     @model_validator(mode="after")
     def timing(self):
+        if self.op == "continue":
+            if self.overlap is None or self.overlap > (self.after_frames or 124):
+                raise ValueError("continuation requires an overlap inside the source")
+        elif self.overlap is not None or self.after_frames is not None:
+            raise ValueError("overlap and after_frames require continuation")
+        if (
+            self.clean
+            and self.op not in ("change-setting", "continue")
+            and not self.repair
+        ):
+            raise ValueError("clean context requires guided denoising")
         if self.op != "reframe" and (self.repair is not None or self.refine_return):
             raise ValueError("occlusion repair and return refinement require reframe")
         if self.change is not None and (
@@ -173,6 +192,7 @@ class AttentionSelection(Contract):
 
 class H3Attention(AttentionSelection):
     require_first_frame: bool = False
+    history: int | None = Field(default=None, ge=1, le=36)
 
 
 class TextCue(AttentionSelection):
@@ -203,13 +223,27 @@ class Capability(Contract):
         if self.model not in MODELS.values():
             raise ValueError("unsupported model, revision, license or adapter")
         if isinstance(self.program, ShotProgram):
-            if self.model != MODELS["minimax-h3"] or self.attention is not None:
+            if self.model != MODELS["minimax-h3"] or (
+                self.attention is not None
+                and (
+                    self.program.op != "continue" or self.attention.require_first_frame
+                )
+            ):
                 raise ValueError(
                     "shot programs require an H3 source without keyframe attention"
                 )
-            if self.program.op == "change-setting" or self.program.repair is not None:
+            if (
+                self.program.op == "continue"
+                and self.attention is not None
+                and ((self.attention.history or 1) > self.program.context_slices)
+            ):
+                raise ValueError("attention history exceeds the clean overlap")
+            if (
+                self.program.op in ("change-setting", "continue")
+                or self.program.repair is not None
+            ):
                 if self.steps < 2:
-                    raise ValueError("setting and occlusion repairs require denoising")
+                    raise ValueError("guided programs require denoising")
             elif self.steps:
                 raise ValueError("camera programs use zero denoising steps")
         elif self.steps < 2 or not self.program.start < self.program.stop <= self.steps:
@@ -301,6 +335,8 @@ class Request(Contract):
                 raise ValueError("rigid layers require reframe")
             if self.inputs.regions and program.op != "change-setting":
                 raise ValueError("edit regions require change-setting")
+            if program.op == "continue" and (path or self.inputs.protect):
+                raise ValueError("continuation takes source context, not motion tracks")
             if program.op == "change-setting" and path:
                 raise ValueError(
                     "change-setting uses a static selection and tracked subjects"

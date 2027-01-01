@@ -133,6 +133,31 @@ class Result:
     sample: "Sample | None" = None
     guides: tuple = ()
     release: object | None = None
+    sequence: list | None = None
+
+    def _write_video(self, media, frames):
+        import imageio_ffmpeg
+
+        options = ["-crf", "15", "-preset", "slow", "-movflags", "+faststart"]
+        if self.metrics.get("generator") == "MiniMax H3":
+            options += ["-metadata", "comment=AI-generated with MiniMax H3"]
+        writer = imageio_ffmpeg.write_frames(
+            str(media),
+            frames[0].size,
+            fps=self.metrics.get("fps", 8),
+            codec="libx264",
+            macro_block_size=1,
+            quality=None,
+            output_params=options,
+        )
+        try:
+            next(writer)
+            for frame in frames:
+                writer.send(frame.convert("RGB").tobytes())
+        finally:
+            writer.close()
+        if imageio_ffmpeg.count_frames_and_secs(str(media))[0] != len(frames):
+            raise RuntimeError("incomplete video output")
 
     def save(self, directory):
         dest = Path(directory)
@@ -141,29 +166,8 @@ class Result:
             media = dest / "image.png"
             self.frames[0].save(media)
         else:
-            import imageio_ffmpeg
-
             media = dest / "video.mp4"
-            options = ["-crf", "15", "-preset", "slow", "-movflags", "+faststart"]
-            if self.metrics.get("generator") == "MiniMax H3":
-                options += ["-metadata", "comment=AI-generated with MiniMax H3"]
-            writer = imageio_ffmpeg.write_frames(
-                str(media),
-                self.frames[0].size,
-                fps=self.metrics.get("fps", 8),
-                codec="libx264",
-                macro_block_size=1,
-                quality=None,
-                output_params=options,
-            )
-            try:
-                next(writer)
-                for frame in self.frames:
-                    writer.send(frame.convert("RGB").tobytes())
-            finally:
-                writer.close()
-            if imageio_ffmpeg.count_frames_and_secs(str(media))[0] != len(self.frames):
-                raise RuntimeError("incomplete video output")
+            self._write_video(media, self.frames)
         if media.stat().st_size == 0:
             raise RuntimeError("empty media output")
         report = dict(
@@ -172,6 +176,14 @@ class Result:
             media=media.name,
             sha256=hashlib.sha256(media.read_bytes()).hexdigest(),
         )
+        if self.sequence is not None:
+            sequence = dest / "sequence.mp4"
+            self._write_video(sequence, self.sequence)
+            report.update(
+                sequence=sequence.name,
+                sequence_frames=len(self.sequence),
+                sequence_sha256=hashlib.sha256(sequence.read_bytes()).hexdigest(),
+            )
         if self.sample is not None:
             path = dest / "sample.safetensors"
             self.sample.save(path)
@@ -250,6 +262,10 @@ class Runtime:
         spec = cap.attention
         if spec is not None:
             keyframes = getattr(self.adapter, "keyframes", {})
+            if keyframes and (spec.history or 1) > 1:
+                raise ValueError(
+                    "multi-frame history requires video context without stills"
+                )
             if (
                 spec.require_first_frame or "last_frame" in keyframes
             ) and "first_frame" not in keyframes:
@@ -267,6 +283,15 @@ class Runtime:
             from .h3_attention import steer_request
 
             context = steer_request(pipe, request)
+        anchor_context = nullcontext()
+        anchor_info = {}
+        if cap.model == MODELS["minimax-h3"] and hook is not None:
+            from .scene import _clean_anchor
+
+            if (anchor := _clean_anchor(hook)) is not None:
+                from .h3 import clean_context
+
+                anchor_context = clean_context(pipe, request, anchor, anchor_info)
         before = weights(pipe)
         events = []
         rng = None
@@ -336,6 +361,7 @@ class Runtime:
                 torch.inference_mode(cap.model != MODELS["minimax-h3"]),
                 torch.no_grad(),
                 context as attention,
+                anchor_context,
             ):
                 frames = self.adapter.generate(request, callback)
         finally:
@@ -344,7 +370,9 @@ class Runtime:
                 raise RuntimeError("model parameters changed")
         if [e["step"] for e in events] != list(
             range(cap.program.start, cap.program.stop)
-        ) or not any(e["delta"] > 0 for e in events):
+        ) or not (
+            anchor_info.get("delta", 0) > 0 or any(e["delta"] > 0 for e in events)
+        ):
             raise RuntimeError("missing or ineffective intervention")
         if len(frames) != cap.model.frames:
             raise RuntimeError("unexpected frame count")
@@ -372,6 +400,8 @@ class Runtime:
                 generator="MiniMax H3",
                 keyframes=getattr(self.adapter, "keyframe_digests", {}),
             )
+        if anchor_info:
+            metrics["anchor_start"] = anchor_info
         if spec is not None:
             metrics["attention"] = spec.model_dump(mode="json")
         return Result(frames, metrics, cap.model.revision, sample)

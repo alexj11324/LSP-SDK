@@ -1,0 +1,39 @@
+{
+  "schema_id": "lsp.capability/v1",
+  "id": "continue-shot",
+  "version": "0.2.0",
+  "sdk": "0.1.0",
+  "model": {
+    "id": "MiniMaxAI/MiniMax-H3",
+    "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+    "adapter": "minimax-h3@0.1.0",
+    "layout": "BCTHW",
+    "frames": 124,
+    "scheduler": "MiniMaxH3Scheduler",
+    "license": "minimax-h3-community-license-agreement",
+    "hook": "denoise.post_step"
+  },
+  "steps": 30,
+  "program": {
+    "op": "continue",
+    "overlap": 22
+  },
+  "attention": {
+    "layers": [
+      8,
+      16
+    ],
+    "start": 9,
+    "stop": 16,
+    "mask_xyxy": [
+      21,
+      2,
+      33,
+      15
+    ],
+    "bias": 1.15,
+    "require_first_frame": false,
+    "history": 7
+  },
+  "validation": "pending"
+}

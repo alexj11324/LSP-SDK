@@ -1,5 +1,6 @@
 import unittest
 from importlib.util import find_spec
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HAS_H3 = all(find_spec(name) for name in ("torch", "diffusers", "transformers")) and (
@@ -19,7 +20,7 @@ if HAS_H3:
     )
     from diffusers.modular_pipelines.minimax_h3.denoise import MiniMaxH3DenoiseStep
 
-    from lsp.h3_attention import temporal_attention
+    from lsp.h3_attention import steer_request, temporal_attention
 
 
 @unittest.skipUnless(HAS_H3, "requires Diffusers with MiniMax-H3")
@@ -130,6 +131,51 @@ class H3AttentionTests(unittest.TestCase):
         self.assertFalse(torch.equal(baseline, guided))
         torch.testing.assert_close(self.sample(), baseline, rtol=0, atol=0)
 
+    def test_multiple_history_frames_supply_keys_only(self):
+        observed = []
+
+        def check(attn, args, output):
+            if self.pipe.scheduler.step_index != 1:
+                return
+            x, rotary, _ = args
+            scores = x.new_zeros(19, 19)
+            scores[18, [9, 12]] = 1.5
+            torch.testing.assert_close(output, attn.processor(attn, x, rotary, scores))
+            baseline = attn.processor(attn, x, rotary)
+            observed.append(
+                (output != baseline).any(-1)[0].nonzero().flatten().tolist()
+            )
+
+        with (
+            self.pipe.transformer.transformer_blocks[1].attn.register_forward_hook(
+                check
+            ),
+            temporal_attention(self.pipe, **self.options, history=2) as events,
+        ):
+            self.sample()
+        self.assertEqual(events, [(1, 1)])
+        self.assertEqual(observed, [[18]])
+
+    def test_portable_history_and_default(self):
+        selection = SimpleNamespace(
+            mask_xyxy=(1, 0, 2, 1), layers=(1,), start=1, stop=2, bias=1.5, history=2
+        )
+        request = SimpleNamespace(
+            latent_shape=(1, 2, 3, 4, 4),
+            capability=SimpleNamespace(selections=(selection,)),
+        )
+        mask = torch.zeros_like(self.options["mask"])
+        mask[:, 0, 1] = True
+        for history in (2, None):
+            selection.history = history
+            with steer_request(self.pipe, request):
+                portable = self.sample()
+            with temporal_attention(
+                self.pipe, **(self.options | {"mask": mask}), history=history or 1
+            ):
+                direct = self.sample()
+            torch.testing.assert_close(portable, direct, rtol=0, atol=0)
+
     def test_full_video_grid_uses_bounded_queries_and_shared_bf16_key_bias(self):
         model = self.pipe.transformer
         for name, module in model.named_children():
@@ -182,6 +228,11 @@ class H3AttentionTests(unittest.TestCase):
             self.assertLogs("diffusers.modular_pipelines.modular_pipeline", "ERROR")
         )
         for changes in (
+            {"history": True},
+            {"history": 0},
+            {"history": 3},
+            {"history": 37, "mask": torch.ones(38, 1, 1, dtype=torch.bool)},
+            {"history": 2, "mask": torch.tensor([True, True, False]).view(3, 1, 1)},
             {"layers": (2,)},
             {"layers": (0, 0)},
             {"start": -1},

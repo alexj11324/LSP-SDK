@@ -13,6 +13,8 @@ def _check_frames(req, frames):
     if frames and req.capability.model != MODELS["minimax-h3"]:
         raise ValueError("keyframes require MiniMax H3")
     attention = req.capability.attention
+    if frames and attention and (attention.history or 1) > 1:
+        raise ValueError("multi-frame history requires video context without stills")
     if (
         attention
         and (attention.require_first_frame or "last_frame" in frames)

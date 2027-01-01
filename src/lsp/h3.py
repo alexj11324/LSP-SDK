@@ -1,5 +1,7 @@
 """MiniMax-H3 video-only workflow, using Modular Diffusers' public step callback."""
 
+from contextlib import contextmanager
+
 import torch
 from diffusers import ComponentsManager
 from diffusers.modular_pipelines import insert_step_callback
@@ -8,6 +10,8 @@ from diffusers.modular_pipelines.minimax_h3.modular_blocks_minimax_h3 import (
     MiniMaxH3Blocks,
 )
 from huggingface_hub import snapshot_download
+
+from .ops import checked
 
 
 def load_pipeline(model, *, keyframes=False):
@@ -46,11 +50,99 @@ def load_pipeline(model, *, keyframes=False):
     return pipe
 
 
+def _grid(rows, shape):
+    _, channels, frames, h, w = shape
+    if rows.shape != (frames * h * w // 4, channels * 4):
+        raise ValueError("unsupported H3 video row layout")
+    return (
+        rows.reshape(frames, h // 2, w // 2, channels, 2, 2)
+        .permute(3, 0, 1, 4, 2, 5)
+        .reshape(shape)
+    )
+
+
+@contextmanager
+def clean_context(pipe, request, anchor, info):
+    """Prime the generated rows before prediction using H3's actual initial draw."""
+    program = request.capability.program
+    if anchor.seed != request.seed or program.stop != request.capability.steps:
+        raise ValueError(
+            "clean anchors need the request seed and a window ending at the final step"
+        )
+    if anchor.post is not None or hasattr(pipe, "_lsp_clean_rows"):
+        raise RuntimeError("clean anchor already active")
+    shape = request.latent_shape
+    _, _, frames, h, w = shape
+    frame_size = h * w // 4
+    scheduler = pipe.scheduler
+    noise = None
+
+    def prepare(module, args, kwargs):
+        nonlocal noise
+        i = scheduler.step_index or 0
+        packed = kwargs["hidden_states"]
+        count = packed.shape[1] - frames * frame_size
+        if (
+            tuple(pipe.patch_size) != (1, 2, 2)
+            or packed.shape[0] != 1
+            or count not in (0, frame_size, 2 * frame_size)
+            or kwargs["video_indices"].shape != (packed.shape[1],)
+        ):
+            raise ValueError("unsupported H3 video row layout")
+        rows = packed[0, count:]
+        if i == 0:
+            noise = _grid(rows, shape).clone()
+        if i < program.start:
+            return
+        video = kwargs["video_indices"][count:]
+        times = kwargs["timestep"][kwargs["timestep_indices"]]
+        t = scheduler.timesteps[i]
+        if not torch.equal(times[video], t.expand_as(video)):
+            raise ValueError("unexpected generated video timesteps before anchoring")
+        if i == program.start:
+            grid = _grid(rows, shape)
+            sigma = float(scheduler.sigmas[i])
+            initial, locked, anchor.post = anchor.prepare(
+                grid,
+                noise,
+                i,
+                sigma,
+                request.inputs,
+                grid.new_tensor(pipe.keyframe_noise_aug),
+            )
+            checked(grid, initial)
+            # A packed H3 row shares one timestep across all four latent cells.
+            fixed = locked.reshape(frames, h // 2, 2, w // 2, 2).all((2, 4)).flatten()
+            pipe._lsp_clean_rows = fixed
+            info.update(
+                step=i,
+                sigma=sigma,
+                delta=float((initial - grid).abs().mean()),
+                locked_patches=int(fixed.sum()),
+            )
+            # The loop passes latents[None] and steps the same backing storage.
+            rows.copy_(patchify_video_latents(initial, pipe.patch_size))
+        times[video[pipe._lsp_clean_rows]] = t.clamp_min(pipe.keyframe_noise_aug)
+        kwargs["timestep"], kwargs["timestep_indices"] = torch.unique(
+            times, return_inverse=True
+        )
+
+    try:
+        with pipe.transformer.register_forward_pre_hook(
+            prepare, with_kwargs=True, prepend=True
+        ):
+            yield
+    finally:
+        anchor.post = None
+        if hasattr(pipe, "_lsp_clean_rows"):
+            del pipe._lsp_clean_rows
+
+
 def generate(pipe, request, callback, *, first_frame=None, last_frame=None):
     model = request.capability.model
     steps = request.capability.steps
     width, height = request.inputs.size
-    _, channels, frames, h, w = request.latent_shape
+    h, w = request.latent_shape[-2:]
     images = {}
     if first_frame is not None:
         images["image"] = first_frame
@@ -61,17 +153,9 @@ def generate(pipe, request, callback, *, first_frame=None, last_frame=None):
         packed = values["latents"]
         count = values["num_condition_video_rows"]
         rows = packed[count:]
-        if (
-            tuple(pipe.patch_size) != (1, 2, 2)
-            or rows.shape != (frames * h * w // 4, channels * 4)
-            or count != len(images) * h * w // 4
-        ):
+        if tuple(pipe.patch_size) != (1, 2, 2) or count != len(images) * h * w // 4:
             raise ValueError("unsupported H3 video row layout")
-        grid = (
-            rows.reshape(frames, h // 2, w // 2, channels, 2, 2)
-            .permute(3, 0, 1, 4, 2, 5)
-            .reshape(request.latent_shape)
-        )
+        grid = _grid(rows, request.latent_shape)
         result = callback(pipe, i, t, {"latents": grid})
         if not result:
             return {}
