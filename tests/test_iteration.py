@@ -5,8 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from lsp import Capability, Runtime
-from lsp.iteration import Candidate, Evaluation, iterate
+from lsp import MODELS, Capability, Inputs, Runtime
+from lsp.iteration import Candidate, Evaluation, PathTarget, check_trajectory, iterate
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "qwen-image"
 
@@ -157,3 +157,158 @@ class IterationTests(unittest.TestCase):
             with self.subTest(option=option), self.assertRaises(ValueError):
                 self.run_loop(**option)
         self.options["author"].assert_not_called()
+
+    def test_revise_path_from_feedback_and_reuse_best(self):
+        folder = EXAMPLE.parent / "move-object"
+        cap = Capability.load(folder)
+        defaults = json.loads((folder / "inputs.json").read_text())
+
+        def author(goal, trace):
+            if not trace:
+                return Candidate(cap)
+            previous = trace[-1]
+            self.assertEqual(previous.evaluation.feedback, "move left")
+            data = previous.inputs.model_dump()
+            data["path"] = ((0, 0.5, 0.5), (1, previous.inputs.path[-1][1] / 2, 0.5))
+            return Candidate(cap, inputs=Inputs.model_validate(data))
+
+        scores = iter((0, 2, 1))
+        outcome = self.run_loop(
+            author=author,
+            inputs=defaults,
+            source="clip",
+            max_total_steps=0,
+            evaluator=lambda *_: Evaluation(score=next(scores), feedback="move left"),
+        )
+        actual = [call.args[0].inputs for call in self.runtime.execute.call_args_list]
+        self.assertEqual([a.inputs for a in outcome.trace], actual)
+        self.assertEqual(len(set(actual)), 3)
+        self.assertEqual(outcome.best.candidate.inputs, actual[1])
+        self.run_loop(
+            author=lambda *_: outcome.best.candidate, source="clip", max_attempts=1
+        )
+        self.assertEqual(self.runtime.execute.call_args.args[0].inputs, actual[1])
+
+    def test_invalid_inputs_and_model_allow_another_proposal(self):
+        self.runtime.adapter = SimpleNamespace(model=MODELS["qwen-image"])
+        valid = Inputs.model_validate_json(json.dumps(self.options["inputs"]))
+        forged = valid.model_copy(update={"target_region": (1.0, 0.0, 0.0, 1.0)})
+        proposals = [
+            Candidate(self.capability),
+            Candidate(self.capability, inputs=forged),
+            Candidate(Capability.load(EXAMPLE.parent / "wan"), inputs=valid),
+            ValueError("private planning details"),
+            Candidate(self.capability, inputs=valid),
+        ]
+        outcome = self.run_loop(
+            author=Mock(side_effect=proposals),
+            inputs={},
+            max_attempts=5,
+            max_total_steps=30,
+        )
+        self.assertEqual([a.steps for a in outcome.trace], [0, 0, 0, 0, 12])
+        self.assertIn("target region", outcome.trace[1].error)
+        self.assertIn("adapter mismatch", outcome.trace[2].error)
+        self.assertNotIn("private", outcome.trace[3].error)
+        self.runtime.execute.assert_called_once()
+
+    def test_bad_source_and_shot_hooks_are_free_then_zero_step_is_allowed(self):
+        folder = EXAMPLE.parent / "change-setting"
+        cap = Capability.load(folder)
+        options = json.loads((folder / "inputs.json").read_text())
+        outcome = self.run_loop(
+            inputs=options, max_attempts=1, author=lambda *_: Candidate(cap)
+        )
+        self.assertIn("source clip", outcome.trace[0].error)
+        self.runtime.execute.assert_not_called()
+        camera = EXAMPLE.parent / "reframe"
+        proposals = [
+            Candidate(
+                self.capability,
+                inputs=Inputs.model_validate_json(json.dumps(self.options["inputs"])),
+            ),
+            Candidate(cap, hook=lambda *_: None),
+            Candidate(cap),
+            Candidate(
+                Capability.load(camera),
+                inputs=Inputs.model_validate_json((camera / "inputs.json").read_text()),
+            ),
+        ]
+        outcome = self.run_loop(
+            inputs=options,
+            author=Mock(side_effect=proposals),
+            source="clip",
+            max_attempts=4,
+            max_total_steps=30,
+        )
+        self.assertEqual([a.steps for a in outcome.trace], [0, 0, 30, 0])
+        self.assertIn("source clip", outcome.trace[0].error)
+        self.assertIn("custom hooks", outcome.trace[1].error)
+        self.assertEqual(self.runtime.execute.call_count, 2)
+        self.assertIsNotNone(outcome.trace[-1].evaluation)
+
+
+class TrajectoryTests(unittest.TestCase):
+    def setUp(self):
+        self.observed = [(0, 0), (0.5, 0.5), (0, 0)]
+        self.options = {
+            "source": [(0, 0)] * 3,
+            "size": (6, 8),
+            "frames": 3,
+            "fps": 2,
+            "targets": [
+                PathTarget(seconds=0.5, xy=(0.5, 0.0), tolerance_px=4),
+                PathTarget(frame=2, xy=(0.0, 0.0), tolerance_px=0),
+            ],
+        }
+
+    def test_measure_motion_separately_from_target_errors(self):
+        report = check_trajectory(self.observed, **self.options)
+        self.assertTrue(report.hit)
+        self.assertEqual(report.travel_px, 10)
+        self.assertEqual(report.max_separation_px, 5)
+        self.assertEqual(report.frames, (1, 2))
+        self.assertEqual(report.errors_px, (4, 0))
+        miss = check_trajectory(
+            self.observed,
+            **(
+                self.options
+                | {
+                    "source": self.observed,
+                    "targets": iter(
+                        [PathTarget(frame=1, xy=(0.0, 0.0), tolerance_px=4)]
+                    ),
+                }
+            ),
+        )
+        self.assertFalse(miss.hit)
+        self.assertEqual(miss.max_separation_px, 0)
+        self.assertEqual(miss.travel_px, 10)
+
+    def test_missing_or_invalid_measurements_never_hit(self):
+        for bad in (
+            self.observed[:-1],
+            [(0, 0), None, (0, 0)],
+            [(0, 0), (float("nan"), 0), (0, 0)],
+            [(0, 0), (True, 0), (0, 0)],
+            [(0, 0), ("0.5", 0), (0, 0)],
+        ):
+            with self.assertRaises(ValueError):
+                check_trajectory(bad, **self.options)
+        for change in (
+            {"source": self.observed[:-1]},
+            {"targets": []},
+            {"fps": 0},
+            {"targets": [PathTarget(frame=3, xy=(0.0, 0.0), tolerance_px=10)]},
+            {"targets": [PathTarget(seconds=1.5, xy=(0.0, 0.0), tolerance_px=10)]},
+        ):
+            with self.assertRaises(ValueError):
+                check_trajectory(self.observed, **(self.options | change))
+        for bad in (
+            {},
+            {"frame": 0, "seconds": 0},
+            {"frame": False},
+            {"seconds": float("nan")},
+        ):
+            with self.assertRaises(ValueError):
+                PathTarget(xy=(0.0, 0.0), tolerance_px=1, **bad)

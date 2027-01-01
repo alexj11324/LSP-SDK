@@ -1,6 +1,6 @@
 # Revise a latent program locally
 
-Use `lsp.iteration.iterate` to try several programs against the same input and seed.
+Use `lsp.iteration.iterate` to try several programs with a fixed seed and revisable inputs.
 The caller supplies the author and evaluator. Both run in the local Python process.
 The author receives the goal and the earlier attempts, including evaluator feedback
 and rejected proposals. The evaluator receives the goal and the rendered `Result`.
@@ -69,8 +69,10 @@ supplied again for replay. A capability export alone cannot reproduce it.
 Every proposal counts toward `max_attempts`. Invalid proposals and proposals that
 exceed the remaining steps are recorded and can be revised without a render.
 Each accepted proposal reserves its full inference steps before execution, even
-on failure. The loop stops when fewer than two steps remain, the evaluator asks
-to stop, or a callback or runtime fails outside proposal validation. The trace
+on failure. Without a source, the loop stops when fewer than two steps remain.
+With a source, zero-step edits remain eligible until the attempt limit.
+The evaluator can stop the loop. An author’s validation, value or type error
+allows revision. Other callback failures and runtime failures stop the loop. The trace
 records the failed stage and exception type. These limits cover SDK attempts and
 inference steps. Set any provider token, time and cost limits in the callbacks.
 
@@ -78,3 +80,60 @@ The highest finite score wins, with ties going to the first result. If no run
 was scored, `outcome.best` is `None`. The trace omits frames and Python callbacks.
 A score or stop decision leaves the capability's validation status `pending`.
 Independent testing on unseen inputs is a separate step.
+
+## Revise the request
+
+Pass a complete `Inputs` instance in `Candidate(..., inputs=...)` to change the
+path, selection or protected subjects. Omission always selects the initial
+inputs. Each proposal is validated again, including instances built with
+`model_copy`. An incompatible adapter, source or shot hook consumes one attempt
+and zero inference steps. An error after entering the runtime reserves the
+whole run.
+
+```python
+from lsp import Inputs
+from lsp.iteration import Candidate
+
+def revise(previous, new_path):
+    fields = previous.inputs.model_dump()
+    fields["path"] = tuple(new_path)
+    return Candidate(previous.capability, inputs=Inputs.model_validate(fields))
+```
+
+An author can use `trace[-1].inputs` and `trace[-1].evaluation.feedback` after
+a scored run. Rejected attempts may lack inputs or a capability. The winning
+`outcome.best.candidate` includes the validated inputs, even for the default
+proposal. Return that candidate again with the same runtime, seed and source
+to reuse the request. Traces include prompts and selections. Review them before
+sharing.
+
+## Check measured motion
+
+Measure the subject independently in the source and rendered frames, for example
+with `lsp.motion.track_centroids` on separate mask tracks. Keep the evaluation
+targets fixed while revising the proposed path. Supply the expected frame count
+from the clip contract. Each track must contain one normalized `(x, y)` per
+frame in order. Missing or invalid points raise an error. The checker cannot
+verify tracker identity or detect fabricated or interpolated measurements.
+
+```python
+from lsp.iteration import PathTarget, check_trajectory
+
+report = check_trajectory(
+    observed=((0.25, 0.5), (0.5, 0.5), (0.75, 0.5)),
+    source=((0.25, 0.5), (0.2, 0.5), (0.15, 0.5)),
+    frames=3, fps=24, size=(384, 256),
+    targets=[
+        PathTarget(frame=1, xy=(0.5, 0.5), tolerance_px=3),
+        PathTarget(seconds=2/24, xy=(0.75, 0.5), tolerance_px=3),
+    ],
+)
+assert report.hit and report.travel_px == 192
+```
+
+Frames start at zero. Times round to the nearest frame, ties forward.
+`frames` and `errors_px` list the checked indices and distances in target order.
+Every target must fall within its tolerance for `hit`. The total measured path
+length is `travel_px`. The largest same-frame distance from the original subject
+is `max_separation_px`. A static subject can satisfy a position check, so apply
+separate motion or separation thresholds in your evaluator when needed.
