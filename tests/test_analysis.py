@@ -192,6 +192,29 @@ class AnalysisTests(TestCase):
         self.assertIs(custom.find("person").pose, pose)
         fn.assert_called_once()
 
+    def test_empty_masks_and_missing_parts_do_not_become_tracks(self):
+        with self.assertRaises(ValueError):
+            analyze(self.frames, subjects={"nothing": self.mask * 0.1})
+        with self.assertRaisesRegex(ValueError, "frame 2"):
+            analyze(
+                self.frames,
+                subjects={"pair": [(4, 4, 12, 12), (2, 20, 4, 30, 12)]},
+                tracker=Mock(return_value=self.mask),
+            )
+        late = self.mask.copy()
+        late[0] = 0
+        scene = analyze(
+            self.frames,
+            detector=lambda *_: (4, 4, 12, 12),
+            tracker=Mock(return_value=late),
+        )
+        with self.assertRaisesRegex(ValueError, "frame 0"):
+            scene.find("missing")
+        self.assertFalse(scene.tracks)
+        self.assertEqual(
+            analyze(self.frames, subjects={"late": late}).find("late").lost, ((0, 1),)
+        )
+
     def test_failed_queries_and_invalid_inputs_never_start_tracking(self):
         tracker = Mock()
         scene = analyze(self.frames, detector=lambda *_: None, tracker=tracker)

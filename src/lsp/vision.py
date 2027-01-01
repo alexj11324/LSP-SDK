@@ -87,7 +87,7 @@ def _prompt_masks(frames, boxes, device):
         yield processor.post_process_masks(outputs.pred_masks, sizes, binarize=False)[0]
 
 
-def _segment(frames, boxes, device, *, merge_into=None, group_start=None):
+def _segment(frames, boxes, device, *, merge_into=None, group_start=0):
     predict = _track_masks if boxes.ndim == 1 else _prompt_masks
     masks = merge_into
     if masks is None:
@@ -100,18 +100,15 @@ def _segment(frames, boxes, device, *, merge_into=None, group_start=None):
             raise ValueError(f"invalid SAM2 logits at frame {i}")
         probability = mask.sigmoid().numpy()
         if merge_into is None:
+            if not (probability.min() < 0.5 <= probability.max()):
+                raise ValueError(
+                    f"SAM2 needs visible foreground and background at frame {i}"
+                )
             masks[i] = probability
         elif probability.max() >= 0.5:
             np.maximum(masks[i], probability, out=masks[i])
-        if group_start is not None:
-            if i == 0 and probability.max() < 0.5:
-                raise ValueError(
-                    f"SAM2 could not identify the part at frame {group_start}"
-                )
-        elif not (masks[i].min() < 0.5 <= masks[i].max()):
-            raise ValueError(
-                f"SAM2 needs visible foreground and background at frame {i}"
-            )
+        elif i == 0:
+            raise ValueError(f"SAM2 could not identify the part at frame {group_start}")
     return masks
 
 
@@ -238,5 +235,13 @@ def analyze(frames, boxes, *, device="cuda", protect=()):
     tracks = _checked_tracks(frames, protect)
     foreground = _segment(frames, boxes, device)
     for start, box in tracks:
-        _segment(frames[start:], box, device, merge_into=foreground[start:])
+        _segment(
+            frames[start:],
+            box,
+            device,
+            merge_into=foreground[start:],
+            group_start=start,
+        )
+    if tracks and (foreground.min(axis=(1, 2)) >= 0.5).any():
+        raise ValueError("SAM2 needs visible background to estimate relative depth")
     return foreground, _relative_disparity(_disparity(frames, device), foreground)

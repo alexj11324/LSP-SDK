@@ -11,7 +11,7 @@ track = scene.find("lead")
 print(track.visible, track.lost, track.centers)
 ```
 
-A supplied matte must have shape `(T, H, W)`, dtype float32 and values in [0, 1]. Frame and matte arrays may be shared with the caller. Treat them as read-only. All frame numbers start at zero. The default frame rate is 24 fps.
+A supplied matte must have shape `(T, H, W)`, dtype float32 and values in [0, 1]. At least one frame must contain a pixel at or above 0.5. Frame and matte arrays may be shared with the caller. Treat them as read-only. All frame numbers start at zero. The default frame rate is 24 fps.
 
 ## Select subjects
 
@@ -50,6 +50,6 @@ No weights are loaded for supplied mattes, cuts or camera motion. Text detection
 To run with local providers, supply any of these callables independently.
 
 - `detector(frame, name)` returns one pixel xyxy box or `None`.
-- `tracker(frames, parts, *, device)` returns a THW matte for a single shot. The timed boxes use shot-local frame numbers.
+- `tracker(frames, parts, *, device)` returns a THW matte for a single shot. The timed boxes use shot-local frame numbers. Each prompt must overlap visible foreground at its start. The provider must check each part before merging overlapping masks.
 - `depth(frames)` returns a normalized float32 THW inverse-depth array. The same array can be passed directly as `depth=`.
 - `pose(frames, matte)` returns the normalized float32 COCO array described above.

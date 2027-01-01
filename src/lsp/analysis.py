@@ -165,6 +165,8 @@ class Track:
             for plane in self.matte
         )
         present = np.array([c is not None for c in self.centers])
+        if not present.any():
+            raise ValueError(f"no visible frames for {name}")
         self.visible, self.lost = _intervals(present), _intervals(~present)
 
     @cached_property
@@ -206,7 +208,16 @@ class Analysis:
                     local = self._tracker(
                         self.frames[start:stop], prompts, device=self._device
                     )
-                    matte[start:stop] = _field(local, matte[start:stop].shape)
+                    local = _field(local, matte[start:stop].shape)
+                    for i, x, y, r, b in prompts:
+                        region = local[
+                            i, int(y) : int(np.ceil(b)), int(x) : int(np.ceil(r))
+                        ]
+                        if region.max() < 0.5:
+                            raise ValueError(
+                                f"missing {name} part at frame {start + i}"
+                            )
+                    matte[start:stop] = local
         track = Track(name, matte, self.frames, self._pose, self._device)
         self.tracks[name] = track
         self.__dict__.pop("camera_offsets", None)

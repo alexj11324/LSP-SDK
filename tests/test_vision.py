@@ -67,6 +67,34 @@ class VisionTests(TestCase):
             with self.assertRaises(ValueError):
                 analyze(clip, [box], device="cpu")
 
+    def test_protected_subject_must_initialize_even_with_visible_foreground(self):
+        clip = np.zeros((3, 2, 6, 3), dtype=np.uint8)
+        primary = torch.full((3, 1, 1, 2, 6), -5.0)
+        primary[..., :2] = 5
+        extra = torch.full_like(primary[1:], -5.0)
+        extra[1, ..., 3:5] = 5
+        with (
+            patch("lsp.vision._track_masks", side_effect=[primary, extra]),
+            patch(
+                "lsp.vision._disparity", return_value=np.zeros(clip.shape[:3])
+            ) as depth,
+        ):
+            with self.assertRaisesRegex(ValueError, "frame 1"):
+                analyze(clip, (0, 0, 2, 2), protect=[(1, 3, 0, 5, 2)], device="cpu")
+            depth.assert_not_called()
+
+    def test_protection_cannot_hide_all_background_needed_for_depth(self):
+        clip = np.zeros((1, 2, 6, 3), dtype=np.uint8)
+        primary = torch.full((1, 1, 1, 2, 6), -5.0)
+        primary[..., :3] = 5
+        with (
+            patch("lsp.vision._track_masks", side_effect=[primary, -primary]),
+            patch("lsp.vision._disparity") as depth,
+            self.assertRaisesRegex(ValueError, "background"),
+        ):
+            analyze(clip, (0, 0, 3, 2), protect=[(0, 3, 0, 6, 2)], device="cpu")
+        depth.assert_not_called()
+
     def test_protected_tracks_merge_only_while_visible_and_share_depth(self):
         clip = np.zeros((4, 2, 6, 3), dtype=np.uint8)
         primary = torch.full((4, 1, 1, 2, 6), -5.0)
