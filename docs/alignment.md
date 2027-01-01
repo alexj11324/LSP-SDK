@@ -24,14 +24,29 @@ returned Boolean mask has shape `[count, 1, H, W]`. The response has shape
 `[count, C, H, W]` on the stem's device and in its dtype, without bias.
 Use the response only where the mask is true.
 
-Up to 21 evenly spaced frames are aligned to the first view. A background
-sample needs at least three agreeing observations and at least 60% agreement
-among clear views. The provider retains a single RGB plate and its support,
-then reprojects and filters only the requested chunk. Out-of-view pixels,
-partial footprints crossing the image boundary and unsupported neighbors
-of the spatial kernel are excluded. Unlike static edge continuation, this
-mode trusts only observed texture.
+## How the donor features are built
+
+The frozen encoder receives up to 21 evenly spaced, unedited source frames.
+Its usual input normalization and spatial padding are applied to each
+frame. Each causal slice of the stem produces a separate bank of spatial
+responses. The bias belongs to the final temporal sum and is omitted here.
+
+The foreground mask excludes donors within five pixels of an occluder.
+Only after convolution are responses aligned to the first view. Each
+channel uses the temporal median of its clear responses. A donor must agree
+with those medians across all channels and delays, within 8% of each
+filter's maximum response range. At least three donors and at least 60% of
+the clear observations must agree. The response bank is built in output
+channel chunks to avoid retaining all frames for all channels at once.
+
+Without offsets the result is a Boolean support mask of shape
+`[1, H, W]` and three independent feature tensors of shape `[1, C, H, W]`.
+With offsets the provider reprojects the requested feature bank into each
+view. It excludes unsupported interpolation footprints, neighbors of
+unsupported positions and shifted borders whose model padding does not
+match. No composite image is created or fed back through the encoder.
 
 A single translation cannot align rotation, zoom, parallax or independently
-moving scenery. Areas beyond the first view and persistently hidden details
-stay unsupported. The caller must fill or repair these regions separately.
+moving scenery. Persistently hidden detail has no measured support. The
+camera editor can estimate missing features in the model and report areas
+for denoising. An estimated feature is never reported as an observed donor.

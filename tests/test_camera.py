@@ -6,42 +6,12 @@ if find_spec("torch") is None:
 
 import torch
 
-from lsp.camera import _continue_edges, reframe
+from lsp.camera import background_taps, encoder_camera, reframe
 
 
 class CameraTests(unittest.TestCase):
-    def test_hidden_lines_extend_from_either_side_without_copying_moving_pixels(self):
-        plate = torch.full((3, 64, 384), 0.15)
-        plate[:, 28:34, :168] = 0.85
-        known = torch.ones(1, 64, 384, dtype=torch.bool)
-        known[:, :, 168:293] = False
-        plate[:, :, 168:293] = torch.nan
-        for turn in range(4):
-            a, b = (x.rot90(turn, (-2, -1)) for x in (plate, known))
-            updated, valid = _continue_edges(a, b, ~b)
-            self.assertTrue(torch.equal(updated[:, b[0]], a[:, b[0]]))
-            support = valid.rot90(-turn, (-2, -1))[0]
-            self.assertTrue(support[28:34, 168:197].all())
-            self.assertFalse(support[:, 210:255].any())
-            self.assertFalse(support[:15, 168:293].any())
-            self.assertFalse(support[28:34, 280:293].any())
-            values = updated.rot90(-turn, (-2, -1))[:, 28:34, 168:197]
-            torch.testing.assert_close(values, torch.full_like(values, 0.85))
-        _, valid = _continue_edges(plate, known, torch.zeros_like(known))
-        self.assertTrue(torch.equal(known, valid))
-
-    def test_a_single_bright_point_is_not_a_line(self):
-        plate = torch.full((3, 48, 256), 0.13)
-        plate[:, 20, 119] = 1
-        known = torch.ones(1, 48, 256, dtype=torch.bool)
-        known[:, :, 120:] = False
-        _, valid = _continue_edges(plate, known, ~known)
-        self.assertTrue(torch.equal(known, valid))
-
-    def test_projection_connects_a_bar_when_the_subject_hides_it_in_every_frame(self):
+    def test_persistently_hidden_lines_remain_unobserved(self):
         import numpy as np
-
-        from lsp.camera import background_taps, encoder_camera
 
         mask = torch.zeros(5, 96, 384)
         mask[:, 16:80, 128:192] = 1
@@ -53,17 +23,19 @@ class CameraTests(unittest.TestCase):
             stem.weight.zero_()
             stem.weight[0, 1, :, 1, 1] = 1
         exposure = torch.zeros(2, *mask.shape, dtype=torch.bool)
+        background = background_taps(frames, mask, stem)
+        self.assertFalse(background[0][:, 16:80, 128:192].any())
         project = encoder_camera(
             mask,
             torch.ones_like(mask),
             [(0.05, 0)] * len(mask),
-            background=background_taps(frames, mask, stem),
+            background=background,
             exposure=exposure,
         )
         response = (torch.from_numpy(frames[..., 1]).float() / 255 - 0.456) / 0.224
         projected = project[0](response[None, None], 0)
-        self.assertTrue((projected[0, 0, :, 48, 198:222] > 2).all())
-        self.assertFalse(exposure[0, :, 48, 198:222].any())
+        self.assertTrue(exposure[0, :, 48, 198:208].all())
+        self.assertFalse(exposure[0, :, 48, 225:].any())
         self.assertTrue((projected[0, 0, :, 48, 140:190] < 0).all())
 
     def test_causal_windows_and_zero_motion(self):

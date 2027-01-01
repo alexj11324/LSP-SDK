@@ -13,135 +13,111 @@ import torch.nn.functional as F
 from .ops import checked, frame_end
 
 
-def _continue_edges(plate, known, hidden):
-    """Extend supported horizontal and vertical edges through short disocclusions."""
-    plate = filled = plate.nan_to_num()
-    distance = torch.full_like(known, torch.inf, dtype=plate.dtype)
-    # Look for strong transverse contrast along a whole H3 cell. Both the
-    # contrast and the longitudinal variation must come from observed pixels.
-    run = 16
-    for turn in range(4):
-        rgb, ok, gap, out, best = (
-            field.rot90(turn, (-2, -1))
-            for field in (plate, known, hidden, filled, distance)
-        )
-        width = rgb.shape[-1]
-        if width < 2 * run:
-            continue
-        means = F.avg_pool2d(torch.cat([rgb, rgb.square(), ok.float()]), (1, run), 1)
-        color, square, seen = means.split([3, 3, 1])
-        noise = (square - color.square()).clamp_min(0).mean(0, keepdim=True).sqrt()
-        stable = (seen == 1) & (noise < 0.045)
-        hi = F.max_pool2d(color.masked_fill(~stable, -2), (17, 1), 1, (8, 0))
-        lo = -F.max_pool2d((-color).masked_fill(~stable, -2), (17, 1), 1, (8, 0))
-        flank = F.pad(stable, (0, 0, 1, 1))
-        # A glint can raise variance on one row inside an otherwise stable line.
-        support = stable | (flank[:, 2:] & flank[:, :-2] & (seen == 1))
-        line = support & ((hi - lo).mean(0, keepdim=True) > 0.15)
-        x = torch.arange(width, device=rgb.device)
-        anchor = torch.where(F.pad(line, (run - 1, 0)), x, -1).cummax(-1).values
-        last = torch.where(ok, x, -1).cummax(-1).values
-        offset = x - anchor
-        use = (
-            gap
-            & ~ok
-            & (anchor >= 0)
-            & (last - anchor <= run // 2)
-            & (offset <= width / 12)
-            & (offset < best)
-        )
-        sample = color.gather(2, (anchor - run + 1).clamp_min(0).expand_as(rgb))
-        filled = torch.where(use, sample, out).rot90(-turn, (-2, -1))
-        distance = torch.where(use, offset, best).rot90(-turn, (-2, -1))
-    return filled, known | distance.isfinite()
-
-
-def _move_plate(rgb, clear, shifts):
-    """A bilinear sample is supported only when all contributors are clear and in frame."""
+def _move_support(clear, shifts):
+    """A donor needs a clear interpolation footprint wholly inside the source."""
     from .transport import _translate
 
-    fields = torch.cat((rgb, clear), 1).expand(len(shifts), -1, -1, -1)
-    moved = _translate(fields, shifts.clamp(-1, 1))
-    h, w = rgb.shape[-2:]
-    tolerance = 2 * max(h, w) * torch.finfo(rgb.dtype).eps
-    valid = moved[:, 3:] >= 1 - tolerance
+    h, w = clear.shape[-2:]
+    visible = _translate(
+        clear.float().expand(len(shifts), -1, -1, -1), shifts.clamp(-1, 1)
+    )
+    valid = visible >= 1 - 2 * max(h, w) * torch.finfo(visible.dtype).eps
 
-    # The interpolation tolerance must never admit even a sliver of padding.
     def inside(delta, size):
         pixels = delta[:, None] * size
-        axis = torch.arange(size, device=rgb.device)
+        axis = torch.arange(size, device=clear.device)
         return (pixels <= axis) & (pixels >= axis - (size - 1))
 
     valid &= inside(shifts[:, 0], w)[:, None, None, :]
     valid &= inside(shifts[:, 1], h)[:, None, :, None]
-    return moved[:, :3], valid
+    return valid
 
 
 @torch.no_grad()
 def background_taps(frames, foreground, stem, *, offsets=None):
-    """Recover a static plate or a lazy (delay, offset, count) camera-aligned provider."""
+    """Aggregate observed spatial stem responses, optionally aligned by camera motion."""
     import numpy as np
 
-    from .scene import _pixel_stats
+    from .scene import _STEM_CHUNK_ELEMENTS, _pixel_stats
+    from .transport import _translate
 
+    if (
+        not len(frames)
+        or stem.weight.shape[1:] != (3, 3, 3, 3)
+        or stem.groups != 1
+        or stem.stride != (1, 1, 1)
+        or stem.dilation != (1, 1, 1)
+    ):
+        raise ValueError("expected frames and a 3x3x3 RGB stem")
     device = stem.weight.device
     if offsets is not None:
         offsets = torch.as_tensor(offsets, device=device, dtype=torch.float32).clone()
         if (
-            not len(frames)
-            or offsets.shape != (len(frames), 2)
+            offsets.shape != (len(frames), 2)
             or not offsets.isfinite().all()
             or offsets[0].any()
         ):
             raise ValueError(
                 "expected finite T×2 image shifts relative to the first frame"
             )
-    # A bounded, evenly spaced sample covers both entrances and exits.
     indices = np.linspace(0, len(frames) - 1, min(len(frames), 21)).round().astype(int)
-    rgb = torch.as_tensor(np.asarray([frames[i] for i in indices]), device=device)
-    if offsets is not None and (
-        rgb.ndim != 4
-        or rgb.shape[-1] != 3
-        or rgb.dtype != torch.uint8
-        or foreground.shape != (len(frames), *rgb.shape[1:3])
+    pixels = torch.as_tensor(np.asarray([frames[i] for i in indices]), device=device)
+    if (
+        pixels.ndim != 4
+        or pixels.shape[-1] != 3
+        or pixels.dtype != torch.uint8
+        or min(pixels.shape[1:3]) < 2
+        or foreground.shape != (len(frames), *pixels.shape[1:3])
     ):
         raise ValueError("expected aligned uint8 RGB frames and THW foreground")
-    rgb = rgb.permute(0, 3, 1, 2).float() / 255
-    mask = torch.as_tensor(foreground[indices], device=device)[:, None]
-    if offsets is not None and not ((mask >= 0) & (mask <= 1)).all():
+    mask = torch.as_tensor(foreground)
+    if mask.is_complex() or not (mask.amin() >= 0 and mask.amax() <= 1):
         raise ValueError("expected foreground probabilities in [0, 1]")
-    clear = F.max_pool2d(mask.float(), 11, 1, 5) < 0.15
-    if offsets is not None:
-        rgb, clear = _move_plate(rgb, clear, -offsets[indices])
-    plate = rgb.masked_fill(~clear, torch.nan).nanmedian(0).values
-    # Never trust a single glimpse, a moving edge or the neighbors of a missing tap.
-    agreement = ((rgb - plate).abs().amax(1, keepdim=True) < 0.08) & clear
-    observations = clear.sum(0)
-    reliable = agreement.sum(0) >= (observations * 0.6).clamp_min(3)
+    clear = F.max_pool2d(mask[indices, None].to(device, torch.float32), 11, 1, 5) < 0.15
+    shifts = -offsets[indices] if offsets is not None and offsets.any() else None
+    if shifts is not None:
+        clear = _move_support(clear, shifts)
+        shifts = shifts.clamp(-1, 1)
+    agreement = clear.clone()
+
+    # Match the frozen encoder's input normalization and native spatial padding.
+    pixels = pixels.permute(0, 3, 1, 2).to(stem.weight.dtype)
+    mean, std = _pixel_stats(pixels)
+    mean, std = mean.squeeze(2), std.squeeze(2)
+    pixels = (pixels / 255 - mean) / std
     reflect = getattr(stem, "spatial_padding_mode", None) == "reflect"
+    if reflect:
+        pixels = F.pad(pixels, (1, 1, 1, 1), mode="reflect")
 
-    def prepare(image, valid):
-        valid = F.max_pool2d((~valid).float(), 3, 1, 1) == 0
-        image = image[:, :, None].to(stem.weight.dtype)
-        mean, std = _pixel_stats(image)
-        image = ((image - mean) / std).squeeze(2)
-        if reflect:
-            image = F.pad(image, (1, 1, 1, 1), mode="reflect")
-        return image, valid
+    # Avoid materializing T x C x H x W for every donor and causal delay.
+    span = max(1, _STEM_CHUNK_ELEMENTS // clear.numel())
+    taps = []
+    for delay in range(3):
+        plate = stem.weight.new_empty((1, stem.out_channels, *mask.shape[-2:]))
+        for start in range(0, stem.out_channels, span):
+            part = slice(start, start + span)
+            kernel = stem.weight[part, :, 2 - delay]
+            features = F.conv2d(pixels, kernel, padding=0 if reflect else 1).float()
+            if shifts is not None:
+                features = _translate(features, shifts)
+            features.masked_fill_(~clear, torch.nan)
+            center = features.nanmedian(0, keepdim=True).values.nan_to_num()
+            plate[:, part] = center
+            # Scale the agreement threshold by each filter's maximum response range.
+            tolerance = (kernel.float().abs() / std).sum((1, 2, 3)) * 0.08
+            agreement &= (
+                features.sub_(center).abs_() <= tolerance[None, :, None, None]
+            ).all(1, keepdim=True)
+            del features
+        taps.append(plate)
 
-    def tap(image, delay):
-        return F.conv2d(
-            image, stem.weight[:, :, 2 - delay], padding=0 if reflect else 1
-        )
+    reliable = agreement.sum(0) >= (clear.sum(0) * 0.6).clamp_min(3)
+
+    def supported(valid):
+        return F.max_pool2d((~valid).float(), 3, 1, 1) == 0
 
     if offsets is None:
-        plate, reliable = _continue_edges(plate, reliable, observations < 3)
-        image, reliable = prepare(plate[None], reliable)
-        return reliable, tuple(tap(image, delay) for delay in range(3))
-
-    # Keep only RGB and its measured support. Filter in each frame's coordinates
-    # so the stem's padding and 3×3 footprint agree with the original image.
-    plate = plate.nan_to_num()
+        return supported(reliable), tuple(taps)
 
     @torch.no_grad()
     def background(delay, offset, count):
@@ -153,11 +129,21 @@ def background_taps(frames, foreground, stem, *, offsets=None):
             or offset + count > len(offsets)
         ):
             raise ValueError("expected a causal delay and an in-range background chunk")
-        aligned, valid = _move_plate(
-            plate[None], reliable[None], offsets[offset : offset + count]
-        )
-        image, valid = prepare(aligned, valid)
-        return valid, tap(image, delay)
+        delta = offsets[offset : offset + count]
+        plate = taps[delay]
+        if not delta.any():
+            return supported(reliable).expand(count, -1, -1, -1), plate.expand(
+                count, -1, -1, -1
+            ).clone()
+        valid = supported(_move_support(reliable[None], delta))
+        # An interior response cannot stand in for the stem's own boundary padding.
+        h, w = valid.shape[-2:]
+        valid[..., 0] &= (delta[:, 0] == 0)[:, None, None]
+        valid[..., -1] &= (w - 1 - delta[:, 0] * w == w - 1)[:, None, None]
+        valid[..., 0, :] &= (delta[:, 1] == 0)[:, None, None]
+        valid[..., -1, :] &= (h - 1 - delta[:, 1] * h == h - 1)[:, None, None]
+        moved = _translate(plate.float().expand(count, -1, -1, -1), delta.clamp(-1, 1))
+        return valid, moved.to(plate.dtype)
 
     return background
 
