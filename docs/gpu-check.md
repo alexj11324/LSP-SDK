@@ -6,14 +6,18 @@ The NVIDIA RTX PRO 6000 Blackwell Server Edition ran MiniMax H3 with Torch 2.14.
 
 | Retained video | Seed | Seconds | SHA-256 prefix |
 | --- | ---: | ---: | --- |
-| [Night Mail](assets/night-mail.mp4) | 1701 | 1272.2 | `d59b349c59b8` |
-| [Night Mail, reframed](assets/night-mail-reframed.mp4) | 42 | 104.4 | `dad78b656ef2` |
-| [Harbor Lights](assets/harbor.mp4) | 516 | 1318.9 | `d9dedcb8fb07` |
-| [Harbor Lights, reframed](assets/harbor-reframed.mp4) | 42 | 105.4 | `865c7750acc2` |
+| [Night Mail](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail.mp4) | 1701 | 1272.2 | `d59b349c59b8` |
+| [Night Mail, reframed](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail-reframed.mp4) | 42 | 104.4 | `dad78b656ef2` |
+| [Harbor Lights](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/harbor.mp4) | 516 | 1318.9 | `d9dedcb8fb07` |
+| [Harbor Lights, reframed](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/harbor-reframed.mp4) | 42 | 105.4 | `865c7750acc2` |
 
 The two camera runs used the same exported program with different inputs. They moved encoder features without diffusion steps. The hosted notebook recorded peak allocated CUDA memory of about 84 GB for generation from the Night Mail image and 73 GB for text-only generation. These are observations on one machine, including model loading and verification in elapsed times. They do not establish a minimum VRAM requirement.
 
-The [return program](../examples/camera-return) also ran on the G4. Two decoder-gradient updates changed only the last latent slice. The normalized pixel error over the last four frames fell from 0.00030645 to 0.00029440 before seam correction. A weak overlapping tracker still caught part of a lamp in that take. A separate [discarded setting edit](h3.md#change-a-setting) duplicated the crane. Review fine details and occlusion boundaries on your own clips.
+The [return program](../examples/camera-return) also ran on the G4. Two decoder-gradient updates changed only the last latent slice. The normalized pixel error over the last four frames fell from 0.00030645 to 0.00029440 before seam correction. A weak overlapping tracker still caught part of a lamp in that take. The [updated pass](../README.md#what-changed-at-the-edge-of-the-lamp) resolves competing tracks. Replaying the return and Night Mail camera paths on the G4 found 3,163 and 1,185 exposed cells respectively. These are positions proposed for repair by the preview, with no denoising in either run.
+
+A separate 24-step repair on the one-way Harbor Lights path selected 3,080 of 149,184 positions. Comparing the two captured latent grids element by element confirmed that all selected positions changed and every other position stayed equal. A visible gap in the railing near the keeper’s shoulder remained. For an application that needs straight unbroken structures, inspect the footage before accepting the edit.
+
+A separate [discarded setting edit](h3.md#change-a-setting) duplicated the crane. Review fine details and occlusion boundaries on your own clips.
 
 ## Qwen Image and Wan on Colab A100
 
