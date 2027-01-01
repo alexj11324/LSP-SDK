@@ -123,3 +123,6 @@ Keep the job ID for [status, polling and cancellation](docs/clients.md). The inl
 This is a developer preview. The examples have run-specific evidence and known limits. Check [the GPU notes](docs/gpu-check.md) before planning a deployment.
 
 Run `python -m unittest discover -s tests` with the GPU extra installed for offline CPU checks. The two opt-in pretrained checks use a CUDA host and download weights. Documentation-only changes skip the SDK workflow.
+
+## Community Refer Link
+https://linux.do/
