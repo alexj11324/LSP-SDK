@@ -20,18 +20,21 @@ from lsp import Capability, Runtime
 class Denoiser(torch.nn.Module):
     device = torch.device("cpu")
     dtype = torch.float32
-    cache_context = staticmethod(nullcontext)
+    cache_context = staticmethod(lambda *args, **kwargs: nullcontext())
 
     def __init__(self, channels):
         super().__init__()
-        self.config = SimpleNamespace(in_channels=channels, guidance_embeds=False)
+        self.config = SimpleNamespace(
+            in_channels=channels, guidance_embeds=False, patch_size=(1, 2, 2)
+        )
         self.bias = torch.nn.Parameter(torch.tensor([0.01]))
 
     def forward(self, hidden_states, **kwargs):
         return (self.bias.expand_as(hidden_states),)
 
 
-class Decoder:
+class Decoder(torch.nn.Module):
+    device = torch.device("cpu")
     dtype = torch.float32
     temperal_downsample = (False, True, True)
     config = SimpleNamespace(

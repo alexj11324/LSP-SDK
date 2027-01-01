@@ -7,14 +7,14 @@ from pydantic import Field, field_validator
 from torch.nn.functional import grid_sample
 
 from .contracts import Contract, Inputs, Unit
-from .ops import center, checked
+from .ops import center, checked, time_at
 
 
 class FeatureTransport(Contract):
     """Copy a moving patch or anchor its appearance to one latent frame."""
 
     source_path: tuple[tuple[Unit, Unit, Unit], ...] = Field(
-        default=((0, 0.5, 0.5), (1, 0.5, 0.5)), min_length=2, max_length=64
+        default=((0, 0.5, 0.5), (1, 0.5, 0.5)), min_length=2, max_length=124
     )
     reference_frame: int | None = Field(default=None, ge=0)
     strength: float = Field(default=1.0, gt=0, le=1)
@@ -38,11 +38,10 @@ class FeatureTransport(Contract):
             raise ValueError("invalid latent frame count or reference frame")
         left, top, right, bottom = inputs.target_region
         fixed = ((left + right) / 2, (top + bottom) / 2)
-        span = max(frames - 1, 1)
         return tuple(
             (
-                center(self.source_path, (i if ref is None else ref) / span),
-                center(inputs.path, i / span) if inputs.path else fixed,
+                center(self.source_path, time_at(i if ref is None else ref, frames)),
+                center(inputs.path, time_at(i, frames)) if inputs.path else fixed,
             )
             for i in range(frames)
         )

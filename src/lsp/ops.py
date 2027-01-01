@@ -38,6 +38,17 @@ def center(path, t):
     raise ValueError("time outside path")
 
 
+def frame_end(index):
+    """Last pixel frame in each H3 causal window of 1, 4, 4, 4, 4 frames."""
+    return 17 * (index // 5) + 4 * (index % 5)
+
+
+def time_at(index, frames):
+    if frames == 37:  # H3's 124-frame clip
+        return frame_end(index) / 123
+    return index / max(frames - 1, 1)
+
+
 def _regions(x, inputs):
     _, _, frames, h, w = x.shape
     l, t, r, b = inputs.target_region
@@ -45,7 +56,7 @@ def _regions(x, inputs):
 
     for i in range(frames):
         cx, cy = (
-            center(inputs.path, i / (frames - 1))
+            center(inputs.path, time_at(i, frames))
             if inputs.path
             else ((l + r) / 2, (t + b) / 2)
         )

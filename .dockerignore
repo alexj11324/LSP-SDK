@@ -1,5 +1,7 @@
 **
 !LICENSE
+!NOTICE
 !pyproject.toml
 !src/lsp/*.py
 !src/lsp_client/*.py
+!src/lsp/whitebox.LICENSE
