@@ -56,38 +56,110 @@ def _continue_edges(plate, known, hidden):
     return filled, known | distance.isfinite()
 
 
+def _move_plate(rgb, clear, shifts):
+    """A bilinear sample is supported only when all contributors are clear and in frame."""
+    from .transport import _translate
+
+    fields = torch.cat((rgb, clear), 1).expand(len(shifts), -1, -1, -1)
+    moved = _translate(fields, shifts.clamp(-1, 1))
+    h, w = rgb.shape[-2:]
+    tolerance = 2 * max(h, w) * torch.finfo(rgb.dtype).eps
+    valid = moved[:, 3:] >= 1 - tolerance
+
+    # The interpolation tolerance must never admit even a sliver of padding.
+    def inside(delta, size):
+        pixels = delta[:, None] * size
+        axis = torch.arange(size, device=rgb.device)
+        return (pixels <= axis) & (pixels >= axis - (size - 1))
+
+    valid &= inside(shifts[:, 0], w)[:, None, None, :]
+    valid &= inside(shifts[:, 1], h)[:, None, :, None]
+    return moved[:, :3], valid
+
+
 @torch.no_grad()
-def background_taps(frames, foreground, stem):
-    """Recover stable background glimpsed in other frames, then filter each time tap."""
+def background_taps(frames, foreground, stem, *, offsets=None):
+    """Recover a static plate or a lazy (delay, offset, count) camera-aligned provider."""
     import numpy as np
 
     from .scene import _pixel_stats
 
     device = stem.weight.device
+    if offsets is not None:
+        offsets = torch.as_tensor(offsets, device=device, dtype=torch.float32).clone()
+        if (
+            not len(frames)
+            or offsets.shape != (len(frames), 2)
+            or not offsets.isfinite().all()
+            or offsets[0].any()
+        ):
+            raise ValueError(
+                "expected finite T×2 image shifts relative to the first frame"
+            )
     # A bounded, evenly spaced sample covers both entrances and exits.
     indices = np.linspace(0, len(frames) - 1, min(len(frames), 21)).round().astype(int)
     rgb = torch.as_tensor(np.asarray([frames[i] for i in indices]), device=device)
+    if offsets is not None and (
+        rgb.ndim != 4
+        or rgb.shape[-1] != 3
+        or rgb.dtype != torch.uint8
+        or foreground.shape != (len(frames), *rgb.shape[1:3])
+    ):
+        raise ValueError("expected aligned uint8 RGB frames and THW foreground")
     rgb = rgb.permute(0, 3, 1, 2).float() / 255
     mask = torch.as_tensor(foreground[indices], device=device)[:, None]
-    clear = F.max_pool2d(mask, 11, 1, 5) < 0.15
+    if offsets is not None and not ((mask >= 0) & (mask <= 1)).all():
+        raise ValueError("expected foreground probabilities in [0, 1]")
+    clear = F.max_pool2d(mask.float(), 11, 1, 5) < 0.15
+    if offsets is not None:
+        rgb, clear = _move_plate(rgb, clear, -offsets[indices])
     plate = rgb.masked_fill(~clear, torch.nan).nanmedian(0).values
     # Never trust a single glimpse, a moving edge or the neighbors of a missing tap.
     agreement = ((rgb - plate).abs().amax(1, keepdim=True) < 0.08) & clear
     observations = clear.sum(0)
     reliable = agreement.sum(0) >= (observations * 0.6).clamp_min(3)
-    plate, reliable = _continue_edges(plate, reliable, observations < 3)
-    reliable = F.max_pool2d((~reliable).float(), 3, 1, 1) == 0
-    image = plate[None, :, None].to(stem.weight.dtype)
-    mean, std = _pixel_stats(image)
-    image = ((image - mean) / std).squeeze(2)
     reflect = getattr(stem, "spatial_padding_mode", None) == "reflect"
-    if reflect:
-        image = F.pad(image, (1, 1, 1, 1), mode="reflect")
-    taps = tuple(
-        F.conv2d(image, stem.weight[:, :, delay], padding=0 if reflect else 1)
-        for delay in (2, 1, 0)
-    )
-    return reliable, taps
+
+    def prepare(image, valid):
+        valid = F.max_pool2d((~valid).float(), 3, 1, 1) == 0
+        image = image[:, :, None].to(stem.weight.dtype)
+        mean, std = _pixel_stats(image)
+        image = ((image - mean) / std).squeeze(2)
+        if reflect:
+            image = F.pad(image, (1, 1, 1, 1), mode="reflect")
+        return image, valid
+
+    def tap(image, delay):
+        return F.conv2d(
+            image, stem.weight[:, :, 2 - delay], padding=0 if reflect else 1
+        )
+
+    if offsets is None:
+        plate, reliable = _continue_edges(plate, reliable, observations < 3)
+        image, reliable = prepare(plate[None], reliable)
+        return reliable, tuple(tap(image, delay) for delay in range(3))
+
+    # Keep only RGB and its measured support. Filter in each frame's coordinates
+    # so the stem's padding and 3×3 footprint agree with the original image.
+    plate = plate.nan_to_num()
+
+    @torch.no_grad()
+    def background(delay, offset, count):
+        if (
+            any(type(n) is not int for n in (delay, offset, count))
+            or delay not in (0, 1, 2)
+            or offset < 0
+            or count < 1
+            or offset + count > len(offsets)
+        ):
+            raise ValueError("expected a causal delay and an in-range background chunk")
+        aligned, valid = _move_plate(
+            plate[None], reliable[None], offsets[offset : offset + count]
+        )
+        image, valid = prepare(aligned, valid)
+        return valid, tap(image, delay)
+
+    return background
 
 
 def encoder_camera(
