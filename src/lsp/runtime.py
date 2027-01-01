@@ -224,10 +224,12 @@ class Runtime:
             raise RuntimeError("missing or ineffective intervention")
         if len(frames) != cap.model.frames:
             raise RuntimeError("unexpected frame count")
+        attention = getattr(pipe, "_lsp_attention_events", None)
         metrics = {
             "request": request.model_dump(mode="json"),
             "capability_digest": cap.digest,
-            "custom_hook": hook is not None,
+            "custom_hook": hook is not None or attention is not None,
+            "attention_events": list(attention or ()),
             "events": events,
             "weights_before": before,
             "weights_after": after,
