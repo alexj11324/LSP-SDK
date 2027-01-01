@@ -1,0 +1,324 @@
+"""Shot-local subject tracking and camera measurements on RGB frame arrays."""
+
+from functools import cached_property
+from itertools import combinations, pairwise
+
+import numpy as np
+import torch
+from PIL import Image
+
+from . import vision
+from .motion import track_centroids
+
+OWL = "google/owlv2-base-patch16-ensemble"
+OWL_REVISION = "cfd3195ba4ea9592eec887ded089f4c08eff231d"
+
+
+def _field(value, shape):
+    a = np.asarray(value)
+    if a.shape != shape or a.dtype != np.float32 or not (a.min() >= 0 and a.max() <= 1):
+        raise ValueError(f"expected float32 values in [0, 1] with shape {shape}")
+    return a
+
+
+def _parts(frames, spec):
+    if getattr(spec, "ndim", None) == 3:
+        return _field(spec, frames.shape[:3])
+    parts = tuple(spec)
+    if not parts:
+        raise ValueError("expected at least one tracking box")
+    if np.isscalar(parts[0]):
+        parts = (parts,)
+    timed = [(0, *box) if len(box) == 4 else box for box in parts]
+    return [(i, *box) for i, box in vision._checked_tracks(frames, timed)]
+
+
+def _cuts(frames):
+    """Find hard cuts by changes in RGB distributions and pixel appearance."""
+    previous = last = None
+    for i, frame in enumerate(frames):
+        rgb = np.asarray(Image.fromarray(frame).resize((64, 64)), dtype=np.int16)
+        hist = np.stack(
+            [np.bincount(c.ravel() // 16, minlength=16) for c in rgb.transpose(2, 0, 1)]
+        )
+        if (
+            i
+            and np.abs(hist - previous).sum() > 1.1 * rgb.size
+            and np.abs(rgb - last).mean() > 45
+        ):
+            yield i
+        previous, last = hist, rgb
+
+
+def _camera(frames, tracks, cuts):
+    """Estimate cumulative background translation using normalized phase correlation."""
+    _, h, w, _ = frames.shape
+    scale = max(1, max(w, h) / 384)
+    size = max(2, round(w / scale)), max(2, round(h / scale))
+    previous = None
+    result = np.zeros((len(frames), 2), dtype=np.float32)
+    for i, image in enumerate(frames):
+        gray = np.asarray(
+            Image.fromarray(image).convert("L").resize(size), dtype=np.float32
+        )
+        if tracks:
+            hidden = np.zeros(gray.shape, dtype=bool)
+            for track in tracks:
+                hidden |= (
+                    np.asarray(Image.fromarray(track.matte[i]).resize(size)) >= 0.5
+                )
+            gray[hidden] = gray[~hidden].mean() if not hidden.all() else 0
+        spectrum = np.fft.rfft2(gray - gray.mean())
+        if i and i not in cuts:
+            cross = spectrum * previous.conj()
+            correlation = np.fft.irfft2(
+                cross / np.maximum(abs(cross), 1e-8), s=gray.shape, axes=(-2, -1)
+            )
+            peak = np.unravel_index(correlation.argmax(), gray.shape)
+            shift = np.array(peak[::-1]) / size
+            result[i] = result[i - 1] + np.where(shift > 0.5, shift - 1, shift)
+        previous = spectrum
+    return result
+
+
+def _detector(device):
+    from transformers import Owlv2ForObjectDetection, Owlv2Processor
+
+    processor = Owlv2Processor.from_pretrained(OWL, revision=OWL_REVISION)
+    model = (
+        Owlv2ForObjectDetection.from_pretrained(
+            OWL, revision=OWL_REVISION, use_safetensors=True
+        )
+        .to(device)
+        .eval()
+    )
+
+    @torch.inference_mode()
+    def detect(frame, name):
+        batch = processor(
+            text=[[name]], images=Image.fromarray(frame), return_tensors="pt"
+        )
+        found = processor.post_process_grounded_object_detection(
+            model(**batch.to(device)), target_sizes=[frame.shape[:2]], threshold=0.15
+        )[0]
+        bounds = frame.shape[1], frame.shape[0]
+        for i in found["scores"].argsort(descending=True):
+            box = np.clip(found["boxes"][i].cpu().numpy(), 0, bounds * 2)
+            if (box[:2] < box[2:]).all():
+                return box
+        return None
+
+    return detect
+
+
+@torch.inference_mode()
+def _skeleton(frames, matte, device):
+    from torchvision.models.detection import (
+        KeypointRCNN_ResNet50_FPN_Weights,
+        keypointrcnn_resnet50_fpn,
+    )
+    from torchvision.ops import box_iou
+
+    model = (
+        keypointrcnn_resnet50_fpn(
+            weights=KeypointRCNN_ResNet50_FPN_Weights.COCO_V1, progress=False
+        )
+        .to(device)
+        .eval()
+    )
+    result = np.zeros((len(frames), 17, 3), dtype=np.float32)
+    for i, frame in enumerate(frames):
+        y, x = np.nonzero(matte[i] >= 0.5)
+        if not len(x):
+            continue
+        box = [[x.min(), y.min(), x.max() + 1, y.max() + 1]]
+        image = (
+            torch.as_tensor(frame.copy(), device=device).permute(2, 0, 1).float() / 255
+        )
+        people = model([image])[0]
+        boxes = people["boxes"]
+        if not len(boxes):
+            continue
+        iou = box_iou(boxes, boxes.new_tensor(box)).flatten()
+        best = (iou * people["scores"]).argmax()
+        if iou[best] >= 0.3 and people["scores"][best] >= 0.5:
+            xy = people["keypoints"][best, :, :2].cpu().numpy()
+            result[i, :, :2] = np.clip(xy / frame.shape[1::-1], 0, 1)
+            result[i, :, 2] = people["keypoints_scores"][best].sigmoid().cpu().numpy()
+    return result
+
+
+def _intervals(visible):
+    edges = np.flatnonzero(np.diff(np.r_[False, visible, False])).tolist()
+    return tuple(zip(edges[::2], edges[1::2]))
+
+
+class Track:
+    """A named subject. Missing frames have no center, even between detections."""
+
+    def __init__(self, name, matte, frames, pose, device):
+        self.name = name
+        self.matte = _field(matte, frames.shape[:3])
+        self._frames, self._pose, self._device = frames, pose, device
+        self.centers = tuple(
+            track_centroids([plane >= 0.5])[0] if plane.max() >= 0.5 else None
+            for plane in self.matte
+        )
+        present = np.array([c is not None for c in self.centers])
+        self.visible, self.lost = _intervals(present), _intervals(~present)
+
+    @cached_property
+    def pose(self):
+        if self._pose is False:
+            return None
+        points = (
+            _skeleton(self._frames, self.matte, self._device)
+            if self._pose is True
+            else self._pose(self._frames, self.matte)
+        )
+        return _field(points, (len(self.matte), 17, 3))
+
+
+class Analysis:
+    """Shared frame data and independently tracked subjects keyed by name."""
+
+    def __init__(self, frames, fps, device, tracker, detector, pose):
+        self.frames, self.fps = frames, fps
+        self.tracks = {}
+        self.cuts = tuple(_cuts(frames))
+        self._shots = tuple(pairwise((0, *self.cuts, len(frames))))
+        self._device, self._tracker, self._detector, self._pose = (
+            device,
+            tracker,
+            detector,
+            pose,
+        )
+        self.depth = None
+
+    def _add(self, name, parts):
+        if isinstance(parts, np.ndarray):
+            matte = parts
+        else:
+            matte = np.zeros(self.frames.shape[:3], dtype=np.float32)
+            for start, stop in self._shots:
+                prompts = [(i - start, *box) for i, *box in parts if start <= i < stop]
+                if prompts:
+                    local = self._tracker(
+                        self.frames[start:stop], prompts, device=self._device
+                    )
+                    matte[start:stop] = _field(local, matte[start:stop].shape)
+        track = Track(name, matte, self.frames, self._pose, self._device)
+        self.tracks[name] = track
+        self.__dict__.pop("camera_offsets", None)
+        return track
+
+    def find(self, name):
+        """Return an existing track or detect and independently seed each shot."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("expected a nonempty subject name")
+        if name in self.tracks:
+            return self.tracks[name]
+        detect = (
+            self._detector if self._detector is not None else _detector(self._device)
+        )
+        parts = []
+        for start, stop in self._shots:
+            for i in range(start, stop):
+                box = detect(self.frames[i], name)
+                if box is not None:
+                    parts.append(
+                        (i, *vision._checked_boxes(box, self.frames.shape[2:0:-1]))
+                    )
+                    break
+        del detect
+        if not parts:
+            raise LookupError(f"subject not detected: {name}")
+        return self._add(name, parts)
+
+    @cached_property
+    def camera_offsets(self):
+        return _camera(self.frames, self.tracks.values(), self.cuts)
+
+    @property
+    def occlusions(self):
+        """Per-frame (front, back) name pairs with overlapping masks and depth evidence."""
+        if self.depth is None:
+            return None
+        order = []
+        for i, depth in enumerate(self.depth):
+            pairs = []
+            for a, b in combinations(self.tracks.values(), 2):
+                left, right = a.matte[i] >= 0.5, b.matte[i] >= 0.5
+                if not (left & right).any():
+                    continue
+                u, v = depth[left & ~right], depth[right & ~left]
+                if u.size and v.size:
+                    d = np.median(u) - np.median(v)
+                    if d:
+                        pairs.append((a.name, b.name) if d > 0 else (b.name, a.name))
+            order.append(tuple(pairs))
+        return tuple(order)
+
+
+def analyze(
+    frames,
+    *,
+    subjects=None,
+    queries=(),
+    device="cuda",
+    fps=24,
+    depth=False,
+    detector=None,
+    tracker=None,
+    pose=False,
+):
+    """Analyze a clip without loading any weights until an inference step is requested."""
+    frames = vision._checked_frames(frames)
+    if (
+        isinstance(fps, bool)
+        or not isinstance(fps, (int, float))
+        or not np.isfinite(fps)
+        or fps <= 0
+    ):
+        raise ValueError("expected a finite positive frame rate")
+    if not isinstance(pose, bool) and not callable(pose):
+        raise TypeError("expected a boolean or a pose estimator")
+    if (tracker is not None and not callable(tracker)) or (
+        detector is not None and not callable(detector)
+    ):
+        raise TypeError("expected callable inference providers")
+    if isinstance(queries, str):
+        queries = (queries,)
+    queries = tuple(queries)
+    subjects = {} if subjects is None else subjects
+    if any(
+        not isinstance(name, str) or not name.strip() for name in (*subjects, *queries)
+    ):
+        raise ValueError("expected nonempty subject names")
+    specs = {name: _parts(frames, spec) for name, spec in subjects.items()}
+    scene = Analysis(
+        frames,
+        fps,
+        device,
+        vision.track_group if tracker is None else tracker,
+        detector,
+        pose,
+    )
+    if depth is True:
+        with torch.inference_mode():
+            raw = vision._disparity(frames, device)
+        for start, stop in scene._shots:
+            segment = raw[start:stop]
+            segment[:] = vision._relative_disparity(
+                segment, np.broadcast_to(0, segment.shape)
+            )
+        scene.depth = raw
+    elif depth is not False:
+        scene.depth = _field(
+            depth(frames) if callable(depth) else depth, frames.shape[:3]
+        )
+    for name, spec in specs.items():
+        scene._add(name, spec)
+    for name in queries:
+        scene.find(name)
+    return scene
