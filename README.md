@@ -4,11 +4,11 @@ Program a frozen image or video model from Python. Move a camera through a shot,
 
 [Quick start](#quick-start) · [H3 recipes](docs/h3.md) · [Python API](#use-python) · [Colab and RunPod](docs/clients.md) · [GPU runs](docs/gpu-check.md)
 
-[![Night Mail — a lighthouse keeper follows a paper crane as a beam sweeps across the harbor](docs/assets/night-mail.webp)](docs/assets/night-mail.mp4)
+[![Night Mail — a lighthouse keeper follows a paper crane as a beam sweeps across the harbor](docs/assets/night-mail.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail.mp4)
 
 **Night Mail** &nbsp; · &nbsp; MiniMax H3 &nbsp; · &nbsp; 1344 × 768 &nbsp; · &nbsp; 124 frames at 24 fps
 
-[Original artwork](examples/night-mail/first.png) · [Full video](docs/assets/night-mail.mp4) · [Program](examples/night-mail/capability.json) · [Prompt and region](examples/night-mail/inputs.json)
+[Original artwork](examples/night-mail/first.png) · [Download MP4](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail.mp4) · [Program](examples/night-mail/capability.json) · [Prompt and region](examples/night-mail/inputs.json)
 
 The first frame came from OpenAI ImageGen. MiniMax H3 generated the movement. The program steered attention toward the face in the reference frame and added a small amount of noise over the water during three sampling steps.
 
@@ -16,23 +16,31 @@ The first frame came from OpenAI ImageGen. MiniMax H3 generated the movement. Th
 
 Watch the hanging lamp and lighthouse on the left edge of each view. The keeper stays in place while the waterfront shifts behind her.
 
-[![Synchronized comparison of the source shot on the left and the new camera path on the right](docs/assets/night-mail-compare.webp)](docs/assets/night-mail-reframed.mp4)
+[![Synchronized comparison of the source shot on the left and the new camera path on the right](docs/assets/night-mail-compare.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail-reframed.mp4)
 
-**Left**  [Source shot](docs/assets/night-mail.mp4) &nbsp; · &nbsp; **Right**  [Reframed shot](docs/assets/night-mail-reframed.mp4) &nbsp; · &nbsp; [Camera path](examples/reframe/night-mail.json)
+**Left**  [Source MP4](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail.mp4) &nbsp; · &nbsp; **Right**  [Reframed MP4](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail-reframed.mp4) &nbsp; · &nbsp; [Camera path](examples/reframe/night-mail.json)
 
 ### Apply the same program to a different scene
+
+[![Harbor Lights — a gold paper crane flies past the keeper as the wind lifts her scarf](docs/assets/harbor.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/harbor.mp4)
 
 **Harbor Lights** starts from text. The same [camera program](examples/reframe/capability.json) runs with a different path, a new subject box and a second track for the crane as it enters the frame. These four images show frame 62.
 
 | Source | Tracked subjects |
 | --- | --- |
-| [![Keeper and crane at the harbor](docs/assets/harbor-input.webp)](docs/assets/harbor.mp4) | ![The white mask covers the keeper and the crane](docs/assets/harbor-foreground.png) |
+| [![Keeper and crane at the harbor](docs/assets/harbor-input.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/harbor.mp4) | ![The white mask covers the keeper and the crane](docs/assets/harbor-foreground.png) |
 | **Relative depth** | **New camera path** |
-| ![The foreground and waterfront occupy different depth planes](docs/assets/harbor-depth.png) | [![The camera moves behind the tracked subjects](docs/assets/harbor-output.webp)](docs/assets/harbor-reframed.mp4) |
+| ![The foreground and waterfront occupy different depth planes](docs/assets/harbor-depth.png) | [![The camera moves behind the tracked subjects](docs/assets/harbor-output.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/harbor-reframed.mp4) |
 
-[Source MP4](docs/assets/harbor.mp4) · [Reframed MP4](docs/assets/harbor-reframed.mp4) · [Inputs](examples/reframe/inputs.json) · [How the edit works](docs/h3.md#inside-the-camera-edit)
+[Source MP4](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/harbor.mp4) · [Reframed MP4](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/harbor-reframed.mp4) · [Inputs](examples/reframe/inputs.json) · [How the edit works](docs/h3.md#inside-the-camera-edit)
 
 The SDK moves features inside the video encoder. It recovers hidden scenery from other frames when possible and corrects a narrow band around subject edges after decoding. Fine hair, moving fabric and details that were never visible can still show artifacts.
+
+### What changed at the edge of the lamp?
+
+![Same crop from two SDK revisions, showing a doubled lamp contour on the left and a single lamp on the right](docs/assets/lamp-tracking.png)
+
+**Left** · The crane tracker also picked up the lamp and held part of it still. **Right** · The [updated tracker](src/lsp/vision.py) resolves overlapping masks before the camera moves the lamp and its support together. Both crops show frame 62 of the [same camera path](examples/camera-return/inputs.json).
 
 ## Quick start
 
