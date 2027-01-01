@@ -1,10 +1,12 @@
 import hashlib
 import json
 import time
+from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
+from threading import RLock
 from typing import TYPE_CHECKING, Protocol
 
 from .contracts import MODELS, Model, Request, ShotProgram
@@ -210,6 +212,18 @@ class Result:
 class Runtime:
     def __init__(self, adapter: ModelAdapter):
         self.adapter = adapter
+        self._lock = RLock()
+        self._weight_digest = None
+        self._tainted = False
+
+    def _verify_weights(self, pipe):
+        digest = weights(pipe)
+        if self._weight_digest is None:
+            self._weight_digest = digest
+        elif digest != self._weight_digest:
+            self._tainted = True
+            raise RuntimeError("model parameters changed")
+        return digest
 
     @classmethod
     def local(cls, model, revision, *, first_frame=None, last_frame=None):
@@ -238,6 +252,13 @@ class Runtime:
         return self.execute(request, hook=hook, capture=capture, source=source)
 
     def execute(self, request, *, hook=None, capture=False, source=None):
+        # A guided shot re-enters this runtime to sample on the same thread.
+        with self._lock:
+            if self._tainted:
+                raise RuntimeError("model parameters changed; create a fresh runtime")
+            return self._execute(request, hook, capture, source)
+
+    def _execute(self, request, hook, capture, source):
         import torch
 
         from .ops import checked, intervene
@@ -256,7 +277,9 @@ class Runtime:
                 )
             from .shot import edit
 
-            return edit(self, request, source, capture=capture)
+            result = edit(self, request, source, capture=capture)
+            result.metrics.setdefault("external_attention", False)
+            return result
         if source is not None:
             raise ValueError("only shot programs accept a source clip")
         spec = cap.attention
@@ -277,7 +300,11 @@ class Runtime:
             cap.model == MODELS["wan"] and not scheduler.config.use_flow_sigmas
         ):
             raise ValueError("unsupported scheduler")
-        external = getattr(pipe, "_lsp_attention_events", None)
+        external = (
+            pipe._lsp_attention_events
+            if getattr(pipe, "_lsp_attention_slots", None)
+            else None
+        )
         context = nullcontext(external)
         if cap.selections:
             from .h3_attention import steer_request
@@ -292,7 +319,7 @@ class Runtime:
                 from .h3 import clean_context
 
                 anchor_context = clean_context(pipe, request, anchor, anchor_info)
-        before = weights(pipe)
+        before = self._verify_weights(pipe)
         events = []
         rng = None
         sample = None
@@ -363,15 +390,29 @@ class Runtime:
                 context as attention,
                 anchor_context,
             ):
+                first = len(attention or ())
                 frames = self.adapter.generate(request, callback)
+                current = attention[first:] if attention is not None else []
+                if external is not None:
+                    # External contexts exit only after the caller receives the result.
+                    cfg = (
+                        cap.model == MODELS["wan"] and pipe.do_classifier_free_guidance
+                    )
+                    passes = 2 if cfg else 1
+                    if Counter(current) != {
+                        slot: passes for slot in pipe._lsp_attention_slots
+                    }:
+                        raise RuntimeError(
+                            "missing or repeated external attention calls"
+                        )
         finally:
-            after = weights(pipe)
-            if before != after:
-                raise RuntimeError("model parameters changed")
+            after = self._verify_weights(pipe)
         if [e["step"] for e in events] != list(
             range(cap.program.start, cap.program.stop)
         ) or not (
-            anchor_info.get("delta", 0) > 0 or any(e["delta"] > 0 for e in events)
+            current
+            or anchor_info.get("delta", 0) > 0
+            or any(e["delta"] > 0 for e in events)
         ):
             raise RuntimeError("missing or ineffective intervention")
         if len(frames) != cap.model.frames:
@@ -382,7 +423,8 @@ class Runtime:
             "request": request.model_dump(mode="json"),
             "capability_digest": cap.digest,
             "custom_hook": hook is not None or external is not None,
-            "attention_events": list(attention or ()),
+            "external_attention": external is not None,
+            "attention_events": current,
             "events": events,
             "weights_before": before,
             "weights_after": after,
