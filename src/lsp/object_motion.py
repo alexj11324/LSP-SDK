@@ -2,12 +2,30 @@
 
 from functools import partial
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 
-from .camera import _fill
+from .camera import _fill, subject_mask
 from .motion import track_centroids
 from .ops import center
 from .transport import _translate
+
+
+def clean_track(matte):
+    """Discard tiny, disconnected tracker specks before measuring the bounding extent."""
+    for plane in matte:
+        for axis in (0, 1):
+            counts = (plane >= 0.5).sum(axis=axis)
+            if not counts.any():
+                raise ValueError("lost subject in the motion window")
+            # Split only at empty scan lines, so thin strokes of a connected object survive.
+            groups = (counts == 0).cumsum()
+            mass = np.bincount(groups, weights=counts)
+            dust = (counts > 0) & (mass[groups] < 0.01 * counts.sum())
+            if dust.any():
+                plane.swapaxes(0, 1 - axis)[dust] = 0
+    return matte
 
 
 def _support(matte):
@@ -105,3 +123,67 @@ def object_transport(inputs, matte, background, *, protected=None):
         return out.transpose(0, 1).unsqueeze(0)
 
     return tuple(partial(edit, delay=d) for d in range(3)), target, source_path
+
+
+def within_window(editors, first, stop):
+    """Map global causal-tap offsets into a local interval, including straddling chunks."""
+
+    def edit(features, offset, *, project):
+        lo = max(first, offset)
+        hi = min(stop, offset + features.shape[2])
+        if lo >= hi:
+            return features
+        span = slice(lo - offset, hi - offset)
+        if hi - lo == features.shape[2]:
+            return project(features, lo - first)
+        out = features.clone()
+        out[:, :, span] = project(features[:, :, span], lo - first)
+        return out
+
+    return tuple(partial(edit, project=project) for project in editors)
+
+
+def motion_support(matte, target, protected):
+    """Include both the old footprint and the destination, only on changed frames."""
+    source = _support(matte)
+    if protected is not None:
+        source &= ~_support(protected)
+    changed = (source != target).flatten(1).any(1)
+    return (source | (target > 0)) & changed[:, None, None]
+
+
+def motion_release(support, target, protected, start, frame_count, strength):
+    """Denoise the vacated patch and a local halo. Anchor target and protected cells."""
+
+    def cells(region):
+        full = torch.zeros((frame_count, *region.shape[1:]), dtype=torch.float32)
+        full[start : start + len(region)] = region
+        return subject_mask(full)
+
+    editable = F.max_pool2d(cells(support).float(), 3, 1, 1).bool()
+    editable &= ~cells(target > 0)
+    if protected is not None:
+        editable &= ~cells(_support(protected))
+    return editable.float() * strength
+
+
+def keep_surroundings(frames, edited, support, protected, start, *, radius):
+    """Limit decoder drift to the moving edit and feather only outside its silhouette."""
+    from PIL import Image
+    from PIL.ImageFilter import BoxBlur, MaxFilter
+
+    if len(edited) != len(frames):
+        raise ValueError("decoded frame count changed")
+    output = list(frames)
+    for j, changed in enumerate(support):
+        if not changed.any():
+            continue
+        i = start + j
+        mask = Image.fromarray(changed.numpy()).convert("L")
+        # Dilate before blurring to keep the subject fully opaque, even on thin edges.
+        alpha = mask.filter(MaxFilter(3)).filter(BoxBlur(radius))
+        alpha = Image.composite(mask, alpha, mask)
+        if protected is not None:
+            alpha.paste(0, mask=Image.fromarray(protected[j] >= 0.5))
+        output[i] = Image.composite(edited[i], frames[i], alpha)
+    return output

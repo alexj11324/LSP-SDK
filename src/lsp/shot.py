@@ -1,4 +1,4 @@
-"""Replayable H3 camera and setting changes on an explicit local source."""
+"""Replayable H3 shot edits on an explicit local source."""
 
 import hashlib
 import json
@@ -259,6 +259,81 @@ def _boxes(tracks, size):
     return [(i, *(np.asarray(coords) * (*size, *size))) for i, *coords in tracks]
 
 
+def _move_object(runtime, request, frames):
+    """Change a subject's position without applying a camera transform to the shot."""
+    from .object_motion import (
+        clean_track,
+        keep_surroundings,
+        motion_release,
+        motion_support,
+        object_transport,
+        within_window,
+    )
+
+    cap, inputs = request.capability, request.inputs
+    start, stop = cap.program.motion_frames or (0, len(frames))
+    active = frames[start:stop]
+    box = (0, *inputs.target_region)
+    matte = clean_track(track_group(active, _boxes([box], inputs.size)))
+    protected = None
+    if inputs.protect:
+        protected = track_group(frames[:stop], _boxes(inputs.protect, inputs.size))[
+            start:
+        ]
+    vae = load_vae()
+    components = SimpleNamespace(components={"vae": vae})
+    before = weights(components)
+    background = background_taps(
+        active,
+        matte if protected is None else np.maximum(matte, protected),
+        vae.encoder.conv_in,
+    )
+    taps, target, source_path = object_transport(
+        inputs, matte, background, protected=protected
+    )
+    support = motion_support(matte, target, protected)
+    if not support.any():
+        raise ValueError("object is already on the requested path")
+    draft = encode(
+        vae,
+        cap.model,
+        frames,
+        edit_features=within_window(taps, start, stop),
+        separate_time=True,
+    )
+    del taps, background
+    repair = cap.program.repair
+    release = None
+    if repair is not None:
+        release = motion_release(support, target, protected, start, len(frames), repair)
+    guided = release is not None and bool(release.any())
+    if not guided:
+        result = Result(decode(vae, draft), {}, cap.model.revision, draft)
+        if repair is not None:
+            result.metrics["repair_skipped"] = "no unprotected motion cells"
+    after = weights(components)
+    if before != after:
+        raise RuntimeError("VAE weights changed")
+    del vae, components
+    if guided:
+        result = _guided(runtime, request, draft, release)
+    result.frames = keep_surroundings(
+        frames, result.frames, support, protected, start, radius=12 if guided else 4
+    )
+    result.metrics.update(
+        edit="H3 encoder.conv_in object transport",
+        segmentation=SAM2_REVISION,
+        encoder={"weights_before": before, "weights_after": after},
+        motion={
+            "frames": [start, stop],
+            "source": source_path,
+            "target": [(t, *center(inputs.path, t)) for t, *_ in source_path],
+        },
+        sample_stage="before restoring unedited RGB surroundings",
+    )
+    return result
+
+
 def _heal(frames, edited, foreground):
     for i in range(0, len(frames), 4):
         span = slice(i, i + 4)
@@ -312,10 +387,13 @@ def edit(runtime, request, directory, *, capture):
     cap, inputs = request.capability, request.inputs
     continuing = cap.program.op == "continue"
     setting = cap.program.op == "change-setting"
-    offsets = None if setting or continuing else _offsets(request)
+    moving = cap.program.op == "move-object"
+    offsets = None if setting or continuing or moving else _offsets(request)
     source, frames, report = read_clip(directory, inputs.size)
     if continuing:
         result = _extend(runtime, request, source, frames)
+    elif moving:
+        result = _move_object(runtime, request, frames)
     else:
         result = _tracked(runtime, request, source, frames, offsets, capture)
     result.metrics.update(

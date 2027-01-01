@@ -402,8 +402,9 @@ def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
         # A whole-frame displacement applied after temporal mixing creates a motion trail.
         kernel = layer.weight[:, :, 2 - delay : 3 - delay]
         project = edit[delay] if isinstance(edit, tuple) else edit
-        # Bound the working set of a 128-channel H3 stem at native resolution.
-        span = 1 if result.shape[-1] > 384 else pixels.shape[2]
+        # Bound full-canvas projections even at preview size with a wide video stem.
+        per_frame = result[:, :, 0].numel()
+        span = min(pixels.shape[2], max(1, 16 * 1024**2 // per_frame))
         for start in range(0, pixels.shape[2] - delay, span):
             taps = F.conv3d(pixels[:, :, start : start + span], kernel, padding=padding)
             end = min(start + span + delay, pixels.shape[2])

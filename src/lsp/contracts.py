@@ -136,7 +136,8 @@ class Transition(Contract):
 class ShotProgram(Contract):
     """Operations on an explicitly supplied H3 source clip."""
 
-    op: Literal["reframe", "reframe-fast", "change-setting", "continue"]
+    op: Literal["reframe", "reframe-fast", "change-setting", "continue", "move-object"]
+    motion_frames: tuple[int, int] | None = None
     change: Transition | None = None
     repair: float | None = Field(default=None, gt=0, le=1)
     refine_return: Literal[True] | None = None
@@ -162,8 +163,16 @@ class ShotProgram(Contract):
             and not self.repair
         ):
             raise ValueError("clean context requires guided denoising")
-        if self.op != "reframe" and (self.repair is not None or self.refine_return):
-            raise ValueError("occlusion repair and return refinement require reframe")
+        if self.repair is not None and self.op not in ("reframe", "move-object"):
+            raise ValueError("repair requires reframe or move-object")
+        if self.refine_return and self.op != "reframe":
+            raise ValueError("return refinement requires reframe")
+        if self.motion_frames is not None:
+            start, stop = self.motion_frames
+            if self.op != "move-object" or not 0 <= start < stop - 1 < 124:
+                raise ValueError(
+                    "move-object needs at least two frames in [start, stop)"
+                )
         if self.change is not None and (
             self.op != "change-setting" or self.change.frame + self.change.ramp > 123
         ):
@@ -245,7 +254,9 @@ class Capability(Contract):
                 if self.steps < 2:
                     raise ValueError("guided programs require denoising")
             elif self.steps:
-                raise ValueError("camera programs use zero denoising steps")
+                raise ValueError(
+                    "feature edits without repair use zero denoising steps"
+                )
         elif self.steps < 2 or not self.program.start < self.program.stop <= self.steps:
             raise ValueError("invalid post-step interval")
         taken = set()
@@ -327,6 +338,13 @@ class Request(Contract):
         program = self.capability.program
         if isinstance(program, ShotProgram):
             path = self.inputs.path
+            if program.op == "move-object":
+                if not path:
+                    raise ValueError("provide a path of absolute object centers")
+                if program.motion_frames and any(
+                    at >= program.motion_frames[1] for at, *_ in self.inputs.protect
+                ):
+                    raise ValueError("protection starts after the motion window")
             if program.op.startswith("reframe") and len({p[1:] for p in path}) < 2:
                 raise ValueError("provide a non-stationary camera path")
             if program.refine_return and path[0][1:] != path[-1][1:]:
