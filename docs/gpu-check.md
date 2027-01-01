@@ -17,7 +17,13 @@ The [return program](../examples/camera-return) also ran on the G4. Two decoder-
 
 A separate 24-step repair on the one-way Harbor Lights path selected 3,080 of 149,184 positions. Comparing the two captured latent grids element by element confirmed that all selected positions changed and every other position stayed equal. A visible gap in the railing near the keeper’s shoulder remained. For an application that needs straight unbroken structures, inspect the footage before accepting the edit.
 
-A separate [discarded setting edit](h3.md#change-a-setting) duplicated the crane. Review fine details and occlusion boundaries on your own clips.
+## Timed sky edit on the G4
+
+An [early draft](h3.md#change-a-setting) duplicated the crane. The [revised take](assets/harbor-sky-compare.webp) used seed 834, 30 denoising steps and 24 text attention interventions. The captured clean sample matched the Harbor Lights source at all 122,926 held positions. It changed 26,258 editable positions. This check applies to the latent grid before decoding and edge correction. It does not imply identical RGB pixels. Elapsed time was 926.9 seconds and the MP4 checksum begins with `f3456d305f7a`.
+
+## Night Mail continuation on the G4
+
+The [second shot](h3.md#continue-a-shot) used seed 1701, 30 steps and 14 attention interventions. Its first seven latent slices matched the last seven slices of the previous sample exactly. The take used the already loaded H3 pipeline and took 550.5 seconds. The [full sequence](https://raw.githubusercontent.com/alexj11324/LSP-SDK/main/docs/assets/night-mail-story.mp4) contains 226 frames at 24 fps. Its checksum begins with `a47c8983946e`. The original and continuation shots each contain 124 frames and share 22 frames of context.
 
 ## Qwen Image and Wan on Colab A100
 
