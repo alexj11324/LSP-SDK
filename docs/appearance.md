@@ -1,6 +1,6 @@
-# Grade an H3 shot during encoding
+# Adjust H3 encoder features
 
-`grade` accepts the same PIL source frames and encoder stem as [scene encoding](scene.md). It returns three feature editors. Use a soft THW matte in [0, 1] for the area that should receive the change.
+`grade` accepts the same PIL source frames and encoder stem as [scene encoding](scene.md). Only the frame count and dimensions are read from the source. The three editors operate at `vae.encoder.conv_in.causal_features` (the `GRADE_STAGE` constant), before combining the temporal taps and adding the stem bias. Use a soft THW matte in [0, 1] for the area that should receive the change.
 
 ```python
 from lsp import MODELS
@@ -20,11 +20,13 @@ edits = grade(
 sample = encode(vae, MODELS["minimax-h3"], frames, edit_features=edits, separate_time=True)
 ```
 
-Each control can be constant or a sequence of one value per source frame. A position or gain uses one pair or triple per frame. Keep the frames, matte and stem unchanged until encoding finishes.
+## Feature controls
 
-- The optional PIL reference shifts each selected frame's mask-weighted mean toward the reference image's mean in linear RGB. Mix ranges from 0 to 1. This preserves local differences before clipping. A tight reference crop works best.
-- Saturation ranges from 0 (Rec. 709 grayscale) to 8. RGB channel gains range from 0 to 16. Both default to 1.
-- Exposure and light strength are additive stops from −16 to 16 each. A light at normalized `(x, y)` drops to half its stop adjustment at the specified radius, measured in image heights (0.000001 to 16). Positive y points down. The falloff is radial and ignores depth, shadows and occlusion.
-- The matte blends the resulting sRGB change before the stem's spatial filter. The filter reaches one pixel past a mask edge. Each kernel slice projects its own normalized change into the corresponding causal feature response. The encoder handles temporal shifts, clip boundaries and tiling. Only the current edit chunk needs accelerator workspace.
+Keep the matte and stem fixed while encoding. Supply one value per control or a sequence indexed by source frame. The names are retained for compatibility. These controls act on learned features and cannot guarantee particular RGB values, photographic exposure or physical relighting.
 
-The operation leaves source frames and weights intact. Subsequent encoding and decoding can alter neighboring pixels. A 2D lighting adjustment cannot recover clipped highlights or reconstruct unseen geometry.
+- An optional original RGB PIL reference (at least 2×2) goes through the same H3 input normalization, padding and frozen spatial kernels at its native size. For each temporal tap, `reference_mix` in [0, 1] shifts the masked feature mean toward the corresponding reference channel mean. Full mix with a binary selection and neutral gains matches those feature means. Only the channel statistics are transferred. A nondefault mix requires a reference.
+- `rgb_gain` takes three gains in [0, 16]. Each output channel receives a weighted average using its frozen filter's squared energy on the three input axes. The default is (1, 1, 1).
+- `saturation` in [0, 8] scales channels in proportion to filter energy sensitive to differences between input channels. At zero, purely opponent filters are suppressed, while filters with equal input weights remain unchanged. The default is 1.
+- `exposure` and `light_ev` each range from −16 to 16 in log₂ feature gain. A value of +1 doubles the response, including negative activations. The radial contribution falls to half at `light_radius` in image heights (0.000001 to 16). The normalized `light_position` uses positive x right and y down.
+
+The soft matte interpolates only the incoming and adjusted feature tensors at each location. No edit is applied to source images, model weights or decoder output. Later model layers can propagate changes outside the mask. Measure any desired output effect separately.

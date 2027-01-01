@@ -2,22 +2,38 @@
 
 from functools import partial
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from .ops import checked
 from .scene import _pixel_stats
 
-
-def _linear(rgb):
-    return torch.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+GRADE_STAGE = "vae.encoder.conv_in.causal_features"
 
 
-def _srgb(rgb):
-    return torch.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * rgb ** (1 / 2.4) - 0.055)
+def _reference_means(image, stem):
+    """Encode the unmodified reference with the same normalization and spatial taps."""
+    from torchvision.transforms.functional import pil_to_tensor
+
+    if not isinstance(image, Image.Image) or image.mode != "RGB" or min(image.size) < 2:
+        raise ValueError("expected an RGB reference at least two pixels wide and high")
+    source = pil_to_tensor(image)[None, :, None].to(stem.weight)
+    mean, std = _pixel_stats(source)
+    source = (source / 255 - mean) / std
+    padding = (0, 1, 1)
+    if getattr(stem, "spatial_padding_mode", None) == "reflect":
+        source = F.pad(source, (1, 1, 1, 1, 0, 0), mode="reflect")
+        padding = 0
+    return tuple(
+        F.conv3d(source, kernel, padding=padding)
+        .float()
+        .mean((2, 3, 4))[:, :, None, None]
+        for kernel in stem.weight.split(1, dim=2)[::-1]
+    )
 
 
+@torch.no_grad()
 def grade(
     frames,
     stem,
@@ -34,9 +50,8 @@ def grade(
 ):
     """Return three source-time editors for encode(..., separate_time=True).
 
-    Supply the same PIL frames and encoder.conv_in as encode. Controls are constant
-    or per frame. The mask is THW, exposure and light_ev are stops, light_position
-    is normalized xy and the light's half-strength radius is in picture heights.
+    Source frames supply only dimensions and timing. All controls act on the
+    incoming bias-free convolution responses, without a guarantee of RGB color.
     """
     total = len(frames)
     if not 1 <= total <= 124 or not all(isinstance(f, Image.Image) for f in frames):
@@ -44,7 +59,12 @@ def grade(
     w, h = frames[0].size
     if min(w, h) < 2 or any(f.size != (w, h) for f in frames):
         raise ValueError("expected matching frames at least two pixels wide and high")
-    if stem.weight.shape[1:] != (3, 3, 3, 3) or stem.groups != 1:
+    if (
+        stem.weight.shape[1:] != (3, 3, 3, 3)
+        or stem.groups != 1
+        or stem.stride != (1, 1, 1)
+        or stem.dilation != (1, 1, 1)
+    ):
         raise ValueError("expected a 3x3x3 RGB stem")
     mask = torch.as_tensor(mask, device="cpu").detach()
     if (
@@ -74,11 +94,22 @@ def grade(
     radius = control(light_radius, 1e-6, 16)
     light = control(light_ev, -16, 16)
     mix = control(reference_mix, 0, 1)
-    if reference is not None:
-        if not isinstance(reference, Image.Image) or min(reference.size) == 0:
-            raise ValueError("expected a reference image")
-        pixels = torch.from_numpy(np.array(reference.convert("RGB")))
-        tone = _linear(pixels.float() / 255).mean((0, 1)).view(1, 3, 1, 1)
+    if reference is None and not (mix == 1).all():
+        raise ValueError("reference_mix requires a reference")
+    means = _reference_means(reference, stem) if reference is not None else None
+
+    # Weight each output channel by its filter energy in the input and opponent axes.
+    scales = []
+    for kernel in stem.weight.detach().float().cpu().unbind(2)[::-1]:
+        energy = kernel.square().sum((2, 3))
+        total_energy = energy.sum(1, keepdim=True).clamp_min(1e-20)
+        sensitivity = energy / total_energy
+        opponent = (kernel - kernel.mean(1, keepdim=True)).square().sum((1, 2, 3))
+        fraction = (opponent / total_energy[:, 0]).clamp(0, 1)
+        color = 1 + (gain[:, :, 0, 0] - 1) @ sensitivity.T
+        scales.append(
+            color[:, :, None, None] * (1 + (sat - 1) * fraction[None, :, None, None])
+        )
 
     @torch.no_grad()
     def edit(features, offset, *, delay):
@@ -95,19 +126,12 @@ def grade(
             return features
         device = features.device
         alpha = mask[span, None].to(device, torch.float32)
-        rgb = np.stack([np.asarray(f.convert("RGB")) for f in frames[span]])
-        base = _linear(
-            torch.from_numpy(rgb).to(device, torch.float32).permute(0, 3, 1, 2) / 255
-        )
-        adjusted = base
-        if reference is not None:
+        base = features[0].transpose(0, 1).float()
+        response = base
+        if means is not None:
             mass = alpha.sum((2, 3), keepdim=True).clamp_min(1e-12)
-            mean = (base * alpha).sum((2, 3), keepdim=True) / mass
-            adjusted = base + (tone.to(device) - mean) * mix[span].to(device)
-        luma = (
-            adjusted * base.new_tensor([0.2126, 0.7152, 0.0722]).view(1, 3, 1, 1)
-        ).sum(1, keepdim=True)
-        adjusted = adjusted + (sat[span].to(device) - 1) * (adjusted - luma)
+            average = (base * alpha).sum((2, 3), keepdim=True) / mass
+            response = base + (means[delay].to(device) - average) * mix[span].to(device)
         stops = ev[span].to(device)
         if light[span].any():
             x, y = position[span].to(device).split(1, dim=1)
@@ -116,15 +140,8 @@ def grade(
             stops = stops + light[span].to(device) / (
                 1 + (dx.square() + dy.square()) / radius[span].to(device).square()
             )
-        adjusted = (adjusted * gain[span].to(device) * stops.exp2()).clamp(0, 1)
-        # H3's channel means and stem bias cancel in the difference. Keep the spatial halo.
-        delta = ((_srgb(adjusted) - _srgb(base)) * alpha).transpose(0, 1).unsqueeze(0)
-        _, std = _pixel_stats(delta)
-        delta = (delta / std).to(features.dtype)
-        reflect = getattr(stem, "spatial_padding_mode", None) == "reflect"
-        if reflect:
-            delta = F.pad(delta, (1, 1, 1, 1, 0, 0), mode="reflect")
-        kernel = stem.weight[:, :, 2 - delay : 3 - delay]
-        return features + F.conv3d(delta, kernel, padding=0 if reflect else (0, 1, 1))
+        scaled = response * scales[delay][span].to(device) * stops.exp2()
+        out = torch.lerp(base, scaled, alpha).to(features.dtype)
+        return checked(features, out.transpose(0, 1).unsqueeze(0))
 
     return tuple(partial(edit, delay=delay) for delay in range(3))
