@@ -1,10 +1,14 @@
+import json
+import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase
 
 import torch
 
 from lsp import Capability, Inputs
-from lsp.memory import SceneMemory, reuse_span
+from lsp.contracts import ShotProgram
+from lsp.memory import SceneMemory, reuse_span, stitch_shots
 from lsp.scene import Sample
 
 
@@ -134,3 +138,127 @@ class MemoryTests(TestCase):
                 Capability.load(Path(__file__).resolve().parents[1] / "examples/wan"),
                 **args,
             )
+
+    def test_portable_selection_follows_track_in_new_shot(self):
+        cap = final_step()
+        grid = torch.zeros(1, 16, 5, 32, 48)
+        grid[:, :, 1, :8, 6:18] = 2
+        grid[:, :, 2, :8, 12:24] = 4
+        source = Inputs(
+            prompt="cup",
+            target_region=(0, 0, 0.25, 0.25),
+            path=((0, 0.125, 0.125), (1, 0.625, 0.125)),
+        )
+        sample = Sample(cap.model, grid)
+        memory = SceneMemory()
+        memory.save("kitchen", sample, light="morning")
+        memory.save("private", sample, note="not for export")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = root / "personal.txt"
+            secret.write_text("must stay outside the archive")
+            memory.save(
+                "杯/子",
+                sample,
+                source=source,
+                identity="chipped cup",
+                pose={"handle": "left"},
+                references=[str(secret)],
+            )
+            folder = root / "snapshot"
+            memory.dump(folder, names=["kitchen", "杯/子"])
+            self.assertEqual(
+                {f.name for f in folder.iterdir()},
+                {"memory.json", "0.safetensors", "1.safetensors"},
+            )
+            manifest = (folder / "memory.json").read_text()
+            self.assertNotIn("not for export", manifest)
+            self.assertNotIn(secret.read_text(), manifest)
+            secret.unlink()
+            moved = folder.rename(root / "new-project")
+            restored = SceneMemory.load(moved)
+            with self.assertRaises(FileExistsError):
+                memory.dump(moved, names=["private"])
+
+        self.assertEqual(restored.names, ("kitchen", "杯/子"))
+        loaded, facts = restored.recall("杯/子")
+        self.assertEqual(loaded.model, sample.model)
+        self.assertEqual(loaded.grid.device.type, "cpu")
+        self.assertEqual(facts["source"], source)
+        self.assertEqual(facts["references"], [str(secret)])
+        self.assertEqual(facts["identity"], "chipped cup")
+        self.assertEqual(facts["pose"], {"handle": "left"})
+        loaded.grid.zero_()
+        with self.assertRaises(ValueError):
+            restored.reuse("kitchen", cap)
+        with self.assertRaises(ValueError):
+            restored.reuse("杯/子", final_step("qwen-image"))
+        hook = restored.reuse("杯/子", cap, source_frame=1, target_frame=3, length=2)
+        target = Inputs(prompt="cup", target_region=(0.5, 0.75, 0.75, 1))
+        blank = torch.zeros_like(grid)
+        expected = blank.clone()
+        expected[:, :, 3, 24:, 24:36] = 2
+        expected[:, :, 4, 24:, 24:36] = 4
+        torch.testing.assert_close(hook(blank, cap.steps - 1, 0, target), expected)
+
+    def test_invalid_snapshots(self):
+        sample = Sample(final_step().model, torch.zeros(1, 16, 5, 32, 48))
+        memory = SceneMemory()
+        memory.save("scene", sample)
+        memory.save("bad", sample, weight=float("nan"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "snapshot"
+            for names in ([], ["scene", "scene"], ["bad"]):
+                with self.assertRaises(ValueError):
+                    memory.dump(root, names=names)
+                self.assertFalse(root.exists())
+            memory.dump(root, names=["scene"])
+            manifest = root / "memory.json"
+            original = json.loads(manifest.read_text())
+            slot = original["slots"][0]
+            for patch in (
+                {"version": 2},
+                {"format": "other"},
+                {"slots": [slot, slot]},
+                {"slots": [slot | {"path": "../other.safetensors"}]},
+                {"slots": [slot | {"source": {"target_region": [1, 0, 0, 1]}}]},
+                {"slots": [slot | {"facts": {"bad": float("inf")}}]},
+            ):
+                manifest.write_text(json.dumps(original | patch))
+                with self.subTest(patch=patch), self.assertRaises(ValueError):
+                    SceneMemory.load(root)
+            manifest.write_text(json.dumps(original))
+            data = root / "0.safetensors"
+            outside = data.rename(root.parent / "outside")
+            data.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                SceneMemory.load(root)
+            data.unlink()
+            data.write_bytes(outside.read_bytes() + b"changed")
+            with self.assertRaises(ValueError):
+                SceneMemory.load(root)
+
+    def test_continuation_chain_skips_each_overlap_once(self):
+        a, b, c = (list(range(i, i + 124)) for i in (0, 200, 400))
+        full = ShotProgram(op="continue", overlap=22)
+        cut = ShotProgram(op="continue", overlap=5, after_frames=90)
+        self.assertEqual(stitch_shots(a, [(full, b), (cut, c)]), a + b[22:90] + c[5:])
+        self.assertEqual(len(stitch_shots(a, [(full, b), (full, c)])), 328)
+        small = SimpleNamespace(size=(384, 256))
+        large = SimpleNamespace(size=(1344, 768))
+        for first, rest in (
+            ([small] * 124, [(full, [large] * 124)]),
+            (a[:-1], []),
+            (a, [(full, b[:-1])]),
+            (a, [(ShotProgram(op="reframe"), b)]),
+            (a, [(full.model_copy(update={"overlap": 7}), b)]),
+            (
+                a,
+                [
+                    (full, b),
+                    (ShotProgram(op="continue", overlap=5, after_frames=12), c),
+                ],
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                stitch_shots(first, rest)
