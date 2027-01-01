@@ -43,3 +43,53 @@ The hook unpacks Qwen's 2×2 patches, keeps Wan's temporal grid, and reverses pe
 `iterations` ranges from 1 to 8. `max_delta` lies in (0, 1] and bounds the absolute change of each latent element across all iterations **per callback**. A bounded step need not lower every loss. Saturation and low precision can also produce an unchanged latent, which the runtime rejects if no selected callback had any effect.
 
 The run report marks a custom hook. Keep the hook source, loss and settings with your experiment because the manifest does not serialize Python code. The hosted worker and CLI replay cannot execute this hook. Offline CPU tests use reduced, randomly initialized Diffusers VAEs and scheduler fixtures. They establish gradient flow and layout handling only. The [H3 return example](gpu-check.md#minimax-h3-on-colab-g4) performed decoder feedback on a real clip. Full-frame optimization at native resolution has a different memory cost.
+
+## Keep a local structure stable in an H3 sample
+
+Use `refine_region` after an edit when you have an aligned reference for a
+specific structure, such as a window beside a moving subject. Supply all 124
+reference frames as RGB PIL images or a CPU uint8 THWC array. Only pixels in
+the nonempty boolean THW mask contribute to the score. Exclude the intended
+movement from this objective.
+
+```python
+import torch
+from lsp.camera import subject_mask
+from lsp.refine import refine_region
+
+mask = torch.zeros((124, *sample.size[::-1]), dtype=torch.bool)
+mask[48:57, 32:112, 16:80] = True
+# moving_subject is a matching THW boolean track.
+mask &= ~moving_subject
+editable = subject_mask(mask.float()) & ~subject_mask(moving_subject.float())
+if editable.any():
+    fitted, report = refine_region(
+        vae, sample, reference_frames, mask,
+        editable=editable, iterations=2, max_delta=0.04,
+    )
+```
+
+Without `editable`, the function selects every H3 latent cell touched by
+the mask in its causal time window and 16×16 spatial patch. An explicit
+nonempty boolean latent THW mask replaces that selection. Only those latent
+cells may change. Decoder attention, spatial tiles and temporal overlap can
+still affect pixels outside the objective. Check surrounding frames separately.
+
+The function freezes the VAE in evaluation mode and uses its float32 weights.
+Each pass measures normalized MSE after rounding the selected RGB values to
+8 bits. Gradient steps use the unrounded values. The best candidate in the
+sample's original precision wins only on strict improvement. Saturation, a
+tight delta bound or low latent precision can leave the original unchanged.
+The report includes `before_mse`, `after_mse`, `applied`, `max_abs_delta`,
+the number of selected `frames` and the number of update `iterations`.
+
+The pinned decoder advances by five latent tokens per 17 output frames.
+Feedback decodes seven tokens at full spatial extent for each selected block.
+If the selection touches its leading five-frame cross-fade, it also includes
+the previous block in the same decode, for twelve tokens total. The final
+block includes the remaining five frames. Blocks accumulate gradients one at
+a time, which can repeat work for overlapping selections. Each update needs a
+forward and checkpointed backward pass plus a final score pass for the run.
+Small pixel masks still require full spatial decodes. Native-resolution
+activation memory can be substantial. The offline score comparison uses a
+reduced, randomly initialized H3 and does not establish a GPU memory budget.

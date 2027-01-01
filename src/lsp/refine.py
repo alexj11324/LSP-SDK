@@ -238,3 +238,144 @@ def refine_return(
         "max_abs_delta": (best.float() - original.float()).abs().max().item(),
         "applied": best_score < before,
     }
+
+
+@torch.inference_mode(False)
+def refine_region(
+    vae, sample, reference_frames, mask, *, editable=None, iterations=2, max_delta=0.04
+):
+    """Fit selected RGB8 pixels anywhere in a shot, keeping only a strict improvement.
+
+    The THW pixel mask selects the objective. An explicit THW latent mask replaces
+    its default H3 projection as the write boundary.
+    """
+    import numpy as np
+
+    from .camera import subject_mask
+
+    _limits(iterations, max_delta)
+    if sample.model != MODELS["minimax-h3"] or sample.grid.dtype not in (
+        torch.float32,
+        torch.float16,
+        torch.bfloat16,
+    ):
+        raise ValueError("expected a MiniMax H3 sample")
+    shape = (sample.model.frames, *sample.size[::-1])
+    mask = torch.as_tensor(mask, device="cpu")
+    if mask.dtype != torch.bool or mask.shape != shape or not mask.any():
+        raise ValueError("expected nonempty boolean THW pixel mask")
+    if editable is None:
+        editable = subject_mask(mask.float())
+    editable = torch.as_tensor(editable)
+    if (
+        editable.dtype != torch.bool
+        or editable.shape != sample.grid.shape[2:]
+        or not editable.any()
+    ):
+        raise ValueError("expected nonempty boolean THW latent editable mask")
+    rgb = np.asarray(reference_frames)
+    if rgb.dtype != np.uint8 or rgb.shape != (*shape, 3):
+        raise ValueError("expected matching full RGB8 reference frames")
+    if (
+        vae.config.clip_length != 17
+        or vae.config.token_drop != 3
+        or vae.temporal_compression_ratio != 4
+        or vae.spatial_compression_ratio != 16
+        or vae.tokens_chunk_size != 5
+        or vae.token_overlap != 2
+        or vae.frame_overlap != 5
+    ):
+        raise ValueError("unsupported H3 temporal or spatial layout")
+
+    vae = _checkpoint_h3(vae.eval().requires_grad_(False))
+    mean, std = _latent_stats(vae, 24, vae.device)
+    pixel_mean, pixel_std = _pixel_stats(mean)
+    original = sample.grid.to(device=vae.device, copy=True)
+    active = editable.to(vae.device)
+    frames = mask.flatten(1).any(1)
+    count = 3 * int(torch.count_nonzero(mask))
+    # Seven 7-token decodes advance by five tokens each. The last owns the
+    # remaining five frames. Include the previous clip for its native cross-fade.
+    spans = []
+    for i in range(7):
+        start = i * 17
+        stop = start + 17 if i < 6 else len(mask)
+        if not frames[start:stop].any():
+            continue
+        overlap = i > 0 and bool(frames[start : start + 5].any())
+        tokens = slice((i - 1 if overlap else i) * 5, i * 5 + 7)
+        selected = mask[start:stop].clone()  # Autograd must save a non-inference index.
+        target = torch.from_numpy(rgb[start:stop][selected.numpy()])
+        spans.append((tokens, 17 if overlap else 0, selected, target))
+
+    def evaluate(candidate, grad):
+        error = 0.0
+        for tokens, offset, selected, target in spans:
+            leaf = (
+                candidate[:, :, tokens]
+                .float()
+                .detach()
+                .requires_grad_(grad is not None)
+            )
+            decoded = vae.decode(leaf * std + mean, return_dict=False)[0]
+            if decoded.shape != (1, 3, offset + 22, *shape[1:]):
+                raise ValueError("invalid decoded H3 region")
+            window = decoded[0, :, offset : offset + len(selected)]
+            values = window.permute(1, 2, 3, 0)[selected.to(vae.device)]
+            if not torch.isfinite(values).all():
+                raise ValueError("non-finite H3 feedback pixels")
+            pixels = (values * pixel_std.flatten() + pixel_mean.flatten()).clamp(
+                0, 1
+            ) * 255
+            target = target.to(vae.device, dtype=torch.float32)
+            error += (
+                (pixels.detach().round() - target)
+                .square()
+                .sum(dtype=torch.float64)
+                .item()
+            )
+            if grad is not None:
+                (update,) = torch.autograd.grad(
+                    (pixels - target).square().sum() / count, leaf
+                )
+                grad[:, :, tokens] += update
+            del decoded, window, values, pixels
+        return error / count / 255**2
+
+    candidate = best = original
+    for step in range(iterations + 1):
+        with torch.set_grad_enabled(step < iterations):
+            grad = (
+                torch.zeros_like(original, dtype=torch.float32)
+                if step < iterations
+                else None
+            )
+            score = evaluate(candidate, grad)
+            if step == 0:
+                before = best_score = score
+            elif score < best_score:
+                best, best_score = candidate, score
+            if grad is None or score == 0:
+                break
+            if not torch.isfinite(grad).all():
+                raise ValueError("non-finite H3 region gradient")
+            selected = grad[:, :, active]
+            rms = selected.square().mean().sqrt()
+            if not rms:
+                break
+            direction = (selected / rms.clamp_min(1e-12)).clamp(-1, 1)
+            candidate = candidate.clone()
+            candidate[:, :, active] = _bounded(
+                candidate[:, :, active].float() - direction * (max_delta / iterations),
+                original[:, :, active],
+                max_delta,
+            )
+    result = Sample(sample.model, best) if best_score < before else sample
+    return result, {
+        "frames": int(frames.sum()),
+        "iterations": step,
+        "before_mse": before,
+        "after_mse": best_score,
+        "max_abs_delta": (best.float() - original.float()).abs().max().item(),
+        "applied": best_score < before,
+    }
