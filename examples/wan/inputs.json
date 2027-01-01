@@ -1,0 +1,21 @@
+{
+  "prompt": "A single shiny bright red rubber ball rolling slowly from left to right on a light wooden tabletop. Plain pale blue background, soft daylight, fixed wide shot. A round red ball is the only object.",
+  "target_region": [
+    0.08,
+    0.28,
+    0.42,
+    0.72
+  ],
+  "path": [
+    [
+      0.0,
+      0.22,
+      0.5
+    ],
+    [
+      1.0,
+      0.78,
+      0.5
+    ]
+  ]
+}

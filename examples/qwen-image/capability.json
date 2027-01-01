@@ -1,0 +1,24 @@
+{
+  "schema_id": "lsp.capability/v1",
+  "id": "spatial-placement",
+  "version": "0.1.0",
+  "sdk": "0.1.0",
+  "model": {
+    "id": "Qwen/Qwen-Image",
+    "revision": "75e0b4be04f60ec59a75f475837eced720f823b6",
+    "adapter": "qwen-image@0.1.0",
+    "layout": "B(H/16 W/16)C",
+    "frames": 1,
+    "scheduler": "FlowMatchEulerDiscreteScheduler",
+    "license": "Apache-2.0",
+    "hook": "denoise.post_step"
+  },
+  "steps": 12,
+  "program": {
+    "op": "transport",
+    "start": 4,
+    "stop": 8,
+    "strength": 0.65
+  },
+  "validation": "pending"
+}

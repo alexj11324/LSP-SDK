@@ -1,0 +1,52 @@
+{
+  "prompt": "A single uninterrupted hand-painted Japanese cel animation shot from a ferry deck in the blue hour. The calm blue sea reflects warm points of light from a small harbor town. A continuous mountain ridge, a few soft white clouds and blue twilight sky rise above the waterfront. A covered bronze lamp sits on a straight iron railing in the foreground. Maintain the exact structure and lighting of the surrounding pixels. Extend the water, distant hills and buildings naturally in the gaps. No extra figures, birds, props, cuts or lettering.",
+  "resolution": "1344x768",
+  "target_region": [
+    0.254,
+    0.01,
+    0.748,
+    1.0
+  ],
+  "protect": [
+    [
+      12,
+      0,
+      0.5338541666666666,
+      0.16889880952380953,
+      0.8984375
+    ]
+  ],
+  "path": [
+    [
+      0.0,
+      0.5,
+      0.5
+    ],
+    [
+      1.0,
+      0.536,
+      0.496
+    ]
+  ],
+  "rigid_layers": [
+    {
+      "disparity": 1.0,
+      "tracks": [
+        [
+          0,
+          0.13,
+          0.526,
+          0.193,
+          0.746
+        ],
+        [
+          0,
+          0,
+          0.728,
+          0.296,
+          1
+        ]
+      ]
+    }
+  ]
+}

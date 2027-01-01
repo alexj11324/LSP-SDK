@@ -1,0 +1,41 @@
+{
+  "prompt": "One continuous hand-painted cel animation shot, viewed from a ferry at twilight over a calm blue harbor. In the night sky beyond the town bright coral fireworks gradually bloom in perfect radial starbursts, glitter and fade into sparks. An orange firework blooms in the sky on the right. Fine glowing trails and stars over the distant mountain ridge, framed under the dark canopy. Keep the same harbor, water, railing, warm lights and cast already in the shot. The only new elements are fireworks in the distant sky. No text or cuts.",
+  "resolution": "1344x768",
+  "target_region": [
+    0.254,
+    0.01,
+    0.748,
+    1.0
+  ],
+  "protect": [
+    [
+      12,
+      0,
+      0.5338541666666666,
+      0.16889880952380953,
+      0.8984375
+    ]
+  ],
+  "regions": [
+    {
+      "name": "western sky",
+      "box": [
+        0.0,
+        0.125,
+        0.38,
+        0.5
+      ],
+      "noise": 0.98
+    },
+    {
+      "name": "eastern sky",
+      "box": [
+        0.625,
+        0.125,
+        1.0,
+        0.5
+      ],
+      "noise": 0.97
+    }
+  ]
+}

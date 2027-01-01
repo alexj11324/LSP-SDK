@@ -1,0 +1,20 @@
+LSP SDK
+
+The motion, attention, feedback and scene editing interfaces follow the public
+descriptions of Latent Space Programming from Carnegie Mellon University.
+https://latent-space-programming.github.io/
+
+Parts of src/lsp/vision.py, camera.py and seams.py adapt temporal filtering,
+occlusion handling and edge correction from White-Box Latent Space Programming,
+copyright (c) 2026 chenelex5-gif, licensed under the MIT License.
+https://github.com/chenelex5-gif/whitebox-latent-space-programming/tree/0af952aa0b608b840af54dda4d2f9466074827e5
+The MIT notice is included in src/lsp/whitebox.LICENSE.
+
+The PyTorch region rules and release schedule are based on the semantics of
+Agentic Video Control Cookbook by haoz19, licensed under Apache-2.0.
+https://github.com/haoz19/agentic-video-control-cookbook/tree/074b38c1bcfe423dd2bf5aca0dd7e84088724032
+The SDK uses its own adapters, scheduler callbacks and inference workflow.
+
+No model weights are distributed in this package. Model licenses apply separately.
+MiniMax H3 is licensed under the MiniMax H3 Community License Agreement, Copyright © 2026 MiniMax. All Rights Reserved.
+https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/LICENSE
