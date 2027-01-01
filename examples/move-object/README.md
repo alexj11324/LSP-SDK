@@ -31,6 +31,6 @@ The default uses the frozen video encoder and decoder on a CUDA device. It runs 
 
 - Set `program.motion_frames` to a half-open interval of zero-based indices, such as `[12, 92]`, to leave earlier and later frames alone. Times along the path span this interval. Supply any `protect` tracks in absolute shot frames.
 - For local denoising, set `program.repair` in (0, 1], give the capability at least two steps and raise the caller's budget accordingly. The sampler anchors destination and protected cells while repairing the old footprint and nearby cells.
-- For a caller-owned tracker and custom motion law, pass its mask, path and background taps to `lsp.object_motion.object_transport`. Supply the returned editors to `lsp.scene.encode` with `separate_time=True`.
+- For a caller-owned tracker and custom motion law, pass its mask, path and background taps to `lsp.object_motion.object_transport`. The H3 workflow sets `margin=2` to move the spatial filter response and soft edges around the track. A zero margin is appropriate for features already confined to the mask. Supply the returned editors to `lsp.scene.encode` with `separate_time=True`.
 
 A fixed-view background estimate can fail under parallax, occlusion or lighting changes. The operator translates the observed appearance. It does not infer new poses, spin, contact shadows, forces, or the geometry of a hidden object. Inspect the rendered frames before accepting the result.

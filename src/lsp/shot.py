@@ -288,8 +288,9 @@ def _move_object(runtime, request, frames):
         matte if protected is None else np.maximum(matte, protected),
         vae.encoder.conv_in,
     )
+    # One pixel for the H3 stem's 3x3 spatial filter, one for soft segmentation edges.
     taps, target, source_path = object_transport(
-        inputs, matte, background, protected=protected
+        inputs, matte, background, protected=protected, margin=2
     )
     support = motion_support(matte, target, protected)
     if not support.any():

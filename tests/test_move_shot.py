@@ -159,6 +159,7 @@ class ObjectShot(unittest.TestCase):
             pixels, changed, torch.from_numpy(mask).bool(), locked, 1, radius=2
         )
         self.assertEqual(out[1].getpixel((17, 29)), (255, 255, 255))
+        self.assertEqual(out[1].getpixel((10, 29)), (255, 255, 255))
         for index in (0, 5, 6):
             self.assertEqual(out[index].tobytes(), pixels[index].tobytes())
         for frame in out:

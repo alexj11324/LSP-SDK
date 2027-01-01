@@ -40,10 +40,12 @@ def _support(matte):
     return field >= 0.5
 
 
-def object_transport(inputs, matte, background, *, protected=None):
-    """Return three H3 stem editors, the visible destination matte and the source path."""
+def object_transport(inputs, matte, background, *, protected=None, margin=0):
+    """Move masked features plus the foreground response in a surrounding pixel band."""
     mask = _support(matte)
     frames, height, width = mask.shape
+    if type(margin) is not int or not 0 <= margin < min(height, width):
+        raise ValueError("expected a nonnegative feature margin smaller than the frame")
     if not inputs.path or not 2 <= frames <= 124:
         raise ValueError("expected an absolute object path and 2 to 124 frames")
     locked = _support(protected) if protected is not None else None
@@ -108,17 +110,30 @@ def object_transport(inputs, matte, background, *, protected=None):
         base = features[0].transpose(0, 1)
         origin = mask[span, None].to(device)
         alpha = target[span, None].to(device)
-        recover = origin & reliable.to(device)
+        erase, paste = origin, alpha > 0
+        if margin:
+            # A spatial convolution sees the object just outside the tracker mask.
+            erase = F.max_pool2d(origin.float(), 2 * margin + 1, 1, margin).bool()
+            paste = F.max_pool2d(alpha, 2 * margin + 1, 1, margin).bool()
+            if locked is not None:
+                lock = locked[span, None].to(device)
+                erase &= ~lock
+                paste &= ~lock
+        recover = erase & reliable.to(device)
         plate = torch.where(recover, tap.to(device), base)
-        if (origin & ~recover).any():
-            visible = ~origin | recover
+        if (erase & ~recover).any():
+            visible = ~erase | recover
             if locked is not None:
                 visible &= ~locked[span, None].to(device)
             plate = _fill(plate.float(), visible.float())
-        shifted = _translate(base.float() * origin, delta[span].to(device))
-        shifted.masked_fill_(alpha == 0, 0)
+        # Carry only the difference from the clean plate around the silhouette.
+        # Copying full features in this band would drag the old background along.
+        subject = torch.where(origin, base, base - plate) if margin else base
+        subject = subject.masked_fill(~erase, 0)
+        shifted = _translate(subject.float(), delta[span].to(device))
+        shifted.masked_fill_(~paste, 0)
         out = shifted + (1 - alpha) * plate
-        affected = (origin | (alpha > 0)) & moving[span, None, None, None].to(device)
+        affected = (erase | paste) & moving[span, None, None, None].to(device)
         out = torch.where(affected, out.to(base.dtype), base)
         return out.transpose(0, 1).unsqueeze(0)
 
@@ -180,9 +195,9 @@ def keep_surroundings(frames, edited, support, protected, start, *, radius):
             continue
         i = start + j
         mask = Image.fromarray(changed.numpy()).convert("L")
-        # Dilate before blurring to keep the subject fully opaque, even on thin edges.
-        alpha = mask.filter(MaxFilter(3)).filter(BoxBlur(radius))
-        alpha = Image.composite(mask, alpha, mask)
+        # Don't blend the old antialiased outline back into the recovered background.
+        solid = mask.filter(MaxFilter(5))
+        alpha = Image.composite(solid, solid.filter(BoxBlur(radius)), solid)
         if protected is not None:
             alpha.paste(0, mask=Image.fromarray(protected[j] >= 0.5))
         output[i] = Image.composite(edited[i], frames[i], alpha)
