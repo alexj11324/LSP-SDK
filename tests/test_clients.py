@@ -1,11 +1,36 @@
+import base64
+import hashlib
 import json
 import os
 import unittest
+from dataclasses import asdict
+from importlib.util import find_spec
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
-from lsp_client import Client, JobError, RunPod
+from lsp import Request
+from lsp_client import Client, Job, JobError, RunPod
+
+
+def worker_case(name="wan"):
+    example = Path(__file__).resolve().parents[1] / "examples" / name
+    payload = {
+        "capability": json.loads((example / "capability.json").read_text()),
+        "inputs": json.loads((example / "inputs.json").read_text()),
+        "seed": 1,
+        "max_inference_steps": 30,
+    }
+    request = Request.model_validate_json(json.dumps(payload))
+    media = b"worker bytes"
+    report = {
+        "request": request.model_dump(mode="json"),
+        "capability_digest": request.capability.digest,
+        "media": "video.mp4",
+        "sha256": hashlib.sha256(media).hexdigest(),
+    }
+    return payload, {"media": base64.b64encode(media).decode(), "report": report}
 
 
 class ClientTests(unittest.TestCase):
@@ -64,6 +89,99 @@ class ClientTests(unittest.TestCase):
         self.assertNotEqual(
             run.headers["idempotency-key"], cancel.headers["idempotency-key"]
         )
+
+    def test_resume_explicit_resource_after_restart_and_id_reuse(self):
+        self.reply({"id": "same", "status_url": "/v1/runs/same"})
+        run = self.host.capabilities.run("place", "0.1.0", {})
+        restored = Job(**json.loads(json.dumps(asdict(run))))
+        fresh = Client("hosted-key", "https://studio.example")
+        self.reply({"status": "completed"})
+        self.reply({"status": "running"})
+        fresh.jobs.wait(restored)
+        fresh.jobs.get(Job("same", "/v1/jobs/same"))
+        self.assertEqual(
+            [r.url.path for r in self.requests[-2:]], ["/v1/runs/same", "/v1/jobs/same"]
+        )
+        for path in (
+            "/v1/jobs/other",
+            "/v1/runs/same/../other",
+            "https://other.example/v1/runs/same",
+        ):
+            with self.assertRaises(ValueError):
+                Job("same", path)
+        self.reply({"id": "submitted", "status_url": "/v1/runs/wrong"})
+        with self.assertRaises(ValueError):
+            fresh.capabilities.run("place", "0.1.0", {})
+
+    def test_verified_worker_output_matches_the_submitted_request_and_bytes(self):
+        payload, output = worker_case()
+        self.reply({"id": "job", "status": "IN_QUEUE"})
+        job_id = self.pod.submit(payload, 5000)
+        self.reply({"id": job_id, "status": "COMPLETED", "output": output})
+        restored = RunPod("endpoint", "provider-key")
+        self.assertEqual(restored.wait_verified(job_id, payload), output)
+        self.assertEqual([r.method for r in self.requests], ["POST", "GET"])
+
+    def test_verified_worker_rejects_misdelivery_and_tampering(self):
+        payload, output = worker_case()
+        report = output["report"]
+        job = {"id": "job", "status": "COMPLETED", "output": output}
+        for change in (
+            {"sha256": "0" * 64},
+            {"media": "../video.mp4"},
+            {"capability_digest": "0" * 64},
+            {"request": {**report["request"], "seed": True}},
+            {"request": {**report["request"], "inputs": {"prompt": "private"}}},
+            {"keyframes": {"first_frame": "unrequested"}},
+            {"pictures": ["unrequested"]},
+            {"status": "FAILED"},
+            {"weights_before": "initial", "weights_after": "different"},
+            {"error": "private"},
+        ):
+            self.reply({**job, "output": {**output, "report": {**report, **change}}})
+            with self.assertRaises(ValueError) as caught:
+                self.pod.wait_verified("job", payload)
+            self.assertNotIn("private", str(caught.exception))
+        for invalid in (
+            {**job, "id": "wrong"},
+            {**job, "error": "private"},
+            {**job, "output": {"error": "private"}},
+            {**job, "output": {**output, "media": "not base64!"}},
+            {**job, "output": {**output, "media": "YWJj"}},
+            {**job, "output": {**output, "media": ""}},
+        ):
+            self.reply(invalid)
+            with self.assertRaises(ValueError):
+                self.pod.wait_verified("job", payload)
+        self.reply({**job, "status": "FAILED"})
+        with self.assertRaises(JobError):
+            self.pod.wait_verified("job", payload)
+
+    def test_required_frame_missing_rejected_before_submission(self):
+        payload, _ = worker_case("night-mail")
+        with self.assertRaisesRegex(ValueError, "first frame"):
+            self.pod.submit(payload, 5000)
+        self.assertFalse(self.requests)
+
+    @unittest.skipUnless(find_spec("PIL"), "requires Pillow")
+    def test_verified_worker_checks_original_frame_contents(self):
+        from PIL import Image
+
+        payload, output = worker_case("night-mail")
+        first = Path(__file__).resolve().parents[1] / "examples/night-mail/first.png"
+        with Image.open(first) as image:
+            rgb = image.convert("RGB")
+            digest = hashlib.sha256(str(rgb.size).encode() + rgb.tobytes()).hexdigest()
+        for expected in (digest, "wrong"):
+            output["report"]["keyframes"] = {"first_frame": expected}
+            self.reply({"id": "job", "status": "COMPLETED", "output": output})
+            if expected == digest:
+                self.assertEqual(
+                    self.pod.wait_verified("job", payload, first_frame=first), output
+                )
+            else:
+                with self.assertRaisesRegex(ValueError, "reference"):
+                    self.pod.wait_verified("job", payload, first_frame=first)
 
     def test_runpod_queue_and_cancel_contract(self):
         self.reply({"id": "job-u1", "status": "IN_QUEUE"})

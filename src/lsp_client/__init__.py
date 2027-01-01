@@ -1,5 +1,8 @@
 """Synchronous clients for hosted LSP capabilities and Runpod queue endpoints."""
 
+import base64
+import hashlib
+import json
 import math
 import os
 import re
@@ -121,9 +124,9 @@ class RunPod(_API):
 
             payload = attach(payload, first_frame, last_frame)
         elif "capability" in payload:
-            from lsp.keyframes import parse_request
+            from lsp.keyframes import decode, parse_request
 
-            parse_request(payload, with_frames=False)
+            decode(parse_request(payload, with_frames=False), {})
         body = {"input": payload, "policy": {"executionTimeout": timeout_ms}}
         return _identifier(self._request("POST", "/run", body=body).get("id"))
 
@@ -136,6 +139,57 @@ class RunPod(_API):
             raise TypeError("Expected a JSON object in Runpod output")
         return job["output"]
 
+    def wait_verified(
+        self,
+        job_id: str,
+        payload: dict,
+        timeout: float = 300,
+        *,
+        first_frame: Path | None = None,
+        last_frame: Path | None = None,
+    ) -> dict:
+        """Wait for this SDK's worker and verify its report against the original inputs."""
+        from lsp.keyframes import attach, decode, parse_request
+        from lsp.runtime import _image_digest
+
+        frames = {}
+        if first_frame is not None or last_frame is not None:
+            frames = attach(payload, first_frame, last_frame)["keyframes"]
+        req = parse_request(payload, with_frames=bool(frames))
+        expected = {k: _image_digest(v) for k, v in decode(req, frames).items()}
+        job = self._wait(f"/status/{_identifier(job_id)}", timeout)
+        if job.get("id", job_id) != job_id or job.get("error"):
+            raise ValueError("Runpod returned a different job or reported an error")
+        output = job.get("output")
+        if not isinstance(output, dict) or output.keys() != {"report", "media"}:
+            raise ValueError("Expected an SDK worker result")
+        report = output["report"]
+        if not isinstance(report, dict) or report.get("error") or "status" in report:
+            raise ValueError("Missing or failed SDK report")
+        if report.get("weights_before") != report.get("weights_after"):
+            raise ValueError("Worker reported a model weight change")
+        if report.get("capability_digest") != req.capability.digest:
+            raise ValueError("Capability digest mismatch")
+        # Compare the full JSON contract, including seed and step budget. Python equates True and 1.
+        if json.dumps(report.get("request"), sort_keys=True) != json.dumps(
+            req.model_dump(mode="json"), sort_keys=True
+        ):
+            raise ValueError("Worker request mismatch")
+        if report.get("keyframes", {}) != expected or report.get("pictures", []) != []:
+            raise ValueError("Worker reference mismatch")
+        name = "image.png" if req.capability.model.frames == 1 else "video.mp4"
+        encoded = output["media"]
+        if (
+            report.get("media") != name
+            or not isinstance(encoded, str)
+            or not 0 < len(encoded) <= 8_000_000
+        ):
+            raise ValueError("Invalid inline media")
+        media = base64.b64decode(encoded, validate=True)
+        if not media or hashlib.sha256(media).hexdigest() != report.get("sha256"):
+            raise ValueError("Media digest mismatch")
+        return output
+
     def cancel(self, job_id: str) -> dict:
         return self._request("POST", f"/cancel/{_identifier(job_id)}")
 
@@ -144,6 +198,11 @@ class RunPod(_API):
 class Job:
     id: str
     status_url: str
+
+    def __post_init__(self):
+        job_id = _identifier(self.id)
+        if self.status_url not in (f"/v1/jobs/{job_id}", f"/v1/runs/{job_id}"):
+            raise ValueError("Status path must match the job or run ID")
 
 
 def _key(value: str | None) -> str:
@@ -159,14 +218,16 @@ class _Jobs:
         self._api = api
         self._run_ids: set[str] = set()
 
-    def _path(self, job_id: str) -> str:
+    def _path(self, job_id: str | Job) -> str:
+        if isinstance(job_id, Job):
+            return job_id.status_url
         resource = "runs" if job_id in self._run_ids else "jobs"
         return f"/v1/{resource}/{_identifier(job_id)}"
 
-    def get(self, job_id: str) -> dict:
+    def get(self, job_id: str | Job) -> dict:
         return self._api._request("GET", self._path(job_id))
 
-    def wait(self, job_id: str, timeout: float = 300) -> dict:
+    def wait(self, job_id: str | Job, timeout: float = 300) -> dict:
         return self._api._wait(self._path(job_id), timeout)
 
     def cancel(self, job_id: str, *, idempotency_key: str | None = None) -> dict:
@@ -194,9 +255,14 @@ class _Capabilities:
             "POST", path, key=_key(idempotency_key), body={"inputs": inputs}
         )
         job_id = _identifier(job.get("job_id", job.get("id")))
-        if httpx.URL(job.get("status_url", "")).path == f"/v1/runs/{job_id}":
+        path = httpx.URL(job.get("status_url", f"/v1/jobs/{job_id}")).path
+        handle = Job(job_id, path)
+        # Preserve bare-ID compatibility. A persisted handle carries its own route.
+        if path == f"/v1/runs/{job_id}":
             self._api.jobs._run_ids.add(job_id)
-        return Job(job_id, self._api.jobs._path(job_id))
+        else:
+            self._api.jobs._run_ids.discard(job_id)
+        return handle
 
 
 class Client(_API):

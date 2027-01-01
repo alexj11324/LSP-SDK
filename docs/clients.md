@@ -1,6 +1,6 @@
 # Hosted LSP and Runpod clients
 
-Both clients are synchronous and require Python 3.11+ and HTTPX. They are independent of the local model runtime. Keep credentials on the calling server, out of inputs, logs and source control.
+Both clients are synchronous and require Python 3.11+ and HTTPX. Neither client needs local model weights or GPU dependencies. Keep credentials on the calling server, out of inputs, logs and source control.
 
 ## Invoke a hosted capability
 
@@ -8,7 +8,8 @@ This client targets the [proposed v1 Studio API](MVP_PLAN.md#84-公共-rest-与�
 
 ```python
 import os
-from lsp_client import Client
+from dataclasses import asdict
+from lsp_client import Client, Job
 
 client = Client(api_key=os.environ["LSP_API_KEY"])
 job = client.capabilities.run(
@@ -17,12 +18,17 @@ job = client.capabilities.run(
     inputs={"prompt": "two objects", "target_region": [0.2, 0.2, 0.5, 0.5]},
     idempotency_key=os.environ["LSP_OPERATION_ID"],
 )
-result = client.jobs.wait(job.id, timeout=300)
+saved = asdict(job)  # Persist this record before polling.
+result = client.jobs.wait(Job(**saved), timeout=300)
 ```
 
-The client posts `{"inputs": ...}` to the versioned capability's `/runs` route and reads `job_id` or `id` from the response. `client.jobs.get(job.id)` returns one status response. `wait` returns the complete successful response. Polls use `/v1/jobs/{id}` by default. If the service returns a matching `/v1/runs/{id}` status URL, use the same client instance for subsequent polls. The client always sends its credentials to the configured origin.
+The client posts `{"inputs": ...}` to the versioned capability's `/runs` route and reads `job_id` or `id` from the response. `client.jobs.get(job)` returns one status response. `wait` returns the complete successful response.
 
-Each hosted write has an `Idempotency-Key`. For retries across processes or lost responses, persist a unique key **before** the first request and pass it again with the same payload. Omitting the key generates a new UUID per call. The server must enforce deduplication. For cancellation, use `client.jobs.cancel(job.id, idempotency_key=...)` with a separate key. A `cancel_requested` response means cancellation is pending. Check the subsequent job status for confirmation.
+After a restart, use a client configured for the same deployment and restore the saved handle with `Job(**saved)`. It contains the ID and a matching relative path, either `/v1/jobs/{id}` or `/v1/runs/{id}`. The client always sends credentials to its configured origin. Bare IDs still work for compatibility, but default to `jobs` unless that client instance remembers a `runs` route. A bare ID cannot disambiguate resources with the same ID.
+
+Each hosted write has an `Idempotency-Key`. For retries across processes or lost responses, persist a unique key **before** the first request and pass it again with the same payload. Omitting the key generates a new UUID per call. The server must enforce deduplication. For cancellation, use `client.jobs.cancel(job.id, idempotency_key=...)` with a separate key. A `cancel_requested` response means cancellation is pending. Check the subsequent job status for confirmation. The client only implements the `/v1/jobs/{id}/cancel` endpoint. Use it only with an ID the service accepts as a job.
+
+A successful status reflects the deployment's response. The proposed API gives this client no verified capability or input digest, artifact integrity guarantee, enforced price ceiling or final billing receipt. Reconcile charges with the service. Neither a polling timeout nor an idempotency key establishes a spending limit.
 
 ## Submit to an existing Runpod Serverless queue
 
@@ -42,18 +48,21 @@ request = Request(
     max_inference_steps=30,
 )
 provider = RunPod(os.environ["RUNPOD_ENDPOINT_ID"], os.environ["RUNPOD_API_KEY"])
-job_id = provider.submit(request.model_dump(mode="json"), timeout_ms=1_800_000)
+payload = request.model_dump(mode="json")
+job_id = provider.submit(payload, timeout_ms=1_800_000)
 print(job_id, flush=True)
-output = provider.wait(job_id, timeout=1800)
+output = provider.wait_verified(job_id, payload, timeout=1800)
 ```
 
-Save the returned ID before polling. `provider.status(job_id)` and `provider.cancel(job_id)` return the provider's full response. `wait` returns the completed job's `output` object, which contains `report` and base64-encoded `media` for this worker. Check the response for `CANCELLED` to confirm cancellation.
+Save the returned ID and original payload securely before polling. `wait_verified` checks this SDK worker's normalized request (including inputs, seed and step budget), capability digest, keyframe digests, media filename and SHA-256 of the decoded bytes. It returns the worker's `report` and base64-encoded `media` in the same dictionary as `wait`. Invalid results raise `ValueError`. The unsigned report establishes consistency only. This check does not decode the image or video format, attest to inference or establish charges.
+
+For other queue handlers, `provider.wait(job_id)` returns the output dictionary without these SDK-specific checks. `provider.status(job_id)` and `provider.cancel(job_id)` return the provider's full response. Check for `CANCELLED` to confirm cancellation.
 
 The [execution policy](https://docs.runpod.io/serverless/endpoints/send-requests#execution-policies) limits active processing to `timeout_ms` (5,000 through 604,800,000 milliseconds). Queue time counts toward the provider's separate job lifetime. The client leaves that lifetime at its provider default. See the [operation reference](https://docs.runpod.io/serverless/endpoints/operation-reference) and [job states](https://docs.runpod.io/serverless/endpoints/job-states).
 
 ## Send an H3 keyframe
 
-Install the `images` extra on a client that sends local images. Use the Night Mail capability and its inputs in the example above. Pass `first_frame=Path("examples/night-mail/first.png")` to `provider.submit`, or pass `--first-frame` to `lsp submit`. An optional `last_frame` can specify the ending. Local stills must be static PNG, JPEG or WebP files up to 12 MB and two megapixels each. Together the encoded RGB fields must fit in 9,000,000 bytes. The worker caps output media at 6,000,000 bytes before base64 encoding.
+Install the `images` extra on a client that sends local images. Use the Night Mail capability and its inputs in the example above. Pass `first_frame=Path("examples/night-mail/first.png")` to `provider.submit`, or pass `--first-frame` to `lsp submit`. An optional `last_frame` can specify the ending. Pass the same unchanged frame files as keyword arguments to `wait_verified` so it can recompute the RGB digests. The queue worker accepts these temporal keyframes only, with no separate semantic picture input. Local stills must be static PNG, JPEG or WebP files up to 12 MB and two megapixels each. Together the encoded RGB fields must fit in 9,000,000 bytes. The worker caps output media at 6,000,000 bytes before base64 encoding.
 
 The queue does not accept local paths to source videos. Use the same [shot program](h3.md) in a Python process on a GPU host with access to the input files.
 
