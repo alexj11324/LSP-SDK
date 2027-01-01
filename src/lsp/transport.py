@@ -84,6 +84,18 @@ class FeatureTransport(Contract):
         return checked(x, torch.where(mask[None, None] > 0, out, x))
 
 
+def _translate(field, displacement):
+    """Move TCHW values by each frame's normalized (right, down) displacement."""
+    h, w = field.shape[-2:]
+    y, x = torch.meshgrid(
+        (torch.arange(h, device=field.device) + 0.5) / h,
+        (torch.arange(w, device=field.device) + 0.5) / w,
+        indexing="ij",
+    )
+    coords = torch.stack((x, y), dim=-1) - displacement[:, None, None]
+    return grid_sample(field, 2 * coords - 1, align_corners=False)
+
+
 def move_features(
     transport: FeatureTransport,
     inputs: Inputs,
@@ -123,6 +135,22 @@ def move_features(
         src, dst = features.new_tensor(
             plan[offset : offset + count], dtype=torch.float32
         ).unbind(1)
+        if matte is not None:
+            if matte.shape[1:] != (h, w) or features.shape[0] != 1:
+                raise ValueError("expected one clip with a matching matte")
+            plate = checked(features, background(features.clone(), offset))
+            alpha = matte[offset : offset + count].to(
+                device=features.device, dtype=torch.float32
+            )[:, None]
+            # Premultiply to avoid pulling unrelated background across the silhouette.
+            fg = features[0].transpose(0, 1).float() * alpha
+            sample = _translate(
+                torch.cat((fg, alpha), 1), (dst - src) * transport.strength
+            )
+            out = (
+                sample[:, :-1] + (1 - sample[:, -1:]) * plate[0].transpose(0, 1).float()
+            )
+            return out.transpose(0, 1).unsqueeze(0).to(features.dtype)
         src = src[:, None, None]
         dst = dst[:, None, None]
         radius = src.new_tensor(half)
@@ -132,21 +160,6 @@ def move_features(
             indexing="ij",
         )
         grid = torch.stack((x, y), dim=-1)
-        if matte is not None:
-            if matte.shape[1:] != (h, w) or features.shape[0] != 1:
-                raise ValueError("expected one clip with a matching matte")
-            plate = checked(features, background(features.clone(), offset))
-            alpha = matte[offset : offset + count].to(
-                device=features.device, dtype=torch.float32
-            )[:, None]
-            coords = 2 * (grid + (src - dst) * transport.strength) - 1
-            # Premultiply to avoid pulling unrelated background across the silhouette.
-            fg = features[0].transpose(0, 1).float() * alpha
-            sample = grid_sample(torch.cat((fg, alpha), 1), coords, align_corners=False)
-            out = (
-                sample[:, :-1] + (1 - sample[:, -1:]) * plate[0].transpose(0, 1).float()
-            )
-            return out.transpose(0, 1).unsqueeze(0).to(features.dtype)
         # At the patch use rigid translation, tapering to zero at frame boundaries.
         taper = torch.minimum(
             grid / (dst - radius), (1 - grid) / (1 - dst - radius)
