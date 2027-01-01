@@ -143,8 +143,11 @@ def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
     expected = {(i, layer) for i in range(start, stop) for layer in layers}
     step = rows = scores = text_length = None
 
+    has_vision = False
+
     def check_prompt(module, args, kwargs):
-        nonlocal text_length
+        nonlocal text_length, has_vision
+        has_vision = kwargs.get("image_grid_thw") is not None
         ids = kwargs["input_ids"]
         if (
             ids.ndim != 2
@@ -222,7 +225,8 @@ def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
                 if (
                     text_length != len(indices)
                     or prefix < 0
-                    or bool(prefix) != bool(count)
+                    or bool(prefix) != has_vision
+                    or (count and not has_vision)
                     or (prefix and tags[indices[prefix - 1]] != pipe.video_tag)
                     or not (tags[reference] == pipe.text_tag).all()
                 ):

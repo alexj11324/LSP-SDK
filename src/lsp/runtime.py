@@ -22,25 +22,43 @@ class ModelAdapter(Protocol):
     def generate(self, request: Request, callback): ...
 
 
+def _image_digest(image):
+    return hashlib.sha256(str(image.size).encode() + image.tobytes()).hexdigest()
+
+
 class DiffusersAdapter:
-    def __init__(self, model, *, first_frame=None, last_frame=None):
+    def __init__(self, model, *, first_frame=None, last_frame=None, pictures=None):
         self.model = model
         self.pipe = None
-        self.keyframes = {}
-        for name, image in (("first_frame", first_frame), ("last_frame", last_frame)):
-            if image is not None:
-                from PIL import Image
 
-                if model != MODELS["minimax-h3"] or not isinstance(image, Image.Image):
-                    raise ValueError("keyframes require MiniMax H3 and PIL images")
-                self.keyframes[name] = image.convert("RGB")
+        def rgb(image):
+            from PIL import Image
+
+            if model != MODELS["minimax-h3"] or not isinstance(image, Image.Image):
+                raise ValueError(
+                    "keyframes and pictures require MiniMax H3 and PIL images"
+                )
+            return image.convert("RGB")
+
+        if pictures is not None and not isinstance(pictures, (list, tuple)):
+            raise TypeError("pictures must be an ordered list or tuple of PIL images")
+        self.pictures = tuple(rgb(image) for image in pictures or ())
+        self.keyframes = {
+            name: rgb(image)
+            for name, image in (
+                ("first_frame", first_frame),
+                ("last_frame", last_frame),
+            )
+            if image is not None
+        }
+
+    @property
+    def picture_digests(self):
+        return [_image_digest(image) for image in self.pictures]
 
     @property
     def keyframe_digests(self):
-        return {
-            name: hashlib.sha256(str(image.size).encode() + image.tobytes()).hexdigest()
-            for name, image in self.keyframes.items()
-        }
+        return {name: _image_digest(image) for name, image in self.keyframes.items()}
 
     def load(self):
         import torch
@@ -52,7 +70,11 @@ class DiffusersAdapter:
             if self.model == MODELS["minimax-h3"]:
                 from .h3 import load_pipeline
 
-                self.pipe = load_pipeline(self.model, keyframes=bool(self.keyframes))
+                self.pipe = load_pipeline(
+                    self.model,
+                    keyframes=bool(self.keyframes),
+                    pictures=bool(self.pictures),
+                )
                 return self.pipe
             cls = QwenImagePipeline if self.model.frames == 1 else WanPipeline
             pipe = cls.from_pretrained(
@@ -77,7 +99,9 @@ class DiffusersAdapter:
         if self.model == MODELS["minimax-h3"]:
             from .h3 import generate
 
-            return generate(self.pipe, request, callback, **self.keyframes)
+            return generate(
+                self.pipe, request, callback, pictures=self.pictures, **self.keyframes
+            )
         video = self.model.frames > 1
         options = (
             {"num_frames": self.model.frames, "guidance_scale": 5.0}
@@ -226,12 +250,17 @@ class Runtime:
         return digest
 
     @classmethod
-    def local(cls, model, revision, *, first_frame=None, last_frame=None):
+    def local(
+        cls, model, revision, *, first_frame=None, last_frame=None, pictures=None
+    ):
         for spec in MODELS.values():
             if (spec.id, spec.revision) == (model, revision):
                 return cls(
                     DiffusersAdapter(
-                        spec, first_frame=first_frame, last_frame=last_frame
+                        spec,
+                        first_frame=first_frame,
+                        last_frame=last_frame,
+                        pictures=pictures,
                     )
                 )
         raise ValueError("unsupported model revision")
@@ -267,6 +296,9 @@ class Runtime:
         if cap.model != self.adapter.model:
             raise ValueError("adapter mismatch")
         if isinstance(cap.program, ShotProgram):
+            pictures = getattr(self.adapter, "pictures", ())
+            if pictures and not cap.steps:
+                raise ValueError("pictures require a denoising pass")
             if (
                 source is None
                 or hook is not None
@@ -278,6 +310,11 @@ class Runtime:
             from .shot import edit
 
             result = edit(self, request, source, capture=capture)
+            if (
+                pictures
+                and result.metrics.get("pictures") != self.adapter.picture_digests
+            ):
+                raise ValueError("shot skipped picture conditioning")
             result.metrics.setdefault("external_attention", False)
             return result
         if source is not None:
@@ -441,6 +478,7 @@ class Runtime:
                 fps=24,
                 generator="MiniMax H3",
                 keyframes=getattr(self.adapter, "keyframe_digests", {}),
+                pictures=getattr(self.adapter, "picture_digests", []),
             )
         if anchor_info:
             metrics["anchor_start"] = anchor_info

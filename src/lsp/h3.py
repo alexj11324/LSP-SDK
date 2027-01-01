@@ -6,16 +6,44 @@ import torch
 from diffusers import ComponentsManager
 from diffusers.modular_pipelines import insert_step_callback
 from diffusers.modular_pipelines.minimax_h3.before_denoise import patchify_video_latents
+from diffusers.modular_pipelines.minimax_h3.encoders import (
+    MiniMaxH3FL2VATextEncoderStep,
+)
 from diffusers.modular_pipelines.minimax_h3.modular_blocks_minimax_h3 import (
     MiniMaxH3Blocks,
 )
+from diffusers.modular_pipelines.modular_pipeline_utils import InputParam
 from huggingface_hub import snapshot_download
 
 from .ops import checked
 
 
-def load_pipeline(model, *, keyframes=False):
+class _PictureEncoder(MiniMaxH3FL2VATextEncoderStep):
+    """Use H3's vision presentation without making additional timed video rows."""
+
+    @property
+    def inputs(self):
+        return [
+            InputParam.template("prompt"),
+            InputParam("pictures", type_hint=list, required=True),
+        ]
+
+    def get_block_state(self, state):
+        block = super().get_block_state(state)
+        # Only this block sees the combined list. The VAE keeps the original keyframes.
+        block.keyframes = [*block.pictures, *(state.get("keyframes") or [])]
+        return block
+
+
+def _workflow(*, keyframes, pictures):
     blocks = MiniMaxH3Blocks().get_workflow("fl2va" if keyframes else "t2va")
+    if pictures:
+        blocks.sub_blocks["text_encoder"] = _PictureEncoder()
+    return blocks
+
+
+def load_pipeline(model, *, keyframes=False, pictures=False):
+    blocks = _workflow(keyframes=keyframes, pictures=pictures)
     # Keep the joint denoiser and both clocks, but never decode or return audio.
     blocks.sub_blocks.pop("decode.audio")
     manager = ComponentsManager()
@@ -138,7 +166,9 @@ def clean_context(pipe, request, anchor, info):
             del pipe._lsp_clean_rows
 
 
-def generate(pipe, request, callback, *, first_frame=None, last_frame=None):
+def generate(
+    pipe, request, callback, *, first_frame=None, last_frame=None, pictures=()
+):
     model = request.capability.model
     steps = request.capability.steps
     width, height = request.inputs.size
@@ -148,6 +178,9 @@ def generate(pipe, request, callback, *, first_frame=None, last_frame=None):
         images["image"] = first_frame
     if last_frame is not None:
         images["last_image"] = last_frame
+
+    if pictures and "pictures" not in pipe.default_call_parameters:
+        raise ValueError("H3 pipeline does not support semantic pictures")
 
     def edit(pipe, i, t, values):
         packed = values["latents"]
@@ -169,6 +202,7 @@ def generate(pipe, request, callback, *, first_frame=None, last_frame=None):
         height=height,
         width=width,
         **images,
+        **({"pictures": list(pictures)} if pictures else {}),
         num_frames=model.frames,
         generator=torch.Generator().manual_seed(request.seed),
         # The H3 grid includes the terminal sigma, so N+1 points cost N evaluations.

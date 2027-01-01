@@ -8,14 +8,19 @@ from .runtime import Runtime
 
 
 def _runtime(model, args):
-    images = {}
-    for name in ("first_frame", "last_frame"):
-        path = getattr(args, name)
-        if path:
-            from PIL import Image, ImageOps
+    def read(path):
+        from PIL import Image, ImageOps
 
-            with Image.open(path) as image:
-                images[name] = ImageOps.exif_transpose(image).convert("RGB")
+        with Image.open(path) as image:
+            return ImageOps.exif_transpose(image).convert("RGB")
+
+    images = {
+        name: read(path)
+        for name in ("first_frame", "last_frame")
+        if (path := getattr(args, name))
+    }
+    if args.picture:
+        images["pictures"] = [read(path) for path in args.picture]
     return Runtime.local(model.id, model.revision, **images)
 
 
@@ -34,7 +39,7 @@ def _registry(parser, args):
     if args.output.exists():
         parser.error("output directory already exists")
     runtime = None
-    if args.first_frame or args.last_frame:
+    if args.first_frame or args.last_frame or args.picture:
         program = registry.load(args.name, args.version, expected_digest=args.sha256)
         runtime = _runtime(program.model, args)
     result = registry.run(
@@ -60,6 +65,12 @@ def _options(sub, name):
         sub.add_argument("--first-frame", type=Path)
         sub.add_argument("--last-frame", type=Path)
     if name in ("run", "replay"):
+        sub.add_argument(
+            "--picture",
+            type=Path,
+            action="append",
+            help="H3 semantic reference image, repeat in prompt order",
+        )
         sub.add_argument(
             "--source",
             type=Path,
@@ -193,6 +204,10 @@ def main():
         "keyframes", {}
     ):
         parser.error("supply the same keyframes as the original run")
+    if cmd == "replay" and runtime.adapter.picture_digests != report.get(
+        "pictures", []
+    ):
+        parser.error("supply the same pictures in the original order")
     print(
         runtime.execute(req, capture=args.capture, source=args.source).save(args.output)
     )
