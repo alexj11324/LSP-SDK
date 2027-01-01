@@ -5,9 +5,10 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from .contracts import Capability, Contract, Inputs, Model, Request, ShotProgram, Unit
+from .goals import PathTarget
 from .runtime import Result, Runtime
 
 
@@ -163,21 +164,6 @@ def iterate(
         if evaluation.stop:
             break
     return Iteration(best, tuple(trace))
-
-
-class PathTarget(Contract):
-    """A required normalized position at one output frame or time in seconds."""
-
-    xy: tuple[Unit, Unit]
-    tolerance_px: float = Field(ge=0)
-    frame: int | None = Field(default=None, ge=0)
-    seconds: float | None = Field(default=None, ge=0)
-
-    @model_validator(mode="after")
-    def one_time(self):
-        if (self.frame is None) == (self.seconds is None):
-            raise ValueError("provide exactly one frame or time")
-        return self
 
 
 @dataclass(frozen=True)
