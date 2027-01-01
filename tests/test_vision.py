@@ -5,10 +5,26 @@ import numpy as np
 import torch
 from PIL import Image
 
-from lsp.vision import _relative_disparity, _smooth, analyze
+from lsp.vision import (
+    _relative_disparity,
+    _smooth,
+    analyze,
+    resolve_overlap,
+    track_group,
+)
 
 
 class VisionTests(TestCase):
+    def test_competing_tracks_keep_the_occluder_and_remove_a_false_highlight(self):
+        subject = np.full((2, 32, 32), 0.64, dtype=np.float32)
+        structure = np.zeros_like(subject)
+        structure[:, 4:28, 4:28] = 0.99
+        subject[1, 14:19, 14:19] = 0.97
+        resolve_overlap(subject, structure)
+        self.assertEqual(subject[0, 16, 16], 0)
+        self.assertGreater(subject[1, 16, 16], 0.95)
+        self.assertGreater(subject[0, 2, 2], 0.6)
+
     def test_rejects_invalid_frames_and_prompts_before_loading_models(self):
         clip = np.zeros((1, 4, 8, 3), dtype=np.uint8)
         for frames in (clip[:0], clip[0], clip[..., :1], clip.astype(float)):
@@ -85,6 +101,43 @@ class VisionTests(TestCase):
         expected[3, :, 2] = 2
         expected[3, :, 3:5] = 3
         np.testing.assert_allclose(masks, expected.sigmoid().numpy())
+
+    def test_group_unions_parts_at_absolute_frames_and_allows_absence(self):
+        clip = [Image.new("RGB", (6, 2), (i, 0, 0)) for i in range(5)]
+        left = torch.full((4, 1, 1, 2, 6), -5.0)
+        left[..., :3] = 2
+        right = torch.full_like(left[1:], -6.0)
+        right[..., 2:5] = 4
+        left[2] = right[1] = -0.2
+        with patch("lsp.vision._track_masks", side_effect=[left, right]) as track:
+            group = track_group(clip, [(1, 0, 0, 3, 2), (2, 2, 0, 5, 2)], device="cpu")
+        self.assertEqual(
+            [call.args[0][0, 0, 0, 0] for call in track.call_args_list], [1, 2]
+        )
+        expected = np.zeros((5, 2, 6), dtype=np.float32)
+        expected[1:] = left[:, 0, 0].sigmoid().numpy()
+        expected[2:] = np.maximum(expected[2:], right[:, 0, 0].sigmoid().numpy())
+        expected[3] = 0
+        self.assertEqual(group.dtype, np.float32)
+        np.testing.assert_allclose(group, expected)
+
+    def test_group_checks_each_part_even_when_another_is_visible(self):
+        clip = np.zeros((2, 2, 6, 3), dtype=np.uint8)
+        box = (0, 0, 0, 3, 2)
+        part = torch.full((2, 1, 1, 2, 6), -4.0)
+        part[..., :3] = 2
+        with patch(
+            "lsp.vision._track_masks", side_effect=[part, part, part[1:] - 5]
+        ) as track:
+            for boxes in ([], [box, (2, 0, 0, 1, 2)], [box, (0, 0, 0, 7, 2)]):
+                with self.assertRaises(ValueError):
+                    track_group(clip, boxes, device="cpu")
+            track.assert_not_called()
+            np.testing.assert_allclose(
+                track_group(clip, box, device="cpu"), part[:, 0, 0].sigmoid().numpy()
+            )
+            with self.assertRaisesRegex(ValueError, "frame 1"):
+                track_group(clip, [box, (1, 3, 0, 6, 2)], device="cpu")
 
     def test_invalid_protection_fails_before_inference(self):
         clip = np.zeros((2, 4, 8, 3), dtype=np.uint8)

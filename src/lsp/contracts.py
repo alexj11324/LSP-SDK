@@ -19,11 +19,32 @@ class Model(Contract):
     layout: str
     frames: int
     scheduler: str
-    license: Literal["Apache-2.0"] = "Apache-2.0"
+    license: Literal["Apache-2.0", "minimax-h3-community-license-agreement"] = (
+        "Apache-2.0"
+    )
     hook: Literal["denoise.post_step"] = "denoise.post_step"
+
+    def grid_shape(self, size):
+        if size != (384, 256) and not (
+            self.scheduler == "MiniMaxH3Scheduler" and size == (1344, 768)
+        ):
+            raise ValueError("unsupported model resolution")
+        if self.scheduler == "MiniMaxH3Scheduler":
+            width, height = size
+            return (1, 24, 37, height // 16, width // 16)
+        return (1, 64, 1, 16, 24) if self.frames == 1 else (1, 16, 5, 32, 48)
 
 
 MODELS = {
+    "minimax-h3": Model(
+        id="MiniMaxAI/MiniMax-H3",
+        revision="12253298adb81e36757eabebb81d2ba1c0cc70cc",
+        adapter="minimax-h3@0.1.0",
+        layout="BCTHW",
+        frames=124,
+        scheduler="MiniMaxH3Scheduler",
+        license="minimax-h3-community-license-agreement",
+    ),
     "qwen-image": Model(
         id="Qwen/Qwen-Image",
         revision="75e0b4be04f60ec59a75f475837eced720f823b6",
@@ -42,18 +63,54 @@ MODELS = {
     ),
 }
 Unit = Annotated[float, Field(ge=0, le=1)]
+Track = tuple[Annotated[int, Field(ge=0, lt=124)], Unit, Unit, Unit, Unit]
+
+
+class RigidLayer(Contract):
+    """Track these parts separately, then move them at one relative inverse depth."""
+
+    disparity: Unit
+    tracks: tuple[Track, ...] = Field(min_length=1, max_length=8)
+
+
+class EditRegion(Contract):
+    """A named region of a draft to release during setting changes."""
+
+    name: str = Field(min_length=1, max_length=64, pattern=r"\S")
+    box: tuple[Unit, Unit, Unit, Unit]
+    noise: Unit
 
 
 class Inputs(Contract):
     prompt: str = Field(min_length=1, max_length=1000, pattern=r"\S")
     target_region: tuple[Unit, Unit, Unit, Unit]
-    path: tuple[tuple[Unit, Unit, Unit], ...] = Field(default=(), max_length=64)
+    path: tuple[tuple[Unit, Unit, Unit], ...] = Field(default=(), max_length=124)
+    resolution: Literal["384x256", "1344x768"] = "384x256"
+    protect: tuple[Track, ...] = Field(default=(), max_length=8)
+    rigid_layers: tuple[RigidLayer, ...] = Field(default=(), max_length=4)
+    regions: tuple[EditRegion, ...] = Field(default=(), max_length=16)
+
+    @property
+    def size(self):
+        return tuple(map(int, self.resolution.split("x")))
 
     @model_validator(mode="after")
     def geometry(self):
         x, y, r, b = self.target_region
         if x >= r or y >= b:
             raise ValueError("empty target region")
+        tracks = self.protect + tuple(
+            t for layer in self.rigid_layers for t in layer.tracks
+        )
+        if any(x >= r or y >= b for _, x, y, r, b in tracks):
+            raise ValueError("empty tracking region")
+        if len({area.name for area in self.regions} | {"all"}) != len(self.regions) + 1:
+            raise ValueError("expected unique region names other than 'all'")
+        if any(
+            area.box[0] >= area.box[2] or area.box[1] >= area.box[3]
+            for area in self.regions
+        ):
+            raise ValueError("empty edit region")
         if self.path and (
             self.path[0][0] != 0
             or self.path[-1][0] != 1
@@ -70,32 +127,126 @@ class Program(Contract):
     strength: float = Field(gt=0, le=1)
 
 
+class Transition(Contract):
+    frame: int = Field(ge=0, lt=123)
+    ramp: int = Field(ge=1, le=123)
+    before: Unit = 0
+
+
+class ShotProgram(Contract):
+    """Operations on an explicitly supplied H3 source clip."""
+
+    op: Literal["reframe", "reframe-fast", "change-setting"]
+    change: Transition | None = None
+    repair: float | None = Field(default=None, gt=0, le=1)
+    refine_return: Literal[True] | None = None
+
+    @model_validator(mode="after")
+    def timing(self):
+        if self.op != "reframe" and (self.repair is not None or self.refine_return):
+            raise ValueError("occlusion repair and return refinement require reframe")
+        if self.change is not None and (
+            self.op != "change-setting" or self.change.frame + self.change.ramp > 123
+        ):
+            raise ValueError("expected a setting transition within this clip")
+        return self
+
+
+class AttentionSelection(Contract):
+    """Select H3 queries inside a half-open patch box and sampling interval."""
+
+    layers: tuple[Annotated[int, Field(ge=0, lt=50)], ...] = Field(min_length=1)
+    start: int = Field(ge=0)
+    stop: int = Field(gt=0)
+    mask_xyxy: tuple[int, int, int, int]
+    bias: float = Field(ge=2**-126, le=255 * 2**120)  # Normal BF16 range.
+
+    @model_validator(mode="after")
+    def check(self):
+        if len(set(self.layers)) != len(self.layers):
+            raise ValueError("duplicate attention layers")
+        x, y, right, bottom = self.mask_xyxy
+        if not (0 <= x < right <= 42 and 0 <= y < bottom <= 24):
+            raise ValueError("invalid H3 attention patch box")
+        return self
+
+
+class H3Attention(AttentionSelection):
+    require_first_frame: bool = False
+
+
+class TextCue(AttentionSelection):
+    phrase: str = Field(min_length=1, max_length=1000, pattern=r"\S")
+    frames: tuple[int, int]
+
+    @model_validator(mode="after")
+    def interval(self):
+        if not 0 <= self.frames[0] < self.frames[1] <= 124:
+            raise ValueError("invalid cue frame interval")
+        return self
+
+
 class Capability(Contract):
     schema_id: Literal["lsp.capability/v1"]
     id: str = Field(pattern="^[a-z][a-z0-9-]{0,63}$")
     version: str = Field(pattern=r"^\d+\.\d+\.\d+$", max_length=32)
     sdk: Literal["0.1.0"]
     model: Model
-    steps: int = Field(ge=2, le=50)
-    program: Program
+    steps: int = Field(ge=0, le=50)
+    program: Program | ShotProgram
+    attention: H3Attention | None = None
+    cues: tuple[TextCue, ...] | None = Field(default=None, min_length=1, max_length=8)
     validation: Literal["pending"] = "pending"
 
     @model_validator(mode="after")
     def compatible(self):
         if self.model not in MODELS.values():
             raise ValueError("unsupported model, revision, license or adapter")
-        if not self.program.start < self.program.stop <= self.steps:
+        if isinstance(self.program, ShotProgram):
+            if self.model != MODELS["minimax-h3"] or self.attention is not None:
+                raise ValueError(
+                    "shot programs require an H3 source without keyframe attention"
+                )
+            if self.program.op == "change-setting" or self.program.repair is not None:
+                if self.steps < 2:
+                    raise ValueError("setting and occlusion repairs require denoising")
+            elif self.steps:
+                raise ValueError("camera programs use zero denoising steps")
+        elif self.steps < 2 or not self.program.start < self.program.stop <= self.steps:
             raise ValueError("invalid post-step interval")
+        taken = set()
+        for steering in self.selections:
+            if self.model != MODELS["minimax-h3"]:
+                raise ValueError("temporal attention requires MiniMax H3")
+            if not steering.start < steering.stop <= self.steps:
+                raise ValueError("invalid attention step interval")
+            slots = {
+                (i, layer)
+                for i in range(steering.start, steering.stop)
+                for layer in steering.layers
+            }
+            if taken & slots:
+                raise ValueError("attention edits overlap at the same layer and step")
+            taken.update(slots)
         return self
 
     @property
+    def selections(self):
+        return ((self.attention,) if self.attention else ()) + (self.cues or ())
+
+    @property
     def digest(self):
-        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+        return hashlib.sha256(
+            self.model_dump_json(exclude_none=True).encode()
+        ).hexdigest()
 
     def export(self, path):
         with Path(path).open("x") as f:
             json.dump(
-                {"capability": self.model_dump(mode="json"), "sha256": self.digest},
+                {
+                    "capability": self.model_dump(mode="json", exclude_none=True),
+                    "sha256": self.digest,
+                },
                 f,
                 indent=2,
             )
@@ -130,10 +281,43 @@ class Request(Contract):
     capability: Capability
     inputs: Inputs
     seed: int = Field(ge=0, lt=2**63)
-    max_inference_steps: int = Field(ge=1, le=50)
+    max_inference_steps: int = Field(ge=0, le=50)
+
+    @property
+    def latent_shape(self):
+        return self.capability.model.grid_shape(self.inputs.size)
 
     @model_validator(mode="after")
     def check(self):
+        *_, height, width = self.latent_shape
+        program = self.capability.program
+        if isinstance(program, ShotProgram):
+            path = self.inputs.path
+            if program.op.startswith("reframe") and len({p[1:] for p in path}) < 2:
+                raise ValueError("provide a non-stationary camera path")
+            if program.refine_return and path[0][1:] != path[-1][1:]:
+                raise ValueError("return refinement needs the original camera position")
+            if self.inputs.rigid_layers and program.op != "reframe":
+                raise ValueError("rigid layers require reframe")
+            if self.inputs.regions and program.op != "change-setting":
+                raise ValueError("edit regions require change-setting")
+            if program.op == "change-setting" and path:
+                raise ValueError(
+                    "change-setting uses a static selection and tracked subjects"
+                )
+        elif self.inputs.protect or self.inputs.rigid_layers or self.inputs.regions:
+            raise ValueError("subject tracks and edit regions require a shot program")
+        for selection in self.capability.selections:
+            _, _, right, bottom = selection.mask_xyxy
+            if right > width // 2 or bottom > height // 2:
+                raise ValueError("attention patch box exceeds requested resolution")
+            if (
+                isinstance(selection, TextCue)
+                and self.inputs.prompt.count(selection.phrase) != 1
+            ):
+                raise ValueError(
+                    "each cue phrase must occur exactly once in the prompt"
+                )
         if self.capability.steps > self.max_inference_steps:
             raise ValueError("inference step budget exceeded")
         if self.inputs.path and self.capability.model.frames == 1:

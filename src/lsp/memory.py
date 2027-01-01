@@ -5,7 +5,7 @@ from copy import deepcopy
 import torch
 from torch.nn.functional import interpolate
 
-from .contracts import Capability, Inputs
+from .contracts import Capability, Inputs, Program
 from .ops import _regions, checked
 from .scene import Sample
 
@@ -46,7 +46,11 @@ def reuse_span(
 ):
     """Align a clean patch sequence with the runtime's target on its final step."""
     frames = sample.grid.shape[2]
-    if capability.model != sample.model or capability.program.stop != capability.steps:
+    if (
+        capability.model != sample.model
+        or not isinstance(capability.program, Program)
+        or capability.program.stop != capability.steps
+    ):
         raise ValueError(
             "reuse needs a matching model and an interval ending at the final step"
         )

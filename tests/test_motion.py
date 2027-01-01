@@ -50,7 +50,7 @@ class MotionTests(unittest.TestCase):
             track_centroids([[[1]]], camera_offsets=[(0, float("inf"))])
         for kwargs in (
             {"frames": 1},
-            {"frames": 65},
+            {"frames": 125},
             {"frames": 2.5},
             {"acceleration": (0, 5)},
             {"acceleration": (float("nan"), 0)},

@@ -53,13 +53,16 @@ def iterate(
     evaluator: Callable[[str, Result], Evaluation],
     max_attempts: int,
     max_total_steps: int,
+    source=None,
+    capture=False,
 ) -> Iteration:
     """Run comparable proposals until the evaluator stops or a budget is spent."""
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError("a goal is required")
     if type(max_attempts) is not int or max_attempts < 1:
         raise ValueError("max_attempts must be a positive integer")
-    if type(max_total_steps) is not int or max_total_steps < 2:
+    camera_only = source is not None and max_total_steps == 0
+    if type(max_total_steps) is not int or (max_total_steps < 2 and not camera_only):
         raise ValueError("max_total_steps must allow at least two inference steps")
     if not callable(author) or not callable(evaluator):
         raise TypeError("author and evaluator must be local callables")
@@ -68,7 +71,7 @@ def iterate(
     trace = []
     best = None
     for _ in range(max_attempts):
-        if remaining < 2:
+        if remaining < 2 and not camera_only:
             break
         stage = "author"
         details = {}
@@ -97,7 +100,9 @@ def iterate(
                 "steps": cap.steps,
             }
             stage = "runtime"
-            result = runtime.execute(request, hook=candidate.hook)
+            result = runtime.execute(
+                request, hook=candidate.hook, source=source, capture=capture
+            )
             stage = "evaluator"
             evaluation = evaluator(goal, result)
             if not isinstance(evaluation, Evaluation):

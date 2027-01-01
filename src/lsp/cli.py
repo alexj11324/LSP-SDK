@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from .contracts import MODELS, Capability, Request
+from .contracts import MODELS, Capability, Request, ShotProgram
 from .runtime import Runtime
 
 
@@ -21,6 +21,18 @@ def main():
             sub.add_argument("--sha256", required=True)
         if name in ("export", "import", "run", "replay"):
             sub.add_argument("--output", type=Path, required=True)
+        if name in ("run", "replay", "submit"):
+            sub.add_argument("--first-frame", type=Path)
+            sub.add_argument("--last-frame", type=Path)
+        if name in ("run", "replay"):
+            sub.add_argument(
+                "--source",
+                type=Path,
+                help="captured H3 run directory or a compatible MP4",
+            )
+            sub.add_argument(
+                "--capture", action="store_true", help="save final clean latents"
+            )
         if name in ("run", "submit"):
             sub.add_argument("--inputs", required=True, type=Path)
             sub.add_argument("--seed", type=int, default=42)
@@ -75,12 +87,51 @@ def main():
     if cmd == "submit":
         from lsp_client import RunPod
 
+        if isinstance(req.capability.program, ShotProgram):
+            parser.error("source clips must run locally on the GPU host")
+        if (
+            req.capability.attention
+            and req.capability.attention.require_first_frame
+            and not args.first_frame
+        ):
+            parser.error("this capability requires --first-frame")
+
         provider = RunPod(
             os.environ["RUNPOD_ENDPOINT_ID"], os.environ["RUNPOD_API_KEY"]
         )
-        print(provider.submit(req.model_dump(mode="json"), timeout_ms=args.timeout_ms))
+        print(
+            provider.submit(
+                req.model_dump(mode="json"),
+                timeout_ms=args.timeout_ms,
+                first_frame=args.first_frame,
+                last_frame=args.last_frame,
+            )
+        )
         return
     if args.output.exists():
         parser.error("output directory already exists")
+    if isinstance(req.capability.program, ShotProgram):
+        if not args.source:
+            parser.error("provide --source for this shot program")
+        if cmd == "replay":
+            from .shot import source_digests
+
+            if any(report.get(k) != v for k, v in source_digests(args.source).items()):
+                parser.error("supply the exact source used for the original edit")
     model = req.capability.model
-    print(Runtime.local(model.id, model.revision).execute(req).save(args.output))
+    images = {}
+    for name in ("first_frame", "last_frame"):
+        path = getattr(args, name)
+        if path:
+            from PIL import Image, ImageOps
+
+            with Image.open(path) as image:
+                images[name] = ImageOps.exif_transpose(image).convert("RGB")
+    runtime = Runtime.local(model.id, model.revision, **images)
+    if cmd == "replay" and runtime.adapter.keyframe_digests != report.get(
+        "keyframes", {}
+    ):
+        parser.error("supply the same keyframes as the original run")
+    print(
+        runtime.execute(req, capture=args.capture, source=args.source).save(args.output)
+    )

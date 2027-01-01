@@ -38,8 +38,8 @@ def track_centroids(masks, *, camera_offsets=None):
 
 def plan_path(start, end, frames=17, *, acceleration=(0.0, 0.0), camera_offsets=None):
     """Solve for the initial velocity given two stabilized endpoints and acceleration."""
-    if type(frames) is not int or not 2 <= frames <= 64:
-        raise ValueError("a path requires 2 to 64 frames")
+    if type(frames) is not int or not 2 <= frames <= 124:
+        raise ValueError("a path requires 2 to 124 frames")
     x0, y0 = _point.validate_python(start)
     x1, y1 = _point.validate_python(end)
     ax, ay = _point.validate_python(acceleration)

@@ -1,11 +1,12 @@
 """Trusted local programs. A sample holds clean, normalized latents on CPU."""
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 from torch.nn import functional as F
 
-from .contracts import Model
+from .contracts import MODELS, Model, Program
 from .ops import checked, region_mask
 
 
@@ -30,10 +31,71 @@ class Sample:
 
     def __post_init__(self):
         x = self.grid
-        expected = (1, 64, 1, 16, 24) if self.model.frames == 1 else (1, 16, 5, 32, 48)
-        if x.shape != expected:
+        if x.ndim != 5 or x.shape != self.model.grid_shape(self.size):
             raise ValueError("incompatible sample grid")
         object.__setattr__(self, "grid", checked(x, x).detach().to("cpu", copy=True))
+
+    @property
+    def size(self):
+        scale = 8 if self.model == MODELS["wan"] else 16
+        return (self.grid.shape[-1] * scale, self.grid.shape[-2] * scale)
+
+    def save(self, path):
+        """Save a portable clean grid and its exact adapter contract, without pickle."""
+        from safetensors.torch import save
+
+        data = save(
+            {"grid": self.grid.contiguous()},
+            metadata={"model": self.model.model_dump_json()},
+        )
+        with Path(path).open("xb") as stream:
+            stream.write(data)
+
+    @classmethod
+    def load(cls, path):
+        from safetensors import safe_open
+
+        with safe_open(path, framework="pt", device="cpu") as source:
+            model = Model.model_validate_json(
+                (source.metadata() or {}).get("model", "")
+            )
+            if model not in MODELS.values() or source.keys() != ["grid"]:
+                raise ValueError("unsupported sample format or model")
+            shape = source.get_slice("grid").get_shape()
+            scale = 8 if model == MODELS["wan"] else 16
+            if len(shape) != 5 or tuple(shape) != model.grid_shape(
+                (shape[4] * scale, shape[3] * scale)
+            ):
+                raise ValueError("incompatible sample grid")
+            return cls(model, source.get_tensor("grid"))
+
+    def guide(self, release, *, seed):
+        """Hold each THW cell on the source trajectory until sigma reaches its release level."""
+        release = torch.as_tensor(release)
+        if (
+            release.shape != self.grid.shape[2:]
+            or not release.is_floating_point()
+            or not torch.isfinite(release).all()
+            or (release < 0).any()
+            or (release > 1).any()
+            or type(seed) is not int
+            or not 0 <= seed < 2**63
+        ):
+            raise ValueError("expected a THW release map in [0, 1] and a valid seed")
+        levels = release.detach().clone()
+        noise = torch.randn(
+            self.grid.shape, generator=torch.Generator().manual_seed(seed)
+        )
+
+        def hold(x, step, sigma, inputs):
+            if not 0 <= sigma <= 1:
+                raise ValueError("invalid flow sigma")
+            threshold = levels.to(x.device)
+            clean = checked(x, self.grid.to(x))
+            source = torch.lerp(clean, noise.to(x), sigma)
+            return torch.where((threshold == 0) | (sigma > threshold), source, x)
+
+        return hold
 
     def reuse(self, source_frame, target_frame, *, strength=1.0):
         """Copy a saved patch at a clean step, including between generations."""
@@ -63,6 +125,7 @@ class Sample:
         p = capability.program
         if (
             capability.model != self.model
+            or not isinstance(p, Program)
             or p.stop != capability.steps
             or p.start >= p.stop - 1
         ):
@@ -135,24 +198,43 @@ class Sample:
 
 @torch.no_grad()
 def encode(vae, model, frames, *, edit_features=None, separate_time=False):
-    """Encode PIL frames. Optional hook receives early VAE features and frame offset."""
-    if len(frames) != model.frames or any(f.size != (384, 256) for f in frames):
-        raise ValueError("expected a full 384x256 sample")
+    """Edit early features by frame offset, optionally with one hook per causal delay."""
+    if len(frames) != model.frames or any(f.size != frames[0].size for f in frames):
+        raise ValueError("expected a full sample with equal-sized frames")
+    model.grid_shape(frames[0].size)
     vae.eval().requires_grad_(False)
     from torchvision.transforms.functional import pil_to_tensor
 
     pixels = torch.stack(
         [pil_to_tensor(f.convert("RGB")) for f in frames], dim=1
     ).unsqueeze(0)
-    pixels = pixels.to(device=vae.device, dtype=vae.dtype) / 127.5 - 1
-    if separate_time:
-        if edit_features is None:
-            raise ValueError("separate_time needs a feature editor")
+    pixels = pixels.to(device=vae.device, dtype=vae.dtype)
+    h3 = model == MODELS["minimax-h3"]
+    if h3:
+        mean, std = _pixel_stats(pixels)
+        pixels = (pixels / 255 - mean) / std
+    else:
+        pixels = pixels / 127.5 - 1
+    if separate_time and edit_features is None:
+        raise ValueError("separate_time needs a feature editor")
+    if isinstance(edit_features, tuple) and (
+        not separate_time
+        or len(edit_features) != 3
+        or not all(map(callable, edit_features))
+    ):
+        raise ValueError("expected a separate editor for each of three time taps")
+    if h3 and edit_features is not None:
+        tiles = _h3_stem_tiles(vae, pixels, edit_features, separate_time)
+    elif separate_time:
         bank = _edit_temporal_taps(vae.encoder.conv_in, pixels, edit_features)
     offset = 0
 
     def edit(module, args, features):
         nonlocal offset
+        if h3:
+            tile, offset = next(tiles)
+            # Keep the model's reflected padding on each tile, even across an edit.
+            return checked(features, features + tile)
         edited = (
             bank[:, :, offset : offset + features.shape[2]]
             if separate_time
@@ -194,17 +276,65 @@ def decode(vae, sample):
     std = z.new_tensor(vae.config.latents_std).view(1, -1, 1, 1, 1)
     rgb = vae.eval().requires_grad_(False).decode(z * std + mean, return_dict=False)[0]
     if (
-        rgb.shape != (1, 3, sample.model.frames, 256, 384)
+        rgb.shape != (1, 3, sample.model.frames, *sample.size[::-1])
         or not torch.isfinite(rgb).all()
     ):
         raise ValueError("invalid decoded media")
-    return [
-        to_pil_image(frame)
-        for frame in ((rgb[0].float() + 1) / 2).clamp(0, 1).cpu().unbind(1)
-    ]
+    if sample.model == MODELS["minimax-h3"]:
+        mean, std = _pixel_stats(rgb)
+        rgb = (rgb.float() * std + mean).clamp(0, 1).mul(255).round().byte()
+    else:
+        rgb = ((rgb.float() + 1) / 2).clamp(0, 1)
+    return [to_pil_image(frame) for frame in rgb[0].cpu().unbind(1)]
 
 
-def _edit_temporal_taps(layer, pixels, edit):
+def _pixel_stats(x):
+    return x.new_tensor([[0.485, 0.456, 0.406], [0.229, 0.224, 0.225]]).view(
+        2, 1, 3, 1, 1, 1
+    )
+
+
+def _h3_stem_tiles(vae, pixels, edit, separate_time):
+    """Compute the edit delta in canvas coordinates for each H3 encoder tile."""
+    stem = vae.encoder.conv_in
+    _, _, total, h, w = pixels.shape
+    ys, xs = [0], [0]
+    tile_h, tile_w = h, w
+    if vae.use_tiling:
+        ys, heights, _ = vae._split_tiles(
+            h, vae.tile_sample_min_height, vae.tile_sample_min_overlap_height
+        )
+        xs, widths, _ = vae._split_tiles(
+            w, vae.tile_sample_min_width, vae.tile_sample_min_overlap_width
+        )
+        tile_h, tile_w = heights[0], widths[0]
+    for offset in range(0, total, vae.config.clip_length):
+        clip = pixels[:, :, offset : offset + vae.config.clip_length]
+        count = clip.shape[2]
+        if separate_time:
+            bank = _edit_temporal_taps(stem, clip, edit, offset=offset, delta_only=True)
+        else:
+            # Call forward directly so this whole-canvas stem doesn't re-enter the tile hook.
+            raw = stem.forward(clip)
+            bank = checked(raw, edit(raw.clone(), offset)) - raw
+            del raw
+        if count < vae.config.clip_length:
+            bank = torch.cat(
+                [
+                    bank,
+                    bank[:, :, -1:].expand(
+                        -1, -1, vae.config.clip_length - count, -1, -1
+                    ),
+                ],
+                2,
+            )
+        for y in ys:
+            for x in xs:
+                yield bank[..., y : y + tile_h, x : x + tile_w], offset + count
+        del bank
+
+
+def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
     """Transport each spatial response before summing the causal filter's time taps."""
     if (
         layer.kernel_size != (3, 3, 3)
@@ -214,14 +344,26 @@ def _edit_temporal_taps(layer, pixels, edit):
     ):
         raise ValueError("expected a 3x3x3 causal stem")
     result = pixels.new_zeros(pixels.shape[0], layer.out_channels, *pixels.shape[2:])
+    padding = (0, 1, 1)
+    if getattr(layer, "spatial_padding_mode", None) == "reflect":
+        pixels = F.pad(pixels, (1, 1, 1, 1, 0, 0), mode="reflect")
+        padding = 0
     for delay in range(min(3, pixels.shape[2])):
         # A whole-frame displacement applied after temporal mixing creates a motion trail.
-        taps = F.conv3d(
-            pixels, layer.weight[:, :, 2 - delay : 3 - delay], padding=(0, 1, 1)
-        )
-        result[:, :, delay:] += checked(taps, edit(taps, 0))[
-            :, :, : pixels.shape[2] - delay
-        ]
-    if layer.bias is not None:
+        kernel = layer.weight[:, :, 2 - delay : 3 - delay]
+        project = edit[delay] if isinstance(edit, tuple) else edit
+        # Bound the working set of a 128-channel H3 stem at native resolution.
+        span = 1 if result.shape[-1] > 384 else pixels.shape[2]
+        for start in range(0, pixels.shape[2] - delay, span):
+            taps = F.conv3d(pixels[:, :, start : start + span], kernel, padding=padding)
+            end = min(start + span + delay, pixels.shape[2])
+            projected = checked(
+                taps, project(taps.clone() if delta_only else taps, offset + start)
+            )
+            if delta_only:
+                projected = projected - taps
+            result[:, :, start + delay : end] += projected[:, :, : end - start - delay]
+            del projected, taps
+    if not delta_only and layer.bias is not None:
         result += layer.bias.view(1, -1, 1, 1, 1)
     return result

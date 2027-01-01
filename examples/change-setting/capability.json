@@ -1,0 +1,48 @@
+{
+  "schema_id": "lsp.capability/v1",
+  "id": "change-setting",
+  "version": "0.2.0",
+  "sdk": "0.1.0",
+  "model": {
+    "id": "MiniMaxAI/MiniMax-H3",
+    "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+    "adapter": "minimax-h3@0.1.0",
+    "layout": "BCTHW",
+    "frames": 124,
+    "scheduler": "MiniMaxH3Scheduler",
+    "license": "minimax-h3-community-license-agreement",
+    "hook": "denoise.post_step"
+  },
+  "steps": 30,
+  "program": {
+    "op": "change-setting",
+    "change": {
+      "frame": 17,
+      "ramp": 24,
+      "before": 0.0
+    }
+  },
+  "validation": "pending",
+  "cues": [
+    {
+      "phrase": "coral fireworks",
+      "frames": [
+        39,
+        115
+      ],
+      "layers": [
+        8,
+        16
+      ],
+      "start": 10,
+      "stop": 22,
+      "mask_xyxy": [
+        1,
+        1,
+        15,
+        11
+      ],
+      "bias": 2.0
+    }
+  ]
+}

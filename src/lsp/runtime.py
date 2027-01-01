@@ -1,12 +1,16 @@
 import hashlib
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
-from .contracts import MODELS, Model, Request
+from .contracts import MODELS, Model, Request, ShotProgram
+
+if TYPE_CHECKING:
+    from .scene import Sample
 
 
 class ModelAdapter(Protocol):
@@ -17,9 +21,24 @@ class ModelAdapter(Protocol):
 
 
 class DiffusersAdapter:
-    def __init__(self, model):
+    def __init__(self, model, *, first_frame=None, last_frame=None):
         self.model = model
         self.pipe = None
+        self.keyframes = {}
+        for name, image in (("first_frame", first_frame), ("last_frame", last_frame)):
+            if image is not None:
+                from PIL import Image
+
+                if model != MODELS["minimax-h3"] or not isinstance(image, Image.Image):
+                    raise ValueError("keyframes require MiniMax H3 and PIL images")
+                self.keyframes[name] = image.convert("RGB")
+
+    @property
+    def keyframe_digests(self):
+        return {
+            name: hashlib.sha256(str(image.size).encode() + image.tobytes()).hexdigest()
+            for name, image in self.keyframes.items()
+        }
 
     def load(self):
         import torch
@@ -28,6 +47,11 @@ class DiffusersAdapter:
         if self.pipe is None:
             if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
                 raise RuntimeError("a CUDA GPU with BF16 support is required")
+            if self.model == MODELS["minimax-h3"]:
+                from .h3 import load_pipeline
+
+                self.pipe = load_pipeline(self.model, keyframes=bool(self.keyframes))
+                return self.pipe
             cls = QwenImagePipeline if self.model.frames == 1 else WanPipeline
             pipe = cls.from_pretrained(
                 self.model.id,
@@ -48,6 +72,10 @@ class DiffusersAdapter:
     def generate(self, request, callback):
         import torch
 
+        if self.model == MODELS["minimax-h3"]:
+            from .h3 import generate
+
+            return generate(self.pipe, request, callback, **self.keyframes)
         video = self.model.frames > 1
         options = (
             {"num_frames": self.model.frames, "guidance_scale": 5.0}
@@ -87,11 +115,24 @@ def weights(pipe):
     return digest.hexdigest()
 
 
+def _sdk_digest():
+    """Identify the Python implementation independently of a portable capability."""
+    digest = hashlib.sha256()
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        digest.update(
+            path.name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest()
+        )
+    return digest.hexdigest()
+
+
 @dataclass
 class Result:
     frames: list
     metrics: dict
     model_revision: str
+    sample: "Sample | None" = None
+    guides: tuple = ()
+    release: object | None = None
 
     def save(self, directory):
         dest = Path(directory)
@@ -103,8 +144,17 @@ class Result:
             import imageio_ffmpeg
 
             media = dest / "video.mp4"
+            options = ["-crf", "15", "-preset", "slow", "-movflags", "+faststart"]
+            if self.metrics.get("generator") == "MiniMax H3":
+                options += ["-metadata", "comment=AI-generated with MiniMax H3"]
             writer = imageio_ffmpeg.write_frames(
-                str(media), self.frames[0].size, fps=8, codec="libx264"
+                str(media),
+                self.frames[0].size,
+                fps=self.metrics.get("fps", 8),
+                codec="libx264",
+                macro_block_size=1,
+                quality=None,
+                output_params=options,
             )
             try:
                 next(writer)
@@ -112,13 +162,35 @@ class Result:
                     writer.send(frame.convert("RGB").tobytes())
             finally:
                 writer.close()
+            if imageio_ffmpeg.count_frames_and_secs(str(media))[0] != len(self.frames):
+                raise RuntimeError("incomplete video output")
         if media.stat().st_size == 0:
             raise RuntimeError("empty media output")
         report = dict(
             self.metrics,
+            sdk_source_sha256=_sdk_digest(),
             media=media.name,
             sha256=hashlib.sha256(media.read_bytes()).hexdigest(),
         )
+        if self.sample is not None:
+            path = dest / "sample.safetensors"
+            self.sample.save(path)
+            report.update(
+                sample=path.name,
+                sample_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+        for i, foreground, depth in self.guides:
+            for name, guide in (("foreground", foreground), ("depth", depth)):
+                guide.save(dest / f"{name}-{i:03}.png")
+        if self.release is not None:
+            from safetensors.torch import save_file
+
+            path = dest / "release.safetensors"
+            save_file({"release": self.release.contiguous()}, path)
+            report.update(
+                release=path.name,
+                release_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
         (dest / "run.json").write_text(json.dumps(report, indent=2))
         return media
 
@@ -128,13 +200,19 @@ class Runtime:
         self.adapter = adapter
 
     @classmethod
-    def local(cls, model, revision):
+    def local(cls, model, revision, *, first_frame=None, last_frame=None):
         for spec in MODELS.values():
             if (spec.id, spec.revision) == (model, revision):
-                return cls(DiffusersAdapter(spec))
+                return cls(
+                    DiffusersAdapter(
+                        spec, first_frame=first_frame, last_frame=last_frame
+                    )
+                )
         raise ValueError("unsupported model revision")
 
-    def run(self, capability, *, inputs, seed, budget, hook=None):
+    def run(
+        self, capability, *, inputs, seed, budget, hook=None, capture=False, source=None
+    ):
         request = Request.model_validate_json(
             json.dumps(
                 dict(
@@ -145,9 +223,9 @@ class Runtime:
                 )
             )
         )
-        return self.execute(request, hook=hook)
+        return self.execute(request, hook=hook, capture=capture, source=source)
 
-    def execute(self, request, *, hook=None):
+    def execute(self, request, *, hook=None, capture=False, source=None):
         import torch
 
         from .ops import checked, intervene
@@ -155,16 +233,51 @@ class Runtime:
         cap = request.capability
         if cap.model != self.adapter.model:
             raise ValueError("adapter mismatch")
+        if isinstance(cap.program, ShotProgram):
+            if (
+                source is None
+                or hook is not None
+                or getattr(self.adapter, "keyframes", {})
+            ):
+                raise ValueError(
+                    "provide a source clip without custom hooks or keyframes"
+                )
+            from .shot import edit
+
+            return edit(self, request, source, capture=capture)
+        if source is not None:
+            raise ValueError("only shot programs accept a source clip")
+        spec = cap.attention
+        if spec is not None:
+            keyframes = getattr(self.adapter, "keyframes", {})
+            if (
+                spec.require_first_frame or "last_frame" in keyframes
+            ) and "first_frame" not in keyframes:
+                raise ValueError("attention requires a first frame for this run")
         start = time.monotonic()
         pipe = self.adapter.load()
         scheduler = pipe.scheduler
         if type(scheduler).__name__ != cap.model.scheduler or (
-            cap.model.frames > 1 and not scheduler.config.use_flow_sigmas
+            cap.model == MODELS["wan"] and not scheduler.config.use_flow_sigmas
         ):
             raise ValueError("unsupported scheduler")
+        external = getattr(pipe, "_lsp_attention_events", None)
+        context = nullcontext(external)
+        if cap.selections:
+            from .h3_attention import steer_request
+
+            context = steer_request(pipe, request)
         before = weights(pipe)
         events = []
         rng = None
+        sample = None
+
+        def remember(grid, i):
+            nonlocal sample
+            if capture and i == cap.steps - 1:
+                from .scene import Sample
+
+                sample = Sample(cap.model, grid)
 
         def callback(p, i, t, values):
             nonlocal rng
@@ -176,13 +289,14 @@ class Runtime:
                 not image
                 and x.ndim == 5
                 and x.shape[0] == 1
-                and x.shape[2:] == (5, 32, 48)
+                and x.shape[2:] == request.latent_shape[2:]
             ):
                 grid = x
             else:
                 raise ValueError(f"unsupported latent layout {x.shape}")
             checked(grid, grid)
             if not cap.program.start <= i < cap.program.stop:
+                remember(grid, i)
                 return {}
             if scheduler.step_index != i + 1:
                 raise RuntimeError("unexpected scheduler step index")
@@ -198,6 +312,7 @@ class Runtime:
                 else intervene(snapshot, request.inputs, cap.program, sigma, rng)
             )
             checked(grid, updated)
+            remember(updated, i)
             events.append(
                 {
                     "step": i,
@@ -205,7 +320,7 @@ class Runtime:
                     "delta": float((updated.float() - grid.float()).abs().mean()),
                 }
             )
-            if not image and events[-1]["delta"] > 0:
+            if cap.model == MODELS["wan"] and events[-1]["delta"] > 0:
                 # UniPC would otherwise correct the replacement toward the pre-edit trajectory.
                 scheduler.last_sample = None
                 scheduler.lower_order_nums = 0
@@ -216,7 +331,12 @@ class Runtime:
             }
 
         try:
-            with torch.inference_mode():
+            # H3 can move the VAE mid-call. Its new weights must support decoder feedback.
+            with (
+                torch.inference_mode(cap.model != MODELS["minimax-h3"]),
+                torch.no_grad(),
+                context as attention,
+            ):
                 frames = self.adapter.generate(request, callback)
         finally:
             after = weights(pipe)
@@ -228,11 +348,12 @@ class Runtime:
             raise RuntimeError("missing or ineffective intervention")
         if len(frames) != cap.model.frames:
             raise RuntimeError("unexpected frame count")
-        attention = getattr(pipe, "_lsp_attention_events", None)
+        if capture and sample is None:
+            raise RuntimeError("missing final latent sample")
         metrics = {
             "request": request.model_dump(mode="json"),
             "capability_digest": cap.digest,
-            "custom_hook": hook is not None or attention is not None,
+            "custom_hook": hook is not None or external is not None,
             "attention_events": list(attention or ()),
             "events": events,
             "weights_before": before,
@@ -245,4 +366,12 @@ class Runtime:
             if torch.cuda.is_available()
             else "cpu",
         }
-        return Result(frames, metrics, cap.model.revision)
+        if cap.model == MODELS["minimax-h3"]:
+            metrics.update(
+                fps=24,
+                generator="MiniMax H3",
+                keyframes=getattr(self.adapter, "keyframe_digests", {}),
+            )
+        if spec is not None:
+            metrics["attention"] = spec.model_dump(mode="json")
+        return Result(frames, metrics, cap.model.revision, sample)

@@ -5,6 +5,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -101,13 +102,28 @@ class RunPod(_API):
             f"https://api.runpod.ai/v2/{_identifier(endpoint_id)}", api_key
         )
 
-    def submit(self, payload: dict, timeout_ms: int) -> str:
+    def submit(
+        self,
+        payload: dict,
+        timeout_ms: int,
+        *,
+        first_frame: Path | None = None,
+        last_frame: Path | None = None,
+    ) -> str:
         if not isinstance(payload, dict):
             raise TypeError("payload must be an object")
         if not isinstance(timeout_ms, int) or not 5_000 <= timeout_ms <= 604_800_000:
             raise ValueError(
                 "timeout_ms must be between 5000 and 604800000 milliseconds"
             )
+        if first_frame is not None or last_frame is not None:
+            from lsp.keyframes import attach
+
+            payload = attach(payload, first_frame, last_frame)
+        elif "capability" in payload:
+            from lsp.keyframes import parse_request
+
+            parse_request(payload, with_frames=False)
         body = {"input": payload, "policy": {"executionTimeout": timeout_ms}}
         return _identifier(self._request("POST", "/run", body=body).get("id"))
 

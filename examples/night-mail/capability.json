@@ -1,0 +1,32 @@
+{
+  "schema_id": "lsp.capability/v1",
+  "id": "night-mail",
+  "version": "0.2.0",
+  "sdk": "0.1.0",
+  "model": {
+    "id": "MiniMaxAI/MiniMax-H3",
+    "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+    "adapter": "minimax-h3@0.1.0",
+    "layout": "BCTHW",
+    "frames": 124,
+    "scheduler": "MiniMaxH3Scheduler",
+    "license": "minimax-h3-community-license-agreement",
+    "hook": "denoise.post_step"
+  },
+  "steps": 30,
+  "program": {
+    "op": "renoise",
+    "start": 17,
+    "stop": 20,
+    "strength": 0.045
+  },
+  "attention": {
+    "layers": [6, 13],
+    "start": 12,
+    "stop": 17,
+    "mask_xyxy": [23, 5, 31, 14],
+    "bias": 1.25,
+    "require_first_frame": true
+  },
+  "validation": "pending"
+}

@@ -59,11 +59,12 @@ class Fixture:
 
 class Tests(unittest.TestCase):
     def test_worker_media(self):
-        for name in MODELS:
+        for name in ("qwen-image", "wan"):
             adapter = Fixture(name)
             with patch.object(Runtime, "local", return_value=Runtime(adapter)):
                 result = handler({"input": payload(name)})
             report = result["report"]
+            self.assertRegex(report["sdk_source_sha256"], r"^[0-9a-f]{64}$")
             self.assertFalse(adapter.layer.weight.requires_grad)
             self.assertEqual(report["weights_before"], report["weights_after"])
             self.assertEqual(

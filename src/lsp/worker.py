@@ -3,16 +3,21 @@ import json
 import tempfile
 from pathlib import Path
 
-from .contracts import Request
+from .keyframes import decode, parse_request
 from .runtime import Runtime
 
 
 def handler(job):
-    req = Request.model_validate_json(json.dumps(job["input"]))
+    if not isinstance(job["input"], dict):
+        raise TypeError("expected a request object")
+    payload = job["input"].copy()
+    frames = payload.pop("keyframes", {})
+    req = parse_request(payload, with_frames=bool(frames))
+    images = decode(req, frames)
     spec = req.capability.model
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "output"
-        result = Runtime.local(spec.id, spec.revision).execute(req)
+        result = Runtime.local(spec.id, spec.revision, **images).execute(req)
         media = result.save(out)
         if media.stat().st_size > 6_000_000:
             raise ValueError("media exceeds inline limit")

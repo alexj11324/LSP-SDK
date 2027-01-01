@@ -87,7 +87,7 @@ def _prompt_masks(frames, boxes, device):
         yield processor.post_process_masks(outputs.pred_masks, sizes, binarize=False)[0]
 
 
-def _segment(frames, boxes, device, *, merge_into=None):
+def _segment(frames, boxes, device, *, merge_into=None, group_start=None):
     predict = _track_masks if boxes.ndim == 1 else _prompt_masks
     masks = merge_into
     if masks is None:
@@ -103,7 +103,12 @@ def _segment(frames, boxes, device, *, merge_into=None):
             masks[i] = probability
         elif probability.max() >= 0.5:
             np.maximum(masks[i], probability, out=masks[i])
-        if not (masks[i].min() < 0.5 <= masks[i].max()):
+        if group_start is not None:
+            if i == 0 and probability.max() < 0.5:
+                raise ValueError(
+                    f"SAM2 could not identify the part at frame {group_start}"
+                )
+        elif not (masks[i].min() < 0.5 <= masks[i].max()):
             raise ValueError(
                 f"SAM2 needs visible foreground and background at frame {i}"
             )
@@ -153,15 +158,7 @@ def _checked_boxes(boxes, size, count=None):
     return boxes
 
 
-@torch.inference_mode()
-def analyze(frames, boxes, *, device="cuda", protect=()):
-    """Analyze equal-sized RGB PIL frames or uint8 THWC with pixel xyxy prompts.
-
-    A (4,) box tracks the subject from frame zero. (T, 4) boxes prompt each frame.
-    Each (frame, left, top, right, bottom) in protect adds a track from that frame.
-    Returns two float32 THW arrays in [0, 1]. Higher disparity means closer.
-    Only disparity is smoothed, so masks follow fast-moving subjects.
-    """
+def _checked_frames(frames):
     frames = np.asarray(frames)
     if (
         frames.ndim != 4
@@ -171,10 +168,13 @@ def analyze(frames, boxes, *, device="cuda", protect=()):
         or min(frames.shape[1:3]) < 2
     ):
         raise ValueError("expected nonempty, equally sized uint8 RGB frames")
+    return frames
+
+
+def _checked_tracks(frames, boxes):
     count, height, width, _ = frames.shape
-    boxes = _checked_boxes(boxes, (width, height), count)
     tracks = []
-    for start, *box in protect:
+    for start, *box in boxes:
         if (
             isinstance(start, bool)
             or not isinstance(start, (int, np.integer))
@@ -182,6 +182,60 @@ def analyze(frames, boxes, *, device="cuda", protect=()):
         ):
             raise ValueError("expected a zero-based frame index within the clip")
         tracks.append((start, _checked_boxes(box, (width, height))))
+    return tracks
+
+
+@torch.inference_mode()
+def track_group(frames, boxes, *, device="cuda"):
+    """Union part tracks as float32 THW probabilities, zero while absent.
+
+    Each (start_frame, left, top, right, bottom) uses a zero-based absolute
+    frame and pixel coordinates. Each part must be visible at its own start.
+    """
+    frames = _checked_frames(frames)
+    boxes = tuple(boxes)
+    if not boxes:
+        raise ValueError("expected at least one part")
+    if np.isscalar(boxes[0]):
+        boxes = (boxes,)
+    tracks = _checked_tracks(frames, boxes)
+    group = np.zeros(frames.shape[:3], dtype=np.float32)
+    for start, box in tracks:
+        _segment(
+            frames[start:], box, device, merge_into=group[start:], group_start=start
+        )
+    return group
+
+
+def resolve_overlap(foreground, structure):
+    """Keep confident foreground occlusions, drop weak duplicates inside a structure."""
+    if foreground.shape != structure.shape or foreground.ndim != 3:
+        raise ValueError("expected two aligned THW tracks")
+    # Compare neighborhoods so a bright fragment of a stationary object cannot
+    # be held in place by a weak, competing tracker on the moving subject.
+    for i in range(0, len(foreground), 4):
+        span = slice(i, i + 4)
+        actor = torch.as_tensor(foreground[span])
+        layer = torch.as_tensor(structure[span])
+        margin = torch.nn.functional.avg_pool2d(
+            layer - actor, 7, 1, 3, count_include_pad=False
+        )
+        actor.masked_fill_((margin > 0.12) & (layer > 0.35) & (actor < 0.95), 0)
+
+
+@torch.inference_mode()
+def analyze(frames, boxes, *, device="cuda", protect=()):
+    """Analyze equal-sized RGB PIL frames or uint8 THWC with pixel xyxy prompts.
+
+    A (4,) box tracks the subject from frame zero. (T, 4) boxes prompt each frame.
+    Each (frame, left, top, right, bottom) in protect adds a track from that frame.
+    Returns two float32 THW arrays in [0, 1]. Higher disparity means closer.
+    Only disparity is smoothed, so masks follow fast-moving subjects.
+    """
+    frames = _checked_frames(frames)
+    count, height, width, _ = frames.shape
+    boxes = _checked_boxes(boxes, (width, height), count)
+    tracks = _checked_tracks(frames, protect)
     foreground = _segment(frames, boxes, device)
     for start, box in tracks:
         _segment(frames[start:], box, device, merge_into=foreground[start:])

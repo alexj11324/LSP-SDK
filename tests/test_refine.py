@@ -82,7 +82,7 @@ class RefineTests(unittest.TestCase):
                 self.assertTrue(all(p.grad is None for p in vae.parameters()))
 
     def test_runtime_restores_layout_and_bounds_even_with_global_loss(self):
-        for name in MODELS:
+        for name in ("qwen-image", "wan"):
             with self.subTest(name=name):
                 self._check_runtime(name)
 

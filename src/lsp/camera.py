@@ -5,14 +5,49 @@ run_r1_h3_v2v_3d_recamera.py (C1) and run_anima_lsp_poc.py (pull-push).
 Copyright (c) 2026 chenelex5-gif, MIT, see whitebox.LICENSE.
 """
 
+from functools import partial
+
 import torch
 import torch.nn.functional as F
 
 from .ops import checked, frame_end
-from .transport import parallax
 
 
-def encoder_camera(foreground, disparity, offsets):
+@torch.no_grad()
+def background_taps(frames, foreground, stem):
+    """Recover stable background glimpsed in other frames, then filter each time tap."""
+    import numpy as np
+
+    from .scene import _pixel_stats
+
+    device = stem.weight.device
+    # A bounded, evenly spaced sample covers both entrances and exits.
+    indices = np.linspace(0, len(frames) - 1, min(len(frames), 21)).round().astype(int)
+    rgb = torch.as_tensor(np.asarray([frames[i] for i in indices]), device=device)
+    rgb = rgb.permute(0, 3, 1, 2).float() / 255
+    mask = torch.as_tensor(foreground[indices], device=device)[:, None]
+    clear = F.max_pool2d(mask, 11, 1, 5) < 0.15
+    plate = rgb.masked_fill(~clear, torch.nan).nanmedian(0).values
+    # Never trust a single glimpse, a moving edge or the neighbors of a missing tap.
+    agreement = ((rgb - plate).abs().amax(1, keepdim=True) < 0.08) & clear
+    reliable = agreement.sum(0) >= (clear.sum(0) * 0.6).clamp_min(3)
+    reliable = F.max_pool2d((~reliable).float(), 3, 1, 1) == 0
+    image = plate.nan_to_num()[None, :, None].to(stem.weight.dtype)
+    mean, std = _pixel_stats(image)
+    image = ((image - mean) / std).squeeze(2)
+    reflect = getattr(stem, "spatial_padding_mode", None) == "reflect"
+    if reflect:
+        image = F.pad(image, (1, 1, 1, 1), mode="reflect")
+    taps = tuple(
+        F.conv2d(image, stem.weight[:, :, delay], padding=0 if reflect else 1)
+        for delay in (2, 1, 0)
+    )
+    return reliable, taps
+
+
+def encoder_camera(
+    foreground, disparity, offsets, *, background=None, rigid_layers=(), exposure=None
+):
     """Build a full-resolution stem edit for fine lines that cross H3 patch boundaries."""
     mask, depth = map(torch.as_tensor, (foreground, disparity))
     if (
@@ -26,18 +61,103 @@ def encoder_camera(foreground, disparity, offsets):
         )
     ):
         raise ValueError("expected aligned float32 THW maps in [0, 1]")
-    # Keep the depth discontinuity at hair and clothing out of the camera field.
-    occupied = F.max_pool2d(mask[:, None], 8, ceil_mode=True) >= 0.35
+    positions = torch.as_tensor(offsets, dtype=torch.float32)
+    if positions.shape != (len(mask), 2) or not torch.isfinite(positions).all():
+        raise ValueError("expected one finite camera displacement per frame")
+    layers = sorted(rigid_layers, key=lambda item: item[0])
+    silhouettes = mask
+    for distance, layer in layers:
+        if (
+            not 0 <= distance <= 1
+            or layer.shape != mask.shape
+            or not (layer.min() >= 0 and layer.max() <= 1)
+        ):
+            raise ValueError("invalid tracked layer or disparity")
+        silhouettes = torch.maximum(silhouettes, layer)
+    if exposure is not None and (
+        exposure.shape != (2, *mask.shape) or exposure.dtype != torch.bool
+    ):
+        raise ValueError("expected two Boolean THW visibility maps")
+    # Estimate background depth without dragging hair or a passing object into it.
+    occupied = F.max_pool2d(silhouettes[:, None], 8, ceil_mode=True) >= 0.45
     low = F.avg_pool2d(depth[:, None], 8, ceil_mode=True)
     clean = _fill(low, (~occupied).float())
-    smooth = F.avg_pool2d(clean, 9, 1, 4, count_include_pad=False)
-    guard = F.max_pool2d(occupied.float(), 5, 1, 2)
-    guard = F.avg_pool2d(guard, 9, 1, 4, count_include_pad=False)
-    relative = (0.24 + 0.76 * smooth) * (1 - guard)
-    relative = F.interpolate(
-        relative, mask.shape[-2:], mode="bilinear", align_corners=False
-    )[:, 0]
-    return parallax(relative, offsets, mask >= 0.2)
+    smooth = F.avg_pool2d(clean, 15, 1, 7, count_include_pad=False)
+    relative = 0.72 + 0.28 * smooth
+    h, w = mask.shape[-2:]
+
+    def edit(features, offset, *, delay=0):
+        batch, _, count, height, width = features.shape
+        span = slice(offset, offset + count)
+        if batch != 1 or offset < 0 or mask[span].shape != (count, height, width):
+            raise ValueError("expected a matching encoder feature chunk")
+        device = features.device
+        delta = positions[span, None, None].to(device)
+        if not delta.any():
+            return features
+        z = F.interpolate(
+            relative[span].to(device), (h, w), mode="bilinear", align_corners=False
+        )
+        y, x = torch.meshgrid(
+            (torch.arange(h, device=device) + 0.5) * 2 / h - 1,
+            (torch.arange(w, device=device) + 0.5) * 2 / w - 1,
+            indexing="ij",
+        )
+        # Uniform overscan keeps the newly revealed edge inside the original field of view.
+        zoom = 1 + 2 * delta.abs().amax(-1, keepdim=True)
+        canvas = torch.stack((x, y), -1)
+        coords = (canvas - 2 * delta * z.permute(0, 2, 3, 1)) / zoom
+        alpha = mask[span, None].to(device)
+        lock = F.max_pool2d((alpha >= 0.45).float(), 5, 1, 2)
+        weight = torch.maximum(
+            alpha, F.avg_pool2d(lock, 5, 1, 2, count_include_pad=False)
+        )
+        base = features[0].transpose(0, 1).float()
+        # Reconstruct occluded features before projection. Fading the camera path at
+        # moving silhouettes bends stationary poles and makes them follow the subject.
+        visible = 1 - (
+            F.max_pool2d((silhouettes[span, None].to(device) >= 0.45).float(), 5, 1, 2)
+            if layers
+            else lock
+        )
+        if background is None:
+            plate = _fill(base, visible)
+        else:
+            reliable, taps = background
+            recover = reliable & (visible == 0)
+            visible = visible + recover
+            plate = _fill(torch.where(recover, taps[delay], base), visible)
+        moved = F.grid_sample(plate, coords, padding_mode="border", align_corners=False)
+        uncovered = 1 - weight
+        for distance, layer in layers:
+            # One projection for all parts of a rigid object, ordered far to near.
+            xy = (canvas - 2 * delta * (0.72 + 0.28 * distance)) / zoom
+            matte = layer[span, None].to(device) * (1 - weight)
+            cover = F.grid_sample(matte, xy, padding_mode="border", align_corners=False)
+            part = F.grid_sample(
+                base * matte, xy, padding_mode="border", align_corners=False
+            )
+            moved = part + (1 - cover) * moved
+            uncovered = uncovered * (1 - cover)
+        if exposure is not None and delay == 0:
+            # Only unsupported background belongs to the denoiser. Coordinates
+            # are those of the rendered camera, not of the input silhouette.
+            missing = F.grid_sample(
+                1 - visible, coords, padding_mode="border", align_corners=False
+            )
+            exposure[0, span].copy_(
+                ((missing * uncovered > 0.25) & (delta != 0).any(-1, keepdim=True))[
+                    :, 0
+                ]
+            )
+            exposure[1, span].copy_(uncovered[:, 0] < 0.65)
+        out = torch.lerp(moved, base, weight)
+        out = torch.where((delta == 0).all(-1, keepdim=True), base, out)
+        return out.transpose(0, 1).unsqueeze(0).to(features.dtype)
+
+    if background is None:
+        return edit
+    return tuple(partial(edit, delay=d) for d in range(3))
 
 
 def subject_mask(foreground):
