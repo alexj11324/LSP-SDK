@@ -4,7 +4,7 @@ The SDK exposes trusted local functions for image and video experiments. The imp
 
 ## Move an object in an existing clip
 
-Run the [Wan generator](../README.md#run-locally-on-a-gpu), then use its 17-frame output if it contains a single clearly visible red ball.
+Run the [Wan generator](gpu-check.md#qwen-image-and-wan-on-colab-a100), then use its 17-frame output if it contains a single clearly visible red ball.
 
 ```sh
 python examples/move_ball.py runs/video/video.mp4 runs/moved
