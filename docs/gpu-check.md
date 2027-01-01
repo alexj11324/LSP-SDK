@@ -1,8 +1,25 @@
 # GPU functional check · 2027-01-01
 
-A Google Colab A100-SXM4 with 40 GiB ran the SDK CLI entry point over both pinned checkpoints. This was an engineering check of the local runtime. No holdout, benchmark or provider comparison was run.
+## MiniMax H3 on Colab G4
 
-The CUDA host used Python 3.13.18, its preinstalled PyTorch 2.14.1+cu130 and torchvision 0.29.1+cu130, Diffusers 0.36.0, Transformers 4.57.3 and Accelerate 1.12.0. The package's GPU extra pins a different Torch pair (2.8.0 and 0.23.0) used for the offline CPU tests. A full Docker build, RunPod queue delivery and hosted Studio calls have not been verified.
+The NVIDIA RTX PRO 6000 Blackwell Server Edition ran MiniMax H3 with Torch 2.14.1+cu130, Diffusers 0.44.0 and Transformers 5.24.1. Both source takes used 30 sampling steps. Each recorded 10 attention interventions and three local re-noising steps. All four retained videos were checked against their run reports and decoded as 124 frames at 1344 × 768, 24 fps. Each run's parameter digests matched before and after the edit.
+
+| Retained video | Seed | Seconds | SHA-256 prefix |
+| --- | ---: | ---: | --- |
+| [Night Mail](assets/night-mail.mp4) | 1701 | 1272.2 | `d59b349c59b8` |
+| [Night Mail, reframed](assets/night-mail-reframed.mp4) | 42 | 104.4 | `dad78b656ef2` |
+| [Harbor Lights](assets/harbor.mp4) | 516 | 1318.9 | `d9dedcb8fb07` |
+| [Harbor Lights, reframed](assets/harbor-reframed.mp4) | 42 | 105.4 | `865c7750acc2` |
+
+The two camera runs used the same exported program with different inputs. They moved encoder features without diffusion steps. The hosted notebook recorded peak allocated CUDA memory of about 84 GB for generation from the Night Mail image and 73 GB for text-only generation. These are observations on one machine, including model loading and verification in elapsed times. They do not establish a minimum VRAM requirement.
+
+The [return program](../examples/camera-return) also ran on the G4. Two decoder-gradient updates changed only the last latent slice. The normalized pixel error over the last four frames fell from 0.00030645 to 0.00029440 before seam correction. A weak overlapping tracker still caught part of a lamp in that take. A separate [discarded setting edit](h3.md#change-a-setting) duplicated the crane. Review fine details and occlusion boundaries on your own clips.
+
+## Qwen Image and Wan on Colab A100
+
+A Google Colab A100-SXM4 with 40 GiB ran the SDK CLI entry point over Qwen Image and Wan. This was an engineering check of the local runtime. No holdout, benchmark or provider comparison was run.
+
+The CUDA host used Python 3.13.18, its preinstalled PyTorch 2.14.1+cu130 and torchvision 0.29.1+cu130, Diffusers 0.36.0, Transformers 4.57.3 and Accelerate 1.12.0. This historical run predates the H3 package pins in [pyproject.toml](../pyproject.toml). A full Docker build, RunPod queue delivery and hosted Studio calls have not been verified.
 
 - **Wan 2.1 T2V 1.3B.** Seed 42, 30 steps. Post-step updates 13 through 16 changed latents. The clip shows a red ball with little motion. An earlier, stronger 12-step program had substantial artifacts and failed to produce the intended object.
 - **Encoder edit.** The SDK re-encoded the 17-frame clip with the pinned Wan VAE, moved features and decoded the result. Red-pixel centroids were at 22%, 50% and 78% of the frame width for frames 0, 8 and 16. This example needs a visible isolated red object. Surrounding features stretch during the edit.
@@ -11,7 +28,15 @@ The CUDA host used Python 3.13.18, its preinstalled PyTorch 2.14.1+cu130 and tor
 
 The image and both retained videos decoded locally at 384 × 256. Each video contained 17 frames at 8 fps. Media SHA-256 checksums matched the downloaded reports. Named model parameters hashed identically before and after each generation and the VAE edit. Download, host memory paging, offload and full parameter hashing can dominate runtime.
 
-To repeat the generation and edit, use the [README commands](../README.md#run-locally-on-a-gpu). Exact outputs depend on the GPU and library versions. The optional GPU tests separately exercise the worker function on CUDA and are skipped unless explicitly enabled.
+From the repository root after installing the [GPU extra](../README.md#run-locally-on-a-gpu), run the following.
+
+```sh
+lsp run examples/qwen-image --inputs examples/qwen-image/inputs.json --seed 42 --max-steps 12 --output runs/image
+lsp run examples/wan --inputs examples/wan/inputs.json --seed 42 --max-steps 30 --output runs/video
+lsp replay runs/image/run.json --max-steps 12 --output runs/replay
+```
+
+See [the Wan edit](scene.md) for the second pass. Exact outputs depend on the GPU and library versions. The optional GPU tests separately exercise the worker function on CUDA and are skipped unless explicitly enabled.
 
 ## Revised motion edit · Colab G4
 
@@ -21,4 +46,4 @@ In the final run, the decoded ball center was at x = 84.4, 192.0 and 299.6 px on
 
 The seven public [CMU skill descriptions](https://github.com/latent-space-programming/latent-space-programming.github.io/blob/main/diagrams.js) guide the SDK. A coding model can inspect the result, change the program and rerun it. The example is the resulting program and contains no embedded LLM. Scene swaps, aligned span reuse, camera compensation and parallax have separate CPU tests. The G4 clip does not require those operations.
 
-The implementation is independent. We consulted the MIT-licensed [lsp-lab operators](https://github.com/FranprzDev/lsp-lab/blob/86cba57122a1efc53dbd21bc0cbf752314877a5d/lsp_ops.py) and [whitebox video pipeline](https://github.com/chenelex5-gif/whitebox-latent-space-programming/blob/0af952aa0b608b840af54dda4d2f9466074827e5/scripts/run_r1_h3_v2v_3d_recamera.py) for mask semantics, temporal alignment and edge handling. We did not run their checkpoints or copy their code.
+The implementation is independent. We consulted the MIT-licensed [lsp-lab operators](https://github.com/FranprzDev/lsp-lab/blob/86cba57122a1efc53dbd21bc0cbf752314877a5d/lsp_ops.py) and [whitebox video pipeline](https://github.com/chenelex5-gif/whitebox-latent-space-programming/blob/0af952aa0b608b840af54dda4d2f9466074827e5/scripts/run_r1_h3_v2v_3d_recamera.py) for mask semantics, temporal alignment and edge handling. The later H3 work adapts selected Whitebox routines as described in [the camera guide](h3.md#references).

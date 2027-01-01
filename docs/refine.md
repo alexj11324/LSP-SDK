@@ -1,6 +1,6 @@
 # Masked decoder feedback
 
-Use a trusted local Python hook to change a latent by differentiating an RGB loss through the frozen VAE. This experimental implementation targets the pinned Qwen Image and Wan 2.1 adapters. The example steers a rectangle toward red. It has no object detector and cannot tell whether that rectangle contains a mug or a ball.
+Use a trusted local Python hook to change a latent by differentiating an RGB loss through the frozen VAE. The hook supports the pinned Qwen Image, Wan 2.1 and MiniMax H3 adapters. The example steers a rectangle toward red. It has no object detector and cannot tell whether that rectangle contains a mug or a ball.
 
 Run from the SDK root with the GPU extra installed and a supported CUDA device. Set `name = "wan"` for the video example and its moving mask.
 
@@ -42,4 +42,4 @@ The hook unpacks Qwen's 2×2 patches, keeps Wan's temporal grid, and reverses pe
 
 `iterations` ranges from 1 to 8. `max_delta` lies in (0, 1] and bounds the absolute change of each latent element across all iterations **per callback**. A bounded step need not lower every loss. Saturation and low precision can also produce an unchanged latent, which the runtime rejects if no selected callback had any effect.
 
-The run report marks a custom hook. Keep the hook source, loss and settings with your experiment because the manifest does not serialize Python code. The hosted worker and CLI replay cannot execute this hook. Offline CPU tests use reduced, randomly initialized Diffusers VAEs and scheduler fixtures. They establish gradient flow and layout handling only. Full-checkpoint GPU output quality, memory and timing remain unverified.
+The run report marks a custom hook. Keep the hook source, loss and settings with your experiment because the manifest does not serialize Python code. The hosted worker and CLI replay cannot execute this hook. Offline CPU tests use reduced, randomly initialized Diffusers VAEs and scheduler fixtures. They establish gradient flow and layout handling only. The [H3 return example](gpu-check.md#minimax-h3-on-colab-g4) performed decoder feedback on a real clip. Full-frame optimization at native resolution has a different memory cost.

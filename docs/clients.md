@@ -51,6 +51,12 @@ Save the returned ID before polling. `provider.status(job_id)` and `provider.can
 
 The [execution policy](https://docs.runpod.io/serverless/endpoints/send-requests#execution-policies) limits active processing to `timeout_ms` (5,000 through 604,800,000 milliseconds). Queue time counts toward the provider's separate job lifetime. The client leaves that lifetime at its provider default. See the [operation reference](https://docs.runpod.io/serverless/endpoints/operation-reference) and [job states](https://docs.runpod.io/serverless/endpoints/job-states).
 
+## Send an H3 keyframe
+
+Install the `images` extra on a client that sends local images. Use the Night Mail capability and its inputs in the example above. Pass `first_frame=Path("examples/night-mail/first.png")` to `provider.submit`, or pass `--first-frame` to `lsp submit`. An optional `last_frame` can specify the ending. Local stills must be static PNG, JPEG or WebP files up to 12 MB and two megapixels each. Together the encoded RGB fields must fit in 9,000,000 bytes. The worker caps output media at 6,000,000 bytes before base64 encoding.
+
+The queue does not accept local paths to source videos. Use the same [shot program](h3.md) in a Python process on a GPU host with access to the input files.
+
 ## Polling, retries and errors
 
 - Both `wait` methods poll immediately, then back off from one to eight seconds. During polling, HTTP 429, 502, 503 and 504 are retried within the wait budget. A numeric `Retry-After` header can lengthen the delay.
@@ -66,7 +72,7 @@ For example, from the SDK root with an existing named CLI session in `COLAB_SESS
 
 ```sh
 work=$(mktemp -d)
-zip -q -X "$work/sdk.zip" LICENSE pyproject.toml src/lsp/*.py src/lsp_client/*.py examples/*/*.json examples/*.py
+zip -q -X "$work/sdk.zip" LICENSE NOTICE pyproject.toml src/lsp/*.py src/lsp/whitebox.LICENSE src/lsp_client/*.py examples/*/*.json examples/*.py examples/night-mail/first.png
 colab upload -s "$COLAB_SESSION" "$work/sdk.zip" /content/sdk.zip
 colab exec -s "$COLAB_SESSION" --timeout 1800 <<'PY'
 import subprocess
@@ -85,4 +91,4 @@ colab download -s "$COLAB_SESSION" /content/lsp-run/video/video.mp4 "$work/video
 colab download -s "$COLAB_SESSION" /content/lsp-run/video/run.json "$work/run.json"
 ```
 
-The example uses a fresh directory and leaves the existing session under your control. End it once all work and downloads have finished. No cloud credentials are needed inside the SDK.
+The example uses a fresh directory and leaves the existing session under your control. Copy your run directory to persistent storage before the session expires. No cloud credentials are needed inside the SDK.

@@ -1,106 +1,117 @@
 # LSP SDK
 
-LSP runs versioned programs that edit image or video latents during denoising. The Python runtime, CLI and RunPod worker share a [request contract](src/lsp/contracts.py). Local execution needs no LSP account.
+Program a frozen image or video model from Python. Move a camera through a shot, redraw selected regions, or carry motion into the next clip. Save the program as a `.lsp` file and run it on another scene.
 
-**Experimental preview.** Both examples have `validation: pending`. Both pipelines and the Wan encoder edit ran on a [Colab A100](docs/gpu-check.md). RunPod Serverless deployment remains unverified. Research benchmarks, baseline comparisons and holdout evaluation are deferred. A change in latent values alone does not establish object placement or motion control. See the [MVP plan](docs/MVP_PLAN.md) for proposed work.
+[Quick start](#quick-start) · [H3 recipes](docs/h3.md) · [Python API](#use-python) · [Colab and RunPod](docs/clients.md) · [GPU runs](docs/gpu-check.md)
 
-The SDK owns the shared contracts and runtime. [LSP Studio](https://github.com/alexj11324/LSP-Studio) owns the user interface and hosted Agent.
+[![Night Mail — a lighthouse keeper follows a paper crane as a beam sweeps across the harbor](docs/assets/night-mail.webp)](docs/assets/night-mail.mp4)
 
-## Try the CLI without a GPU
+**Night Mail** &nbsp; · &nbsp; MiniMax H3 &nbsp; · &nbsp; 1344 × 768 &nbsp; · &nbsp; 124 frames at 24 fps
 
-From the repository root with Python 3.11 or newer, run the following in a virtual environment.
+[Original artwork](examples/night-mail/first.png) · [Full video](docs/assets/night-mail.mp4) · [Program](examples/night-mail/capability.json) · [Prompt and region](examples/night-mail/inputs.json)
+
+The first frame came from OpenAI ImageGen. MiniMax H3 generated the movement. The program steered attention toward the face in the reference frame and added a small amount of noise over the water during three sampling steps.
+
+## Change the camera, keep the performance
+
+Watch the hanging lamp and lighthouse on the left edge of each view. The keeper stays in place while the waterfront shifts behind her.
+
+[![Synchronized comparison of the source shot on the left and the new camera path on the right](docs/assets/night-mail-compare.webp)](docs/assets/night-mail-reframed.mp4)
+
+**Left**  [Source shot](docs/assets/night-mail.mp4) &nbsp; · &nbsp; **Right**  [Reframed shot](docs/assets/night-mail-reframed.mp4) &nbsp; · &nbsp; [Camera path](examples/reframe/night-mail.json)
+
+### Apply the same program to a different scene
+
+**Harbor Lights** starts from text. The same [camera program](examples/reframe/capability.json) runs with a different path, a new subject box and a second track for the crane as it enters the frame. These four images show frame 62.
+
+| Source | Tracked subjects |
+| --- | --- |
+| [![Keeper and crane at the harbor](docs/assets/harbor-input.webp)](docs/assets/harbor.mp4) | ![The white mask covers the keeper and the crane](docs/assets/harbor-foreground.png) |
+| **Relative depth** | **New camera path** |
+| ![The foreground and waterfront occupy different depth planes](docs/assets/harbor-depth.png) | [![The camera moves behind the tracked subjects](docs/assets/harbor-output.webp)](docs/assets/harbor-reframed.mp4) |
+
+[Source MP4](docs/assets/harbor.mp4) · [Reframed MP4](docs/assets/harbor-reframed.mp4) · [Inputs](examples/reframe/inputs.json) · [How the edit works](docs/h3.md#inside-the-camera-edit)
+
+The SDK moves features inside the video encoder. It recovers hidden scenery from other frames when possible and corrects a narrow band around subject edges after decoding. Fine hair, moving fabric and details that were never visible can still show artifacts.
+
+## Quick start
+
+Use Python 3.11 or newer. The CLI can inspect and package programs without Torch, a GPU or an account.
 
 ```sh
+git clone https://github.com/alexj11324/LSP-SDK.git
+cd LSP-SDK
+python -m venv .venv
+source .venv/bin/activate
 python -m pip install -e .
 lsp models list
-lsp models inspect wan
-lsp schema
-lsp validate examples/qwen-image
-digest=$(lsp export examples/wan --output motion.lsp)
-lsp import motion.lsp --sha256 "$digest" --output imported-motion
+lsp validate examples/reframe
+digest=$(lsp export examples/reframe --output camera.lsp)
+lsp import camera.lsp --sha256 "$digest" --output imported-camera
 ```
 
-A `.lsp` file contains the JSON capability and its digest. For third-party imports, obtain the expected digest independently from a trusted source. Use fresh paths for exports and output directories.
+A capability contains a pinned model, a program and its execution limits. It carries no weights or executable Python. For third-party packages, obtain the expected digest independently. Use a new path for every export and run.
 
 ## Run locally on a GPU
 
-Use an NVIDIA CUDA GPU with BF16 support. For an existing Colab runtime, see [CLI upload and download](docs/clients.md#google-colab). The first run downloads pinned model weights from Hugging Face unless already cached. Allow space for the weights and host memory for Qwen CPU offload on GPUs below 64 GiB. Minimum working memory and execution times have yet to be measured.
+With a BF16-capable NVIDIA GPU, try the camera edit directly on an included MP4. This path loads the tracker, depth estimator and video autoencoder. It uses zero diffusion steps and still consumes GPU time.
 
 ```sh
 python -m pip install -e '.[gpu]'
-lsp run examples/qwen-image --inputs examples/qwen-image/inputs.json --seed 42 --max-steps 12 --output runs/image
-lsp run examples/wan --inputs examples/wan/inputs.json --seed 42 --max-steps 30 --output runs/video
-lsp replay runs/image/run.json --max-steps 12 --output runs/replay
+lsp run examples/reframe --source docs/assets/night-mail.mp4 \
+  --inputs examples/reframe/night-mail.json --max-steps 0 --capture \
+  --output runs/night-camera
 ```
 
-The same Qwen example in Python uses the model ID and revision from the manifest.
+Open `runs/night-camera/video.mp4`. Inspect the masks, depth images and `run.json` for the source checksum, camera offsets and parameter digests. With `--capture`, the directory also contains `sample.safetensors` for another edit.
+
+| Goal | Example | Guide |
+| --- | --- | --- |
+| Animate a still or start from text | [Night Mail](examples/night-mail) · [Harbor Lights](examples/minimax-h3) | [Generate the shots](docs/h3.md#generate-the-shots) |
+| Move linked parts together and return to the first viewpoint | [Camera return](examples/camera-return) | [Decoder feedback](docs/refine.md) |
+| Generate only newly exposed scenery | [Repair occlusion](examples/repair-occlusion) | [Local repair](docs/h3.md#repair-newly-visible-areas) |
+| Change the sky on a timer | [Change setting](examples/change-setting) | [Region control](docs/h3.md#change-a-setting) |
+| Continue an existing take | [Continue shot](examples/continue-shot) | [Clean overlap](docs/h3.md#continue-a-shot) |
+| Edit an image or run a short video | [Qwen Image](examples/qwen-image) · [Wan](examples/wan) | [GPU checks](docs/gpu-check.md) |
+
+## Use Python
 
 ```python
 import json
 from pathlib import Path
 from lsp import Capability, Runtime
 
-example = Path("examples/qwen-image")
+example = Path("examples/reframe")
 cap = Capability.load(example)
 runtime = Runtime.local(cap.model.id, cap.model.revision)
 result = runtime.run(
     cap,
+    source="docs/assets/harbor.mp4",
     inputs=json.loads((example / "inputs.json").read_text()),
     seed=42,
-    budget={"max_inference_steps": 12},
+    budget={"max_inference_steps": 0},
+    capture=True,
 )
-print(result.save("runs/python"))
+print(result.save("runs/harbor-camera"))
 ```
 
-Each run writes `image.png` (384 × 256) or `video.mp4` (17 frames at 8 fps, same dimensions) and `run.json`. The report includes the prompt, seed, model revision, intervention deltas, environment, parameter hashes before and after inference, and media checksum. Keep it private if inputs are sensitive. Replay reruns the request and rejects custom Python hooks. Outputs may vary across devices.
+For custom programs, use [motion planning](docs/motion.md), [feature transport](docs/transport.md), [local denoising](docs/scene.md), [attention](docs/attention.md), [decoder feedback](docs/refine.md) and [scene memory](docs/memory.md). The [iteration loop](docs/iteration.md) accepts an author and an evaluator from your application. Python hooks run with your process privileges and require trusted code.
 
-- `target_region` is a normalized `[left, top, right, bottom]` box. Wan also accepts a center `path` of `[time, x, y]` points with strictly increasing times from 0 to 1.
-- `transport` blends a central latent patch into the target. `renoise` mixes in seeded noise using the scheduler's next sigma. Both run after zero-based denoising steps in `[start, stop)`.
-- A capability specifies 2–50 steps. `--max-steps` rejects requests above the limit without shortening the run.
-
-## Program the model locally
-
-A trusted Python hook receives a copy of the latent grid, the zero-based step, the next flow sigma and the validated inputs. Return a finite tensor with unchanged shape, dtype and device. The grid is BCTHW. Qwen packs each 2×2 latent patch into the channel dimension. The runtime calls a supplied hook in place of the declarative operation. Python callbacks run with the caller's privileges. Do not run untrusted code.
-
-| Goal | Interface |
-| --- | --- |
-| Track and project a path with specified camera motion and acceleration | [motion](docs/motion.md) |
-| Save scene facts, swap hidden objects or transfer a keyframe span | [SceneMemory and reuse_span](docs/memory.md) |
-| Move patches, apply parallax or follow a reference frame | [FeatureTransport](docs/transport.md) |
-| Change features in the VAE encoder, store a scene, reuse a keyframe or repair a moving region | [encode, Sample, compose](docs/scene.md) |
-| Link later patches to the first frame inside Wan attention | [temporal_attention](docs/attention.md) |
-| Optimize selected latents through the frozen decoder | [decoder_refine](docs/refine.md) |
-| Author, render, evaluate and revise within a step budget | [iterate](docs/iteration.md) |
-| Invoke a versioned capability from a hosted service | [Client](docs/clients.md) |
-
-Try a second pass on the Wan clip when it contains a single visible red ball.
-
-```sh
-python examples/move_ball.py runs/video/video.mp4 runs/moved
-```
-
-This independent implementation follows [CMU's public description](https://latent-space-programming.github.io/). The [revised G4 example](docs/gpu-check.md) combines tracked foreground motion with background anchoring, local repair, attention and decoder feedback. Its assumptions are specific to a red ball on a stationary table. The SDK provides the execution loop. Applications provide their own author and evaluator, including any LLM integration.
+This SDK follows [CMU's public LSP examples](https://latent-space-programming.github.io/). See [the implementation notes](docs/h3.md#references) for the roles of Whitebox and the Agentic Video Control Cookbook. [LSP Studio](https://github.com/alexj11324/LSP-Studio) is a separate application.
 
 ## RunPod Serverless
 
-Build a Linux worker image from the repository root. The Docker build includes SDK code and dependencies only. Keep credentials and weights outside the image.
+Build the worker with `docker build --platform linux/amd64 -t lsp-worker:0.1.0 .`. Configure an existing queue with the image, a BF16-capable GPU and a writable model cache. Set `RUNPOD_ENDPOINT_ID` and `RUNPOD_API_KEY` on the caller. Submitting a job can incur charges.
 
 ```sh
-docker build --platform linux/amd64 -t lsp-worker:0.1.0 .
+lsp submit examples/wan --inputs examples/wan/inputs.json \
+  --seed 42 --max-steps 30 --timeout-ms 1800000
 ```
 
-For deployment, push the image to a registry accessible to your RunPod queue endpoint and select a BF16-capable GPU. Keep the default `python -m lsp.worker` command. Provide a writable Hugging Face cache (`HF_HOME`) and model download access, or prepopulate the cache with the pinned revisions. Allow time for loading and hashing weights.
+Keep the job ID for [status, polling and cancellation](docs/clients.md). The inline worker accepts generation requests and optional H3 keyframes. Source-video edits run on the GPU host. A live Serverless deployment remains unverified.
 
-Submitting jobs can incur charges. Set `RUNPOD_ENDPOINT_ID` and `RUNPOD_API_KEY` in the caller's environment. The CLI prints a job ID. Save it for [polling and cancellation](docs/clients.md).
+## Development status
 
-```sh
-lsp submit examples/wan --inputs examples/wan/inputs.json --seed 42 --max-steps 30 --timeout-ms 1800000
-```
+This is a developer preview. The examples have run-specific evidence and known limits. Check [the GPU notes](docs/gpu-check.md) before planning a deployment.
 
-The worker accepts a serialized `Request` under `input` and returns `report` and base64 `media`. It rejects media over 6,000,000 bytes before encoding.
-
-## Tests and licenses
-
-With the `gpu` extra installed, `python -m unittest discover -s tests` runs offline client and CPU fixture tests. These tests do not download weights. To run the two pretrained worker checks on a dedicated CUDA host, set `LSP_GPU_TESTS=1` and run `python -m unittest discover -s tests -p test_gpu.py`. This incurs model download and GPU costs.
-
-The SDK uses [Apache-2.0](LICENSE). The [model registry](src/lsp/contracts.py) records Apache-2.0 for [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image/tree/75e0b4be04f60ec59a75f475837eced720f823b6) and [Wan 2.1 T2V 1.3B Diffusers](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers/tree/0fad780a534b6463e45facd96134c9f345acfa5b). Review the terms of each model, weight file and dependency before use or redistribution.
+Run `python -m unittest discover -s tests` with the GPU extra installed for offline CPU checks. The two opt-in pretrained checks use a CUDA host and download weights. Documentation-only changes skip the SDK workflow.
