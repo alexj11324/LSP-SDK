@@ -1,6 +1,8 @@
-"""Translate a continuously visible subject in a fixed-camera H3 shot."""
+"""Transform tracked foreground features in a fixed-camera H3 shot."""
 
+from collections.abc import Sequence
 from functools import partial
+from numbers import Real
 
 import numpy as np
 import torch
@@ -8,7 +10,7 @@ import torch.nn.functional as F
 
 from .camera import _fill, subject_mask
 from .motion import track_centroids
-from .ops import center
+from .ops import center, checked
 from .transport import _translate
 
 
@@ -40,14 +42,158 @@ def _support(matte):
     return field >= 0.5
 
 
-def object_transport(inputs, matte, background, *, protected=None, margin=0):
-    """Move masked features plus the foreground response in a surrounding pixel band."""
+def _poses(frames, angles, scales, mode, warp, framing):
+    if framing not in ("strict", "clip"):
+        raise ValueError("expected strict or clip framing")
+    if mode not in ("move", "copy", "remove"):
+        raise ValueError("expected move, copy or remove")
+
+    if warp is not None and (not callable(warp) or mode == "remove"):
+        raise ValueError("warp must be callable and used with move or copy")
+
+    def values(seq, default):
+        if seq is None:
+            return np.full(frames, default)
+        if isinstance(seq, (np.ndarray, torch.Tensor)):
+            seq = seq.tolist()
+        if not (
+            isinstance(seq, Sequence)
+            and not isinstance(seq, (str, bytes, bytearray))
+            and len(seq) == frames
+            and all(isinstance(v, Real) and not isinstance(v, bool) for v in seq)
+        ):
+            raise ValueError("expected one numeric angle or scale per frame")
+        try:
+            return np.asarray(seq, dtype=float)
+        except OverflowError as exc:
+            raise ValueError("angle or scale out of range") from exc
+
+    angle = values(angles, 0.0)
+    scale = values(scales, 1.0)
+    if (
+        not np.isfinite(angle).all()
+        or not np.isfinite(scale).all()
+        or (scale <= 0).any()
+    ):
+        raise ValueError("expected finite angles and finite positive scales")
+    angle %= 360
+    posed = torch.from_numpy((angle != 0) | (scale != 1))
+    if warp is not None:
+        posed.fill_(True)
+    return angle, scale, posed
+
+
+def _projection(mask, source_path, path, angles, scales, posed, warp, strict):
+    """Check occupied pixels in the forward direction, sample in the inverse."""
+    _, height, width = mask.shape
+    size = np.array((width, height))
+    transforms = []
+    displacements = []
+    affine = posed.any().item()
+    for i, (t, x, y) in enumerate(source_path):
+        u, v = center(path, t) if path else (x, y)
+        dx, dy = u - x, v - y
+        displacements.append((dx, dy))
+        if not affine:
+            if not strict:
+                continue
+            for occupied, shift in ((mask[i].any(0), dx), (mask[i].any(1), dy)):
+                indices = occupied.nonzero().flatten()
+                offset = shift * len(occupied)
+                if (
+                    indices[0].item() + offset < -1e-6
+                    or indices[-1].item() + offset > len(occupied) - 1 + 1e-6
+                ):
+                    raise ValueError(f"object path clips the subject at frame {i}")
+            continue
+
+        src, dst = np.array((x, y)), np.array((u, v))
+        radians = np.deg2rad(angles[i])
+        c, s = np.cos(radians), np.sin(radians)
+        rotation = np.array(((c, -s), (s, c)))
+        # The mask need not fill its bounding box. Check the actual rotated pixel squares.
+        if strict and warp is None:
+            pixels = np.stack(np.nonzero(mask[i].numpy())[::-1]).T + 0.5
+            mapped = ((pixels - src * size) @ rotation.T) * scales[i] + dst * size
+            radius = (abs(c) + abs(s)) * scales[i] / 2
+            if (mapped.min(0) < radius - 1e-6).any() or (
+                mapped.max(0) > size - radius + 1e-6
+            ).any():
+                raise ValueError(f"object transform clips the subject at frame {i}")
+        # Conjugate by width/height so rotations are rigid in pixels on non-square shots.
+        inverse = rotation.T * size / size[:, None] / scales[i]
+        bias = src - inverse @ dst
+        transforms.append(np.column_stack((inverse, bias)))
+
+    delta = torch.tensor(displacements, dtype=torch.float32)
+    if not torch.isfinite(delta).all():
+        raise ValueError("expected finite object positions")
+    moving = (delta.abs().amax(1) > 1e-8) | posed
+    theta = (
+        torch.as_tensor(np.asarray(transforms), dtype=torch.float32) if affine else None
+    )
+
+    if theta is not None and not torch.isfinite(theta).all():
+        raise ValueError("scale outside sampling precision")
+
+    def project(field, span, *, guard=False):
+        if theta is None:
+            return _translate(field, delta[span].to(field.device))
+        matrix = theta[span].to(field.device)
+        # Keep pixel centers identical when testing the extra ring outside the frame.
+        pad = int(guard)
+
+        def centers(n):
+            axis = torch.arange(-pad, n + pad, device=field.device, dtype=field.dtype)
+            return (axis + 0.5) / n
+
+        y, x = torch.meshgrid(centers(height), centers(width), indexing="ij")
+        points = torch.stack((x, y), -1).view(1, -1, 2)
+        grid = torch.baddbmm(
+            matrix[:, :, 2].unsqueeze(1),
+            points.expand(len(matrix), -1, -1),
+            matrix[:, :, :2].transpose(1, 2),
+        ).view(len(matrix), *x.shape, 2)
+        if warp is not None:
+            coords = warp(grid, span.start)
+            if (
+                not isinstance(coords, torch.Tensor)
+                or coords.shape != (len(matrix), *x.shape, 2)
+                or coords.device != field.device
+                or coords.dtype != field.dtype
+                or coords.layout != torch.strided
+            ):
+                raise ValueError("warp must preserve grid shape, dtype and device")
+            grid = coords
+        grid = 2 * grid - 1
+        if not torch.isfinite(grid).all():
+            raise ValueError("expected finite sampling coordinates")
+        return F.grid_sample(field, grid, align_corners=False)
+
+    return moving, project
+
+
+def object_transport(
+    inputs,
+    matte,
+    background,
+    *,
+    protected=None,
+    margin=0,
+    angles=None,
+    scales=None,
+    mode="move",
+    warp=None,
+    framing="strict",
+):
+    """Move, copy or erase a subject. Rotate clockwise in degrees about each source centroid."""
     mask = _support(matte)
     frames, height, width = mask.shape
     if type(margin) is not int or not 0 <= margin < min(height, width):
         raise ValueError("expected a nonnegative feature margin smaller than the frame")
-    if not inputs.path or not 2 <= frames <= 124:
-        raise ValueError("expected an absolute object path and 2 to 124 frames")
+    if not 2 <= frames <= 124:
+        raise ValueError("expected 2 to 124 frames")
+    angle, scale, posed = _poses(frames, angles, scales, mode, warp, framing)
     locked = _support(protected) if protected is not None else None
     if locked is not None:
         if locked.shape != mask.shape:
@@ -64,36 +210,42 @@ def object_transport(inputs, matte, background, *, protected=None, margin=0):
     source_path = tuple(
         (i / (frames - 1), x, y) for i, (x, y) in enumerate(track_centroids(mask))
     )
-    displacements = []
-    for i, (t, x, y) in enumerate(source_path):
-        u, v = center(inputs.path, t)
-        dx, dy = u - x, v - y
-        for occupied, shift in ((mask[i].any(0), dx), (mask[i].any(1), dy)):
-            indices = occupied.nonzero().flatten()
-            offset = shift * len(occupied)
-            if (
-                indices[0].item() + offset < -1e-6
-                or indices[-1].item() + offset > len(occupied) - 1 + 1e-6
-            ):
-                raise ValueError(f"object path clips the subject at frame {i}")
-        displacements.append((dx, dy))
-    delta = torch.tensor(displacements, dtype=torch.float32)
-    moving = delta.abs().amax(1) > 1e-8
-    target = torch.empty_like(mask, dtype=torch.float32)
-    # Normalized grid rounding can leave nonzero opacity one pixel beyond an edge.
-    tolerance = 2 * max(height, width) * torch.finfo(target.dtype).eps
-    for start in range(0, frames, 4):
-        span = slice(start, start + 4)
-        moved = _translate(mask[span, None].float(), delta[span])[:, 0]
-        moved.masked_fill_(moved <= tolerance, 0)
-        moved.masked_fill_(moved >= 1 - tolerance, 1)
-        target[span] = torch.where(moving[span, None, None], moved, mask[span].float())
-    if locked is not None:
-        target.masked_fill_(locked, 0)
-        if not target.amax((1, 2)).all():
-            raise ValueError("protected region hides the target")
+    if mode == "remove":
+        moving = torch.ones(frames, dtype=torch.bool)
+        target = torch.zeros_like(mask, dtype=torch.float32)
+    else:
+        strict = framing == "strict"
+        guard = strict and warp is not None
+        moving, project = _projection(
+            mask, source_path, inputs.path, angle, scale, posed, warp, strict
+        )
+        target = torch.empty_like(mask, dtype=torch.float32)
+        # Normalized grid rounding can leave nonzero opacity one pixel beyond an edge.
+        tolerance = 2 * max(height, width) * torch.finfo(target.dtype).eps
+        for start in range(0, frames, 4):
+            span = slice(start, start + 4)
+            moved = project(mask[span, None].float(), span, guard=guard)[:, 0]
+            moved.masked_fill_(moved <= tolerance, 0)
+            moved.masked_fill_(moved >= 1 - tolerance, 1)
+            if guard:
+                if moved[:, [0, -1], :].any() or moved[:, :, [0, -1]].any():
+                    raise ValueError("warp clips the subject at the frame boundary")
+                moved = moved[:, 1:-1, 1:-1]
+            target[span] = torch.where(
+                moving[span, None, None], moved, mask[span].float()
+            )
+        if strict and posed.any() and not (target.amax((1, 2)) > 0).all():
+            raise ValueError("transform leaves no visible subject")
+        if locked is not None:
+            target.masked_fill_(locked, 0)
+            if strict and not target.amax((1, 2)).all():
+                raise ValueError("protected region hides the target")
 
-    def edit(features, offset, *, delay):
+    def edit(features, offset, *, delay, canvas=None):
+        if canvas is not None:
+            if mode != "copy":
+                raise ValueError("canvas is only supported in copy mode")
+            checked(features, canvas)
         batch, channels, count, h, w = features.shape
         span = slice(offset, offset + count)
         tap = taps[delay]
@@ -104,7 +256,8 @@ def object_transport(inputs, matte, background, *, protected=None, margin=0):
             or tap.shape != (1, channels, h, w)
         ):
             raise ValueError("expected a matching H3 stem chunk and background tap")
-        if not moving[span].any():
+        active = moving[span]
+        if canvas is None and not active.any():
             return features
         device = features.device
         base = features[0].transpose(0, 1)
@@ -119,22 +272,35 @@ def object_transport(inputs, matte, background, *, protected=None, margin=0):
                 lock = locked[span, None].to(device)
                 erase &= ~lock
                 paste &= ~lock
-        recover = erase & reliable.to(device)
-        plate = torch.where(recover, tap.to(device), base)
-        if (erase & ~recover).any():
-            visible = ~erase | recover
-            if locked is not None:
-                visible &= ~locked[span, None].to(device)
-            plate = _fill(plate.float(), visible.float())
+        plate = base
+        if mode != "copy" or margin:
+            recover = erase & reliable.to(device)
+            plate = torch.where(recover, tap.to(device), base)
+            if (erase & ~recover).any():
+                visible = ~erase | recover
+                if locked is not None:
+                    visible &= ~locked[span, None].to(device)
+                plate = _fill(plate.float(), visible.float())
+        if mode == "remove":
+            out = torch.where(erase, plate.to(base.dtype), base)
+            return out.transpose(0, 1).unsqueeze(0)
         # Carry only the difference from the clean plate around the silhouette.
         # Copying full features in this band would drag the old background along.
         subject = torch.where(origin, base, base - plate) if margin else base
         subject = subject.masked_fill(~erase, 0)
-        shifted = _translate(subject.float(), delta[span].to(device))
+        shifted = project(subject.float(), span)
+        if canvas is not None and not active.all():
+            # Exact identity rows must paste the donor even into an empty canvas.
+            shifted = torch.where(
+                active[:, None, None, None].to(device), shifted, subject
+            )
+        destination = base if canvas is None else canvas[0].transpose(0, 1)
         shifted.masked_fill_(~paste, 0)
-        out = shifted + (1 - alpha) * plate
-        affected = (erase | paste) & moving[span, None, None, None].to(device)
-        out = torch.where(affected, out.to(base.dtype), base)
+        out = shifted + (1 - alpha) * (destination if mode == "copy" else plate)
+        affected = paste if mode == "copy" else erase | paste
+        if canvas is None:
+            affected &= active[:, None, None, None].to(device)
+        out = torch.where(affected, out.to(base.dtype), destination)
         return out.transpose(0, 1).unsqueeze(0)
 
     return tuple(partial(edit, delay=d) for d in range(3)), target, source_path
@@ -143,27 +309,45 @@ def object_transport(inputs, matte, background, *, protected=None, margin=0):
 def within_window(editors, first, stop):
     """Map global causal-tap offsets into a local interval, including straddling chunks."""
 
-    def edit(features, offset, *, project):
+    def edit(features, offset, *, project, canvas=None):
+        destination = features if canvas is None else checked(features, canvas)
         lo = max(first, offset)
         hi = min(stop, offset + features.shape[2])
         if lo >= hi:
-            return features
+            return destination
         span = slice(lo - offset, hi - offset)
+        kwargs = {} if canvas is None else {"canvas": canvas[:, :, span]}
+        edited = project(features[:, :, span], lo - first, **kwargs)
         if hi - lo == features.shape[2]:
-            return project(features, lo - first)
-        out = features.clone()
-        out[:, :, span] = project(features[:, :, span], lo - first)
+            return edited
+        out = destination.clone()
+        out[:, :, span] = edited
         return out
 
     return tuple(partial(edit, project=project) for project in editors)
 
 
-def motion_support(matte, target, protected):
-    """Include both the old footprint and the destination, only on changed frames."""
+def motion_support(
+    matte,
+    target,
+    protected,
+    *,
+    angles=None,
+    scales=None,
+    mode="move",
+    warp=None,
+    framing="strict",
+):
+    """Cover edited pixels, including turns that keep the same silhouette."""
     source = _support(matte)
+    _, _, posed = _poses(len(source), angles, scales, mode, warp, framing)
     if protected is not None:
         source &= ~_support(protected)
-    changed = (source != target).flatten(1).any(1)
+    if mode == "remove":
+        return source
+    if mode == "copy":
+        return target > 0
+    changed = (source != target).flatten(1).any(1) | posed
     return (source | (target > 0)) & changed[:, None, None]
 
 
