@@ -81,6 +81,71 @@ paths = synchronize([
 assert paths["a"][24][0] == paths["b"][24][0] == 1
 ```
 
+## Plan interacting subjects in a shared plane
+
+Use `plan_dynamics` when velocities and geometry determine the contact times.
+The planner takes a rectangle `size=(width, height)` in meters. Its origin is
+the upper left, with x increasing right and y increasing down. Each circular
+body has a center and radius in meters, a mass in kilograms (default 1), an
+initial velocity in m/s and its own constant gravity vector in m/s² (both
+default to zero). It runs on the CPU and requires NumPy.
+
+```python
+from lsp.dynamics import Body, plan_dynamics
+
+plan = plan_dynamics(
+    {
+        "a": Body(position=(2, 2), radius=0.5, mass=2,
+                  velocity=(6, 0), gravity=(0, 8)),
+        "b": Body(position=(6, 3), radius=0.5),
+    },
+    size=(12, 10), frames=25, fps=24, restitution=0.5,
+)
+hit, = plan.contacts
+assert hit.seconds == 0.5 and hit.frame == 12
+assert hit.point == (5.5, 3) and hit.normal == (1, 0)
+report = plan.model_dump(mode="json")
+```
+
+The shared clock covers frame 0 through `frames - 1` at `fps` samples per
+second. Use 2–124 frames. For each matching subject window, use one of the
+following forms. The last form places the trajectory on a plane parallel to
+the XY axes in a calibrated world measured in meters.
+
+```python
+path = plan.paths["a"]
+subject.move(path)
+# Equivalently, supply frame-indexed keys to the waypoint interface.
+subject.through([(i, x, y) for i, (_, x, y) in enumerate(path)])
+# For a calibrated shot, set the plane origin and pass one camera per frame.
+xyz = [(x0 + x, y0 + y, z0) for x, y in plan.positions["a"]]
+subject.move_3d(cameras, xyz)
+```
+
+`positions` retains the metric centers. `paths` divides x by width and y by
+height, so match the rectangle's aspect ratio to the display for an
+undistorted screen projection. Plan each active window at the subject's
+frame rate. Changing the timing of just one participant can break contact.
+
+The planner follows parabolic motion between impacts, checking the full
+interval for first contact even when the bodies pass between two frame
+samples. Each entry in `contacts` gives elapsed seconds, a possibly fractional
+frame index, the two names (or `second=None` and a wall), the contact point
+in meters and the unit normal pointing from `first` to the other surface.
+`before` and `after` hold both velocities in that order. Walls have zero
+velocity. Tangencies and static support produce no impulse. A sub-frame
+event may have no visible sample at contact. Check the rendered result
+independently when visible timing matters.
+
+The four walls and all discs are frictionless. Restitution from 0 to 1
+scales normal separation speed. A resting disc can slide along a wall.
+Initial overlaps, discs that do not fit, sustained accelerating contact
+between discs (such as loaded stacks), and more than 4,096 impacts raise
+errors. The solver handles simultaneous impulses sequentially in sorted
+name order, walls first. Radii must exceed the spatial tolerance of 1e-10 m.
+Gravity-driven hops below that height settle. The model covers planar
+translation only. It does not estimate shape, spin, depth or forces from media.
+
 ## Resolve a contact and continue moving
 
 Given the velocities at contact and a normal pointing from the first body
