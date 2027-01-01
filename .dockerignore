@@ -1,0 +1,5 @@
+**
+!LICENSE
+!pyproject.toml
+!src/lsp/*.py
+!src/lsp_client/*.py

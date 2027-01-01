@@ -1,0 +1,24 @@
+{
+  "schema_id": "lsp.capability/v1",
+  "id": "motion-path",
+  "version": "0.1.1",
+  "sdk": "0.1.0",
+  "model": {
+    "id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+    "revision": "0fad780a534b6463e45facd96134c9f345acfa5b",
+    "adapter": "wan@0.1.0",
+    "layout": "BCTHW",
+    "frames": 17,
+    "scheduler": "UniPCMultistepScheduler",
+    "license": "Apache-2.0",
+    "hook": "denoise.post_step"
+  },
+  "steps": 30,
+  "program": {
+    "op": "transport",
+    "start": 13,
+    "stop": 17,
+    "strength": 0.12
+  },
+  "validation": "pending"
+}

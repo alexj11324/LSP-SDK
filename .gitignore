@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.egg-info/
+dist/
+build/
+.ruf*_cache/
+.env
+outputs/
+*.lsp
+*.safetensors
+runs/
