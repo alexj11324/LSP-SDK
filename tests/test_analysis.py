@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -74,7 +75,13 @@ class AnalysisTests(TestCase):
 
     def test_text_query_detects_late_entry_once_per_shot(self):
         self.frames[3:] = 255
-        boxes = Mock(side_effect=[None, (1, 1, 3, 3), (10, 2, 14, 4)])
+        boxes = Mock(
+            side_effect=[
+                None,
+                (1, 1, 3, 3),
+                {"box": (10, 2, 14, 4), "confidence": np.float32(0.75)},
+            ]
+        )
         calls = []
 
         def track(frames, parts, *, device):
@@ -95,7 +102,21 @@ class AnalysisTests(TestCase):
         self.assertEqual(scene.find("rig").matte[1].sum(), 21)
         boxes.assert_not_called()
         before = scene.camera_offsets
-        track = scene.find("person")
+        with self.assertWarnsRegex(UserWarning, "identity is unverified"):
+            track = scene.find("person")
+        report = json.loads(json.dumps(track.describe(), allow_nan=False))
+        self.assertFalse(report["cross_shot_verified"])
+        self.assertEqual([b["frame"] for b in report["bindings"]], [1, 3])
+        self.assertEqual([b["confidence"] for b in report["bindings"]], [None, 0.75])
+        self.assertTrue(
+            all(
+                b["identity"] == "unverified" and b["source"] == "external_detector"
+                for b in track.bindings
+            )
+        )
+        self.assertEqual(scene.find("rig").bindings[0]["source"], "box")
+        self.assertEqual(scene.find("rig").bindings[0]["tracker"], "external")
+        self.assertEqual(scene.find("rig").bindings[1]["identity"], "unobserved")
         self.assertIs(track, scene.find("person"))
         self.assertIsNot(before, scene.camera_offsets)
         self.assertEqual(track.visible, ((1, 5),))
@@ -105,6 +126,67 @@ class AnalysisTests(TestCase):
         self.assertEqual(boxes.call_count, 3)
         self.assertEqual(boxes.call_args.args[1], "person")
         self.assertEqual(scene.find("rig").matte[1].sum(), 21)
+        corrected = scene.rebind(
+            "person", (4, 4, 10, 10), shot=1, description="lead actor"
+        )
+        self.assertIs(scene.find("person"), corrected)
+        self.assertEqual(boxes.call_count, 3)
+        self.assertEqual(corrected.bindings[0], track.bindings[0])
+        binding = corrected.bindings[1]
+        self.assertEqual(
+            (binding["description"], binding["identity"], binding["frame"]),
+            ("lead actor", "manual", 3),
+        )
+        self.assertIsNone(binding["confidence"])
+        self.assertEqual(binding["prompts"], [[3, 4, 4, 10, 10]])
+        self.assertEqual(corrected.matte[3, 4, 4], 1)
+        self.assertEqual(track.matte[3, 4, 4], 0)
+
+    def test_mask_rebinding_splits_records_atomically_without_inference(self):
+        self.frames[3:] = 255
+        detector, tracker = Mock(), Mock()
+        scene = analyze(
+            self.frames,
+            subjects={"actor": self.mask},
+            detector=detector,
+            tracker=tracker,
+        )
+        original = scene.find("actor")
+        self.assertEqual([b["frame"] for b in original.bindings], [0, 3])
+        self.assertEqual(original.bindings[0]["source"], "mask")
+        before = scene.camera_offsets
+        changed = scene.rebind("actor", np.roll(self.mask[1:2], 8, axis=2), span=(1, 2))
+        self.assertIsNot(before, scene.camera_offsets)
+        self.assertEqual(
+            [(b["start"], b["stop"]) for b in changed.bindings],
+            [(0, 1), (1, 2), (2, 3), (3, 5)],
+        )
+        self.assertEqual(changed.centers[1], (0.5, 0.5))
+        self.assertEqual(changed.centers[2:], original.centers[2:])
+        for bad in (
+            {"span": (2, 4)},
+            {"shot": 2},
+            {"shot": 0, "span": (0, 1)},
+            {"span": (0, 1)},
+        ):
+            with self.assertRaises(ValueError):
+                scene.rebind("actor", np.zeros_like(self.mask[:1]), **bad)
+        self.assertIs(scene.find("actor"), changed)
+        detector.assert_not_called()
+        tracker.assert_not_called()
+
+    def test_invalid_confidence_never_starts_tracking(self):
+        tracker = Mock()
+        for score in (True, float("nan"), -1, 1.1):
+            scene = analyze(
+                self.frames,
+                tracker=tracker,
+                detector=Mock(return_value={"box": (1, 1, 3, 3), "confidence": score}),
+            )
+            with self.assertRaisesRegex(ValueError, "confidence"):
+                scene.find("lamp")
+            self.assertFalse(scene.tracks)
+        tracker.assert_not_called()
 
     def test_queries_seed_real_sam_group_and_depth_isolated_at_cut(self):
         self.frames[3:] = 255
@@ -118,6 +200,7 @@ class AnalysisTests(TestCase):
         raw = self.mask.copy()
         raw[3:] = 1 - raw[3:]
         with (
+            self.assertWarnsRegex(UserWarning, "identity is unverified"),
             patch("lsp.vision._track_masks", side_effect=logits),
             patch("lsp.vision._disparity", return_value=raw),
         ):
@@ -163,7 +246,11 @@ class AnalysisTests(TestCase):
             load.return_value.to.return_value.eval.return_value.return_value = output
             scene = analyze(self.frames, tracker=track, device="cpu")
             load.assert_not_called()
-            scene.find("chair")
+            chair = scene.find("chair")
+        self.assertEqual(chair.bindings[0]["source"], "text")
+        self.assertAlmostEqual(
+            chair.bindings[0]["confidence"], float(torch.tensor(4.0).sigmoid())
+        )
         self.assertEqual(track.call_args.args[1], [(0, 8, 4, 24, 16)])
         self.assertEqual(processor.call_args.kwargs["text"], [["chair"]])
 

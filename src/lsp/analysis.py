@@ -1,7 +1,10 @@
 """Shot-local subject tracking and camera measurements on RGB frame arrays."""
 
+import warnings
+from collections.abc import Mapping
 from functools import cached_property
 from itertools import combinations, pairwise
+from numbers import Real
 
 import numpy as np
 import torch
@@ -105,7 +108,7 @@ def _detector(device):
         for i in found["scores"].argsort(descending=True):
             box = np.clip(found["boxes"][i].cpu().numpy(), 0, bounds * 2)
             if (box[:2] < box[2:]).all():
-                return box
+                return {"box": box, "confidence": float(found["scores"][i])}
         return None
 
     return detect
@@ -156,8 +159,9 @@ def _intervals(visible):
 class Track:
     """A named subject. Missing frames have no center, even between detections."""
 
-    def __init__(self, name, matte, frames, pose, device):
+    def __init__(self, name, matte, frames, pose, device, *, bindings=()):
         self.name = name
+        self.bindings = tuple(bindings)
         self.matte = _field(matte, frames.shape[:3])
         self._frames, self._pose, self._device = frames, pose, device
         self.centers = tuple(
@@ -168,6 +172,14 @@ class Track:
         if not present.any():
             raise ValueError(f"no visible frames for {name}")
         self.visible, self.lost = _intervals(present), _intervals(~present)
+
+    def describe(self):
+        """Detection scores are not cross-shot identity evidence."""
+        return {
+            "name": self.name,
+            "cross_shot_verified": False,
+            "bindings": self.bindings,
+        }
 
     @cached_property
     def pose(self):
@@ -197,31 +209,117 @@ class Analysis:
         )
         self.depth = None
 
-    def _add(self, name, parts):
-        if isinstance(parts, np.ndarray):
-            matte = parts
+    def _bind(self, name, shot, start, stop, spec, detection=None):
+        frames = self.frames[start:stop]
+        record = {
+            "shot": shot,
+            "start": start,
+            "stop": stop,
+            "description": name,
+            "frame": None,
+            "source": None,
+            "confidence": None,
+            "tracker": None,
+            "prompts": [],
+            "identity": "unobserved",
+        }
+        if isinstance(spec, np.ndarray):
+            local = spec
+            visible = np.flatnonzero(local.max(axis=(1, 2)) >= 0.5)
+            record.update(
+                source="mask", frame=start + int(visible[0]) if visible.size else None
+            )
+        elif spec:
+            local = _field(
+                self._tracker(frames, spec, device=self._device), frames.shape[:3]
+            )
+            for i, x, y, r, b in spec:
+                region = local[i, int(y) : int(np.ceil(b)), int(x) : int(np.ceil(r))]
+                if region.max() < 0.5:
+                    raise ValueError(f"missing {name} part at frame {start + i}")
+                record["prompts"].append(
+                    [start + int(i), float(x), float(y), float(r), float(b)]
+                )
+            record.update(
+                source="box",
+                frame=start + int(min(p[0] for p in spec)),
+                tracker="sam2" if self._tracker is vision.track_group else "external",
+            )
         else:
-            matte = np.zeros(self.frames.shape[:3], dtype=np.float32)
-            for start, stop in self._shots:
-                prompts = [(i - start, *box) for i, *box in parts if start <= i < stop]
-                if prompts:
-                    local = self._tracker(
-                        self.frames[start:stop], prompts, device=self._device
-                    )
-                    local = _field(local, matte[start:stop].shape)
-                    for i, x, y, r, b in prompts:
-                        region = local[
-                            i, int(y) : int(np.ceil(b)), int(x) : int(np.ceil(r))
-                        ]
-                        if region.max() < 0.5:
-                            raise ValueError(
-                                f"missing {name} part at frame {start + i}"
-                            )
-                    matte[start:stop] = local
-        track = Track(name, matte, self.frames, self._pose, self._device)
+            local = np.zeros(frames.shape[:3], dtype=np.float32)
+        if record["frame"] is not None:
+            record["identity"] = "caller"
+        if detection is not None:
+            record.update(
+                source="text" if self._detector is None else "external_detector",
+                confidence=detection.get(shot),
+            )
+            if spec:
+                record["identity"] = "unverified"
+        return local, record
+
+    def _store(self, name, matte, bindings):
+        track = Track(
+            name, matte, self.frames, self._pose, self._device, bindings=bindings
+        )
         self.tracks[name] = track
         self.__dict__.pop("camera_offsets", None)
         return track
+
+    def _add(self, name, parts, detection=None):
+        supplied = isinstance(parts, np.ndarray)
+        matte = parts if supplied else np.zeros(self.frames.shape[:3], dtype=np.float32)
+        bindings = []
+        for shot, (start, stop) in enumerate(self._shots):
+            spec = (
+                parts[start:stop]
+                if supplied
+                else [(i - start, *box) for i, *box in parts if start <= i < stop]
+            )
+            local, record = self._bind(name, shot, start, stop, spec, detection)
+            if not supplied:
+                matte[start:stop] = local
+            bindings.append(record)
+        return self._store(name, matte, bindings)
+
+    def rebind(self, name, subject, *, shot=None, span=None, description=None):
+        """Replace an existing track in one shot or a half-open subrange of it."""
+        original = self.tracks[name]
+        if description is not None and (
+            not isinstance(description, str) or not description.strip()
+        ):
+            raise ValueError("expected a nonempty description")
+        if span is None and type(shot) is int and 0 <= shot < len(self._shots):
+            start, stop = self._shots[shot]
+        elif shot is None and span is not None:
+            start, stop = span
+            if type(start) is not int or type(stop) is not int or start >= stop:
+                raise ValueError("expected a nonempty frame interval")
+            shot = next(
+                (i for i, (a, b) in enumerate(self._shots) if a <= start and stop <= b),
+                None,
+            )
+            if shot is None:
+                raise ValueError("frame interval must lie within one shot")
+        else:
+            raise ValueError("supply either a valid shot index or a frame interval")
+        spec = _parts(self.frames[start:stop], subject)
+        local, record = self._bind(name, shot, start, stop, spec)
+        if record["frame"] is None:
+            raise ValueError("replacement has no visible frames")
+        record.update(description=description or name, identity="manual")
+        bindings = [record]
+        for old in original.bindings:
+            if old["stop"] <= start or old["start"] >= stop:
+                bindings.append(old)
+            else:
+                if old["start"] < start:
+                    bindings.append(dict(old, stop=start))
+                if old["stop"] > stop:
+                    bindings.append(dict(old, start=stop))
+        matte = original.matte.copy()
+        matte[start:stop] = local
+        return self._store(name, matte, sorted(bindings, key=lambda b: b["start"]))
 
     def find(self, name):
         """Return an existing track or detect and independently seed each shot."""
@@ -233,10 +331,26 @@ class Analysis:
             self._detector if self._detector is not None else _detector(self._device)
         )
         parts = []
-        for start, stop in self._shots:
+        scores = {}
+        for shot, (start, stop) in enumerate(self._shots):
             for i in range(start, stop):
                 box = detect(self.frames[i], name)
                 if box is not None:
+                    if isinstance(box, Mapping):
+                        if "box" not in box:
+                            raise ValueError("expected a detection box")
+                        score = box.get("confidence")
+                        if score is not None:
+                            if (
+                                isinstance(score, bool)
+                                or not isinstance(score, Real)
+                                or not 0 <= score <= 1
+                            ):
+                                raise ValueError(
+                                    "expected a detection confidence in [0, 1]"
+                                )
+                            scores[shot] = float(score)
+                        box = box["box"]
                     parts.append(
                         (i, *vision._checked_boxes(box, self.frames.shape[2:0:-1]))
                     )
@@ -244,7 +358,12 @@ class Analysis:
         del detect
         if not parts:
             raise LookupError(f"subject not detected: {name}")
-        return self._add(name, parts)
+        if len(parts) > 1:
+            warnings.warn(
+                f"{name!r} matched independently in multiple shots; identity is unverified. Inspect Track.bindings or rebind.",
+                stacklevel=2,
+            )
+        return self._add(name, parts, scores)
 
     @cached_property
     def camera_offsets(self):

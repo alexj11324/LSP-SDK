@@ -35,6 +35,21 @@ Each name identifies one track. Provide a pixel box `(left, top, right, bottom)`
 
 `scene.tracks` maps names to tracks. `find(name)` returns a cached track or performs text detection. Each query scans each shot until it finds a box, then starts SAM2 at that frame. The built-in detector selects the highest scoring valid box above 0.15. A query with no detection raises `LookupError`. Separate shots can match different instances. A miss after tracking has begun is not automatically re-detected.
 
+## Check identity across cuts
+
+`track.describe()` returns a JSON-compatible summary with the name, `cross_shot_verified` and `bindings`. The SDK performs no identity verification across shots. Matching the same query in multiple shots emits a warning and preserves the full-length matte for compatibility. Treat the matches as independent until reviewed. A later `find` returns the cached track, including any manual corrections.
+
+Each entry of `track.bindings` identifies a zero-based shot, a half-open active range (`start`, `stop`), the description, initialization frame, source (`mask`, `box`, `text` or `external_detector`), tracker (`sam2` or `external` when applicable), and timed prompts in absolute frame numbers. Mask initialization uses the first visible frame. A detection confidence describes only the selected box. Missing scores and missing initializations are null. Identity is `caller` for explicitly provided observations, `unverified` for automatic matches, `unobserved` where no initialization succeeded, or `manual` after a correction.
+
+```python
+# Bind an existing name to a different subject for the second shot.
+actor = scene.rebind("actor", replacement_box, shot=1, description="lead actor")
+# Alternatively, replace an interval inside one shot using its own THW mask.
+actor = scene.rebind("actor", local_matte, span=(start, stop))
+```
+
+Use one selector. A replacement accepts the same inputs as a named subject, with prompt frames relative to the selected range. Only that range is replaced. Surviving ranges retain their original prompts and initialization frame, which may lie outside the retained range. A successful call returns a new track, leaving existing references unchanged. A failed call leaves the cached track intact. Manual binding records a caller decision and never asserts automated cross-shot verification.
+
 ## Read measurements
 
 - `Track.matte` is a float32 THW array. `centers[i]` is the mean of pixel centers at or above 0.5, normalized by width and height, or `None` when absent. `visible` and `lost` contain half-open frame intervals. Lost includes time before the first prompt. Absence alone cannot distinguish full occlusion from a failed track.
@@ -49,7 +64,7 @@ No weights are loaded for supplied mattes, cuts or camera motion. Text detection
 
 To run with local providers, supply any of these callables independently.
 
-- `detector(frame, name)` returns one pixel xyxy box or `None`.
+- `detector(frame, name)` returns a pixel xyxy box, a mapping `{"box": xyxy, "confidence": score}` with a finite score in [0, 1], or `None`.
 - `tracker(frames, parts, *, device)` returns a THW matte for a single shot. The timed boxes use shot-local frame numbers. Each prompt must overlap visible foreground at its start. The provider must check each part before merging overlapping masks.
 - `depth(frames)` returns a normalized float32 THW inverse-depth array. The same array can be passed directly as `depth=`.
 - `pose(frames, matte)` returns the normalized float32 COCO array described above.
