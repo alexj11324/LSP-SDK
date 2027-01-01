@@ -274,7 +274,15 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
     ):
         raise ValueError("expected a separate editor for each of three time taps")
     if h3 and edit_features is not None:
-        tiles = _h3_stem_tiles(vae, pixels, edit_features, separate_time)
+        # Pad once as H3 would, so the hooks can share the encoder's pixel storage.
+        pad = -len(frames) % vae.config.clip_length
+        if pad:
+            pixels = torch.cat(
+                (pixels, pixels[:, :, -1:].expand(-1, -1, pad, -1, -1)), 2
+            )
+        tiles = _h3_stem_tiles(
+            vae, pixels[:, :, : len(frames)], edit_features, separate_time
+        )
     elif separate_time:
         bank = _edit_temporal_taps(vae.encoder.conv_in, pixels, edit_features)
     offset = 0
@@ -349,7 +357,7 @@ def _h3_stem_tiles(vae, pixels, edit, separate_time):
     stem = vae.encoder.conv_in
     _, _, total, h, w = pixels.shape
     ys, xs = [0], [0]
-    tile_h, tile_w = h, w
+    heights, widths = [h], [w]
     if vae.use_tiling:
         ys, heights, _ = vae._split_tiles(
             h, vae.tile_sample_min_height, vae.tile_sample_min_overlap_height
@@ -357,7 +365,6 @@ def _h3_stem_tiles(vae, pixels, edit, separate_time):
         xs, widths, _ = vae._split_tiles(
             w, vae.tile_sample_min_width, vae.tile_sample_min_overlap_width
         )
-        tile_h, tile_w = heights[0], widths[0]
     for offset in range(0, total, vae.config.clip_length):
         clip = pixels[:, :, offset : offset + vae.config.clip_length]
         count = clip.shape[2]
@@ -368,20 +375,20 @@ def _h3_stem_tiles(vae, pixels, edit, separate_time):
             raw = stem.forward(clip)
             bank = checked(raw, edit(raw.clone(), offset)) - raw
             del raw
-        if count < vae.config.clip_length:
-            bank = torch.cat(
-                [
-                    bank,
-                    bank[:, :, -1:].expand(
-                        -1, -1, vae.config.clip_length - count, -1, -1
-                    ),
-                ],
-                2,
-            )
-        for y in ys:
-            for x in xs:
-                yield bank[..., y : y + tile_h, x : x + tile_w], offset + count
+        for y, tile_h in zip(ys, heights):
+            for x, tile_w in zip(xs, widths):
+                tile = bank[..., y : y + tile_h, x : x + tile_w]
+                pad = vae.config.clip_length - count
+                if pad:
+                    tile = torch.cat(
+                        (tile, tile[:, :, -1:].expand(-1, -1, pad, -1, -1)), 2
+                    )
+                yield tile.to(pixels.device), offset + count
+                del tile
         del bank
+
+
+_STEM_CHUNK_ELEMENTS = 16 * 1024**2
 
 
 def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
@@ -393,7 +400,15 @@ def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
         or layer.groups != 1
     ):
         raise ValueError("expected a 3x3x3 causal stem")
-    result = pixels.new_zeros(pixels.shape[0], layer.out_channels, *pixels.shape[2:])
+    per_frame = (
+        pixels.shape[0] * layer.out_channels * pixels.shape[-2] * pixels.shape[-1]
+    )
+    span = min(pixels.shape[2], max(1, _STEM_CHUNK_ELEMENTS // per_frame))
+    # Native H3 deltas occupy 8.37 GiB per clip. Stage them on the host, then upload only the current tile.
+    device = "cpu" if delta_only and per_frame > _STEM_CHUNK_ELEMENTS else pixels.device
+    result = pixels.new_zeros(
+        pixels.shape[0], layer.out_channels, *pixels.shape[2:], device=device
+    )
     padding = (0, 1, 1)
     if getattr(layer, "spatial_padding_mode", None) == "reflect":
         pixels = F.pad(pixels, (1, 1, 1, 1, 0, 0), mode="reflect")
@@ -402,9 +417,6 @@ def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
         # A whole-frame displacement applied after temporal mixing creates a motion trail.
         kernel = layer.weight[:, :, 2 - delay : 3 - delay]
         project = edit[delay] if isinstance(edit, tuple) else edit
-        # Bound full-canvas projections even at preview size with a wide video stem.
-        per_frame = result[:, :, 0].numel()
-        span = min(pixels.shape[2], max(1, 16 * 1024**2 // per_frame))
         for start in range(0, pixels.shape[2] - delay, span):
             taps = F.conv3d(pixels[:, :, start : start + span], kernel, padding=padding)
             end = min(start + span + delay, pixels.shape[2])
@@ -413,7 +425,9 @@ def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
             )
             if delta_only:
                 projected = projected - taps
-            result[:, :, start + delay : end] += projected[:, :, : end - start - delay]
+            result[:, :, start + delay : end] += projected[
+                :, :, : end - start - delay
+            ].to(result.device)
             del projected, taps
     if not delta_only and layer.bias is not None:
         result += layer.bias.view(1, -1, 1, 1, 1)
