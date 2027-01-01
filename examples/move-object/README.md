@@ -34,3 +34,9 @@ The default uses the frozen video encoder and decoder on a CUDA device. It runs 
 - For a caller-owned tracker and custom motion law, pass its mask, path and background taps to `lsp.object_motion.object_transport`. The H3 workflow sets `margin=2` to move the spatial filter response and soft edges around the track. A zero margin is appropriate for features already confined to the mask. Supply the returned editors to `lsp.scene.encode` with `separate_time=True`.
 
 A fixed-view background estimate can fail under parallax, occlusion or lighting changes. The operator translates the observed appearance. It does not infer new poses, spin, contact shadows, forces, or the geometry of a hidden object. Inspect the rendered frames before accepting the result.
+
+## Check the result
+
+Compare the source and exported video at matching frame numbers. Check the old position for leftover edges, verify that parts such as wheels stay attached, and follow a background landmark outside the edit. Track the subject again in the decoded output. Keep the measured centers separate from the requested path, especially when a tracker loses a fast or partially occluded subject.
+
+To prepare a [Studio](https://github.com/alexj11324/LSP-Studio) review, place the independent observations in `measurements.json` beside `run.json`. Use `frames: 124`, `fps: 24` and an `observed` array of normalized `[x, y]` pairs for the motion window, in order. Include `source_sha256` and `sha256` for the original and rendered files. From a Studio checkout containing `scripts/motion-review.mjs`, pass that script the original video, the run directory and a new project path. The player can then display both tracks together without drawing over the exported video.

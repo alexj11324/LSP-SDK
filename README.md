@@ -1,6 +1,6 @@
 # LSP SDK
 
-Program a frozen image or video model from Python. Move a camera through a shot, redraw selected regions, or carry motion into the next clip. Save the program as a `.lsp` file and run it on another scene.
+Program a frozen image or video model from Python. [Redirect a tracked subject](examples/move-object), move the camera through a shot, redraw selected regions, or carry motion into the next clip. Save the program as a `.lsp` file and run it on another scene.
 
 [Quick start](#quick-start) · [H3 recipes](docs/h3.md) · [Python API](#use-python) · [Colab and RunPod](docs/clients.md) · [GPU runs](docs/gpu-check.md)
 
@@ -82,6 +82,7 @@ Open `runs/night-camera/video.mp4`. Inspect the masks, depth images and `run.jso
 | Goal | Example | Guide |
 | --- | --- | --- |
 | Animate a still or start from text | [Night Mail](examples/night-mail) · [Harbor Lights](examples/minimax-h3) | [Generate the shots](docs/h3.md#generate-the-shots) |
+| Change where a subject travels in a fixed shot | [Move object](examples/move-object) | [Timed paths, protected areas and custom tracking](examples/move-object/README.md#compose-and-constrain) |
 | Move linked parts together and return to the first viewpoint | [Camera return](examples/camera-return) | [Decoder feedback](docs/refine.md) |
 | Generate only newly exposed scenery | [Repair occlusion](examples/repair-occlusion) | [Local repair](docs/h3.md#repair-newly-visible-areas) |
 | Change the sky on a timer | [Change setting](examples/change-setting) | [Region control](docs/h3.md#change-a-setting) |
