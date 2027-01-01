@@ -4,27 +4,33 @@ Program a frozen image or video model from Python. Move a camera through a shot,
 
 [Quick start](#quick-start) · [H3 recipes](docs/h3.md) · [Python API](#use-python) · [Colab and RunPod](docs/clients.md) · [GPU runs](docs/gpu-check.md)
 
-[![Night Mail — a lighthouse keeper follows a paper crane as a beam sweeps across the harbor](docs/assets/night-mail.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail.mp4)
+[![Night Mail — the keeper follows a golden paper crane, then turns toward the lighthouse](docs/assets/night-mail-story.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/main/docs/assets/night-mail-story.mp4)
 
-**Night Mail** &nbsp; · &nbsp; MiniMax H3 &nbsp; · &nbsp; 1344 × 768 &nbsp; · &nbsp; 124 frames at 24 fps
+**Night Mail** &nbsp; · &nbsp; MiniMax H3 &nbsp; · &nbsp; 1344 × 768 &nbsp; · &nbsp; 9.42 seconds at 24 fps
 
-[Original artwork](examples/night-mail/first.png) · [Download MP4](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail.mp4) · [Program](examples/night-mail/capability.json) · [Prompt and region](examples/night-mail/inputs.json)
+[Download the full MP4](https://raw.githubusercontent.com/alexj11324/LSP-SDK/main/docs/assets/night-mail-story.mp4) · [Original artwork](examples/night-mail/first.png) · [First shot](examples/night-mail) · [Continuation](examples/continue-shot) · [Run it yourself](docs/h3.md#generate-the-shots)
 
-The first frame came from OpenAI ImageGen. MiniMax H3 generated the movement. The program steered attention toward the face in the reference frame and added a small amount of noise over the water during three sampling steps.
+The first frame came from OpenAI ImageGen. MiniMax H3 generated the keeper's movements. The first program guided attention toward her face and added a little noise over the water. The second carried the last 22 frames into the next shot. The two clips share that context and join into one 226-frame sequence.
 
 ## Change the camera, keep the performance
 
-Watch the hanging lamp and lighthouse on the left edge of each view. The keeper stays in place while the waterfront shifts behind her.
+Watch the lamp and lighthouse on the left of each view during the first shot. The keeper stays in place while the waterfront shifts behind her.
 
 [![Synchronized comparison of the source shot on the left and the new camera path on the right](docs/assets/night-mail-compare.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail-reframed.mp4)
 
 **Left**  [Source MP4](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail.mp4) &nbsp; · &nbsp; **Right**  [Reframed MP4](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/night-mail-reframed.mp4) &nbsp; · &nbsp; [Camera path](examples/reframe/night-mail.json)
 
-### Apply the same program to a different scene
+## Redraw the sky on a timer
 
-[![Harbor Lights — a gold paper crane flies past the keeper as the wind lifts her scarf](docs/assets/harbor.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/harbor.mp4)
+[![Harbor Lights side by side. The right view adds a coral firework behind the original paper crane](docs/assets/harbor-sky-compare.webp)](https://raw.githubusercontent.com/alexj11324/LSP-SDK/main/docs/assets/harbor-fireworks.mp4)
 
-**Harbor Lights** starts from text. The same [camera program](examples/reframe/capability.json) runs with a different path, a new subject box and a second track for the crane as it enters the frame. These four images show frame 62.
+**Left** · [Harbor Lights](https://raw.githubusercontent.com/alexj11324/LSP-SDK/088b13dfb9e364d430c6f93aed3b002459e22928/docs/assets/harbor.mp4) &nbsp; · &nbsp; **Right** · [Fireworks edit](https://raw.githubusercontent.com/alexj11324/LSP-SDK/main/docs/assets/harbor-fireworks.mp4) &nbsp; · &nbsp; [Timing and regions](docs/h3.md#change-a-setting)
+
+Harbor Lights starts from text. The [edit](examples/change-setting) holds the opening in place, then gradually releases two regions of the sky. Watch the crane cross the keeper's face while a firework opens over the hills. The [earlier attempt](docs/h3.md#change-a-setting) produced a second crane when the model could redraw the entire background.
+
+## Reuse the camera program on Harbor Lights
+
+The same [camera program](examples/reframe/capability.json) runs with a different path, a new subject box and a second track for the crane as it enters the frame. These four images show frame 62 of the camera edit.
 
 | Source | Tracked subjects |
 | --- | --- |
