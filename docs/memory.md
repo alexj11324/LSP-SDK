@@ -80,6 +80,46 @@ Pass this hook to `runtime.run` as above. Its new `inputs` control destination a
 
 Use a new directory for each snapshot. Select names explicitly, or pass `names=memory.names` for all. Version 1 stores a JSON manifest and one numbered SafeTensors file per selected slot. The **whole clean grid** travels with the selection, including areas outside it. Only share samples and facts you intend to disclose. Use finite JSON data for facts. Tuples become arrays. References remain values, so use portable identifiers instead of private paths. No referenced files are opened or bundled. Loading checks the format, version, selection, per-file SHA-256, supported model and latent grid. Checksums detect accidental changes and do not authenticate a sender.
 
+## Find a returning subject among several candidates
+
+Start with two clean samples, `opening` and `later`, from the same pinned model and resolution. Review the subject in the opening shot and mark when its selection is reliable. Give each possible match in the later shot its own selection. A selection can follow a path. Omit shot-only controls such as `protect`, `rigid_layers` and `regions`. Use half-open **decoded** frame intervals local to each sample, such as [`track.visible`](analysis.md) from a single-shot analysis. Remove intervals where the tracker switched subjects.
+
+```python
+from lsp import Inputs
+from lsp.memory import SceneMemory, SubjectView
+
+memory = SceneMemory()
+memory.remember(
+    "cup", opening,
+    SubjectView(
+        selection=Inputs(prompt="cup", target_region=(0, 0, 0.25, 0.25)),
+        visible=((1, 5), (9, 13)),
+    ),
+    state={"lid": "open", "contents": "ball"},
+)
+memory.dump("cup-memory", names=["cup"])
+
+library = SceneMemory.load("cup-memory")
+candidates = {
+    "left": SubjectView(Inputs(prompt="two cups", target_region=(0, 0, 0.25, 0.25)), ((5, 17),)),
+    "right": SubjectView(Inputs(prompt="two cups", target_region=(0.75, 0, 1, 0.25)), ((9, 17),)),
+}
+match = library.match("cup", later, candidates, min_similarity=0.85, min_margin=0.05)
+print(match.scores)
+if match.candidate is None:
+    raise LookupError(match.reason)
+
+_, facts = library.recall("cup")
+print(match.candidate, facts["state"], match.source_frame, match.target_frame)
+hook = match.reuse(cap, strength=0.5)
+```
+
+`remember` stores the sample, its `source` selection, `subject_visible` intervals and your facts in the same slot. A reference needs at least one nonzero descriptor from a fully visible sampling window. For example, Wan latent frame 1 requires decoded frames 1 through 4. H3 starts a new window at each 17-frame boundary. A still uses `((0, 1),)`.
+
+The matcher averages each selected latent patch into a 2×2 grid per channel. For each usable candidate window it takes the highest cosine similarity to any trusted window, then averages these scores across the candidate. `scores` lists the scored candidates in descending order. Names, prompts, stored facts and RGB values do not enter the score. Candidates without usable windows are omitted. If none remain, the reason is `no_evidence`. A top score below `min_similarity` gives `low_similarity`. A lead over the runner-up smaller than `min_margin` gives `ambiguous`. Both thresholds must be positive. The defaults above are heuristics. Calibrate them on your material and review similar-looking objects, shared backgrounds and large pose changes. This comparison cannot verify a person's identity.
+
+A rejected match cannot produce a hook. An accepted match selects the strongest pair of **latent** frames. Use the final-step capability above and pass `inputs=match.target.model_dump(mode="json")` and `hook=hook` to `runtime.run`. The hook checks those inputs and transfers one patch into the new run. Reproduce the later shot's setup to keep that location meaningful. Facts remain available to your program. The matcher leaves both samples and all analysis tracks unchanged.
+
 ## Join successive H3 continuations
 
 ```python
