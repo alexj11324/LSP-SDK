@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import torch
 from diffusers import ComponentsManager
 from diffusers.modular_pipelines import insert_step_callback
+from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ImageReference
 from diffusers.modular_pipelines.minimax_h3.before_denoise import patchify_video_latents
 from diffusers.modular_pipelines.minimax_h3.encoders import (
     MiniMaxH3FL2VATextEncoderStep,
@@ -35,15 +36,19 @@ class _PictureEncoder(MiniMaxH3FL2VATextEncoderStep):
         return block
 
 
-def _workflow(*, keyframes, pictures):
+def _workflow(*, keyframes, pictures, references=False):
+    if references:
+        if keyframes or pictures:
+            raise ValueError("Ref2VA takes only native references")
+        return MiniMaxH3Blocks().get_workflow("ref2va")
     blocks = MiniMaxH3Blocks().get_workflow("fl2va" if keyframes else "t2va")
     if pictures:
         blocks.sub_blocks["text_encoder"] = _PictureEncoder()
     return blocks
 
 
-def load_pipeline(model, *, keyframes=False, pictures=False):
-    blocks = _workflow(keyframes=keyframes, pictures=pictures)
+def load_pipeline(model, *, keyframes=False, pictures=False, references=False):
+    blocks = _workflow(keyframes=keyframes, pictures=pictures, references=references)
     # Keep the joint denoiser and both clocks, but never decode or return audio.
     blocks.sub_blocks.pop("decode.audio")
     manager = ComponentsManager()
@@ -51,11 +56,14 @@ def load_pipeline(model, *, keyframes=False, pictures=False):
         "text_encoder",
         "processor",
         "tokenizer",
-        "transformer",
+        "transformer_ref" if references else "transformer",
         "scheduler",
         "audio_scheduler",
         "vae",
     ]
+    if references:
+        # Diffusers' reference encoder reads audio VAE normalization even for stills.
+        parts.append("audio_vae")
     root = snapshot_download(
         model.id,
         revision=model.revision,
@@ -167,7 +175,14 @@ def clean_context(pipe, request, anchor, info):
 
 
 def generate(
-    pipe, request, callback, *, first_frame=None, last_frame=None, pictures=()
+    pipe,
+    request,
+    callback,
+    *,
+    first_frame=None,
+    last_frame=None,
+    pictures=(),
+    references=(),
 ):
     model = request.capability.model
     steps = request.capability.steps
@@ -179,15 +194,35 @@ def generate(
     if last_frame is not None:
         images["last_image"] = last_frame
 
-    if pictures and "pictures" not in pipe.default_call_parameters:
-        raise ValueError("H3 pipeline does not support semantic pictures")
+    keyframe_rows = len(images) * h * w // 4
+    if references:
+        if (
+            images
+            or pictures
+            or getattr(pipe, "transformer_ref", None) is None
+            or "references" not in pipe.default_call_parameters
+        ):
+            raise ValueError("expected a dedicated H3 Ref2VA pipeline")
+        images["references"] = [
+            MiniMaxH3ImageReference(image=image) for image in references
+        ]
+    elif pictures:
+        if "pictures" not in pipe.default_call_parameters:
+            raise ValueError("H3 pipeline does not support semantic pictures")
+        images["pictures"] = list(pictures)
 
     def edit(pipe, i, t, values):
         packed = values["latents"]
         count = values["num_condition_video_rows"]
         rows = packed[count:]
-        if tuple(pipe.patch_size) != (1, 2, 2) or count != len(images) * h * w // 4:
+        # Ref2VA uses each encoded image's own geometry, not the output canvas.
+        if references:
+            if count < len(references) or values["num_condition_audio_rows"] != 0:
+                raise ValueError("unexpected H3 image reference layout")
+        elif count != keyframe_rows:
             raise ValueError("unsupported H3 video row layout")
+        if tuple(pipe.patch_size) != (1, 2, 2):
+            raise ValueError("unsupported H3 patch size")
         grid = _grid(rows, request.latent_shape)
         result = callback(pipe, i, t, {"latents": grid})
         if not result:
@@ -202,7 +237,6 @@ def generate(
         height=height,
         width=width,
         **images,
-        **({"pictures": list(pictures)} if pictures else {}),
         num_frames=model.frames,
         generator=torch.Generator().manual_seed(request.seed),
         # The H3 grid includes the terminal sigma, so N+1 points cost N evaluations.

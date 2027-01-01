@@ -91,6 +91,8 @@ def _phrase_tokens(tokenizer, prompt, phrase):
 
 @contextmanager
 def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
+    if getattr(pipe, "transformer_ref", None) is not None:
+        raise ValueError("Ref2VA does not support custom attention")
     model, scheduler = pipe.transformer, pipe.scheduler
     if (
         type(model) is not MiniMaxH3Transformer3DModel

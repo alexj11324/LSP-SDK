@@ -21,6 +21,8 @@ def _runtime(model, args):
     }
     if args.picture:
         images["pictures"] = [read(path) for path in args.picture]
+    if args.reference:
+        images["references"] = [read(path) for path in args.reference]
     return Runtime.local(model.id, model.revision, **images)
 
 
@@ -39,7 +41,7 @@ def _registry(parser, args):
     if args.output.exists():
         parser.error("output directory already exists")
     runtime = None
-    if args.first_frame or args.last_frame or args.picture:
+    if args.first_frame or args.last_frame or args.picture or args.reference:
         program = registry.load(args.name, args.version, expected_digest=args.sha256)
         runtime = _runtime(program.model, args)
     result = registry.run(
@@ -65,6 +67,12 @@ def _options(sub, name):
         sub.add_argument("--first-frame", type=Path)
         sub.add_argument("--last-frame", type=Path)
     if name in ("run", "replay"):
+        sub.add_argument(
+            "--reference",
+            type=Path,
+            action="append",
+            help="H3 Ref2VA image, repeat in prompt order (1 to 9)",
+        )
         sub.add_argument(
             "--picture",
             type=Path,
@@ -116,6 +124,10 @@ def main():
         _options(sub, name)
     args = parser.parse_args()
     cmd = args.command
+    if getattr(args, "reference", None) and (
+        len(args.reference) > 9 or args.picture or args.first_frame or args.last_frame
+    ):
+        parser.error("provide 1 to 9 --reference images without --picture or keyframes")
     if cmd == "registry":
         return _registry(parser, args)
     if cmd == "models":
@@ -208,6 +220,10 @@ def main():
         "pictures", []
     ):
         parser.error("supply the same pictures in the original order")
+    if cmd == "replay" and runtime.adapter.reference_digests != report.get(
+        "references", []
+    ):
+        parser.error("supply the same references in the original order")
     print(
         runtime.execute(req, capture=args.capture, source=args.source).save(args.output)
     )

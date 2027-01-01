@@ -27,7 +27,15 @@ def _image_digest(image):
 
 
 class DiffusersAdapter:
-    def __init__(self, model, *, first_frame=None, last_frame=None, pictures=None):
+    def __init__(
+        self,
+        model,
+        *,
+        first_frame=None,
+        last_frame=None,
+        pictures=None,
+        references=None,
+    ):
         self.model = model
         self.pipe = None
 
@@ -35,13 +43,31 @@ class DiffusersAdapter:
             from PIL import Image
 
             if model != MODELS["minimax-h3"] or not isinstance(image, Image.Image):
-                raise ValueError(
-                    "keyframes and pictures require MiniMax H3 and PIL images"
-                )
+                raise ValueError("image conditions require MiniMax H3 and PIL images")
             return image.convert("RGB")
 
         if pictures is not None and not isinstance(pictures, (list, tuple)):
             raise TypeError("pictures must be an ordered list or tuple of PIL images")
+        if references is not None:
+            if (
+                not isinstance(references, (list, tuple))
+                or not 1 <= len(references) <= 9
+            ):
+                raise ValueError("Ref2VA requires 1 to 9 ordered PIL images")
+            if (
+                pictures is not None
+                or first_frame is not None
+                or last_frame is not None
+            ):
+                raise ValueError(
+                    "references cannot be combined with pictures or keyframes"
+                )
+        self.references = tuple(rgb(image) for image in references or ())
+        for image in self.references:
+            if min(image.size) <= 0 or max(image.size) > 4 * min(image.size):
+                raise ValueError(
+                    "reference image aspect ratio must be between 1:4 and 4:1"
+                )
         self.pictures = tuple(rgb(image) for image in pictures or ())
         self.keyframes = {
             name: rgb(image)
@@ -55,6 +81,10 @@ class DiffusersAdapter:
     @property
     def picture_digests(self):
         return [_image_digest(image) for image in self.pictures]
+
+    @property
+    def reference_digests(self):
+        return [_image_digest(image) for image in self.references]
 
     @property
     def keyframe_digests(self):
@@ -74,6 +104,7 @@ class DiffusersAdapter:
                     self.model,
                     keyframes=bool(self.keyframes),
                     pictures=bool(self.pictures),
+                    references=bool(self.references),
                 )
                 return self.pipe
             cls = QwenImagePipeline if self.model.frames == 1 else WanPipeline
@@ -100,7 +131,12 @@ class DiffusersAdapter:
             from .h3 import generate
 
             return generate(
-                self.pipe, request, callback, pictures=self.pictures, **self.keyframes
+                self.pipe,
+                request,
+                callback,
+                pictures=self.pictures,
+                references=self.references,
+                **self.keyframes,
             )
         video = self.model.frames > 1
         options = (
@@ -251,7 +287,14 @@ class Runtime:
 
     @classmethod
     def local(
-        cls, model, revision, *, first_frame=None, last_frame=None, pictures=None
+        cls,
+        model,
+        revision,
+        *,
+        first_frame=None,
+        last_frame=None,
+        pictures=None,
+        references=None,
     ):
         for spec in MODELS.values():
             if (spec.id, spec.revision) == (model, revision):
@@ -261,6 +304,7 @@ class Runtime:
                         first_frame=first_frame,
                         last_frame=last_frame,
                         pictures=pictures,
+                        references=references,
                     )
                 )
         raise ValueError("unsupported model revision")
@@ -295,6 +339,17 @@ class Runtime:
         cap = request.capability
         if cap.model != self.adapter.model:
             raise ValueError("adapter mismatch")
+        if getattr(self.adapter, "references", ()):
+            from .scene import _clean_anchor
+
+            if (
+                isinstance(cap.program, ShotProgram)
+                or cap.selections
+                or _clean_anchor(hook) is not None
+            ):
+                raise ValueError(
+                    "Ref2VA does not support shot programs, attention selections or clean anchors"
+                )
         if isinstance(cap.program, ShotProgram):
             pictures = getattr(self.adapter, "pictures", ())
             if pictures and not cap.steps:
@@ -479,6 +534,7 @@ class Runtime:
                 generator="MiniMax H3",
                 keyframes=getattr(self.adapter, "keyframe_digests", {}),
                 pictures=getattr(self.adapter, "picture_digests", []),
+                references=getattr(self.adapter, "reference_digests", []),
             )
         if anchor_info:
             metrics["anchor_start"] = anchor_info

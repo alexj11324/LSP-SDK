@@ -38,3 +38,54 @@ This path requires an H3 denoising pass. A source shot can use pictures when
 its guided pass actually runs. An encoder-only edit or skipped repair cannot
 apply them. Larger images and longer reference lists increase the number of
 visual tokens and model memory usage.
+
+## Native H3 image references
+
+Use `references=[subject, scene]` instead of `pictures` to select the
+[MiniMax H3 Ref2VA workflow](https://github.com/MiniMax-AI/MiniMax-H3) in Diffusers.
+It loads the pinned model's `transformer_ref` partition. Qwen3-VL reads the
+images in order as `<Picture 1>`, `<Picture 2>`, and so on. The video VAE
+also encodes each image at its own aspect ratio. Its rows condition every
+denoising step. Local callbacks receive only the generated video grid.
+They leave the reference prefix and the separate audio stream untouched.
+
+```python
+from PIL import Image
+from lsp import MODELS, Runtime
+
+model = MODELS["minimax-h3"]
+with Image.open("subject.png") as subject, Image.open("scene.png") as scene:
+    runtime = Runtime.local(model.id, model.revision, references=[subject, scene])
+```
+
+Pass one to nine PIL images with aspect ratios from 1:4 through 4:1.
+The released workflow scales each image to a 2048-pixel short edge before
+encoding, independently of the target canvas. Budget memory accordingly.
+Use a generation program without attention selections. The repository's
+`examples/minimax-h3` manifest includes attention and cannot run unchanged
+with native references. This mode rejects shot edits, clean anchors, custom
+attention, first and last frames, and semantic `pictures`.
+
+Use repeated `--reference` arguments with local `run`, `registry run` or
+`replay`. The ordered RGB fingerprints live in `run.json` under
+`references`, separately from `pictures`. Replay rejects missing, changed
+or reordered images before loading the model.
+
+To try the reference workflow with the existing harbor example, export a
+separate capability that omits its temporal attention. Keep the original
+manifest unchanged.
+
+```python
+from lsp import Capability
+
+spec = Capability.load("examples/minimax-h3").model_dump()
+spec.update(id="harbor-reference", attention=None)
+Capability.model_validate(spec).export("harbor-reference.lsp")
+```
+
+```sh
+lsp run harbor-reference.lsp --inputs examples/minimax-h3/inputs.json \
+  --reference subject.png --reference scene.png --max-steps 30 --output take
+lsp replay take/run.json --reference subject.png --reference scene.png \
+  --max-steps 30 --output another-take
+```
