@@ -1,15 +1,19 @@
-"""A local, append-only store for declarative programs and ordered H3 shot edits."""
+"""Append-only declarations for portable edits and caller-bound local programs."""
 
 import hashlib
+import inspect
 import json
+import marshal
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
-from .contracts import Capability, Contract, Inputs, Model, Request, ShotProgram
-from .runtime import Runtime
+from .contracts import MODELS, Capability, Contract, Inputs, Model, Request, ShotProgram
+from .runtime import Runtime, _sdk_digest
 
 
 class _Identity(Contract):
@@ -25,15 +29,7 @@ class ShotStep(_Reference):
     input: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
 
 
-class ShotSequence(_Identity):
-    """Each step consumes its named Inputs and the preceding shot's capture."""
-
-    schema_id: Literal["lsp.shot-sequence/v1"]
-    sdk: Literal["0.1.0"]
-    model: Model
-    total_steps: int = Field(ge=0)
-    steps: tuple[ShotStep, ...] = Field(min_length=2, max_length=16)
-
+class _Manifest(_Identity):
     @property
     def digest(self):
         return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
@@ -45,6 +41,103 @@ class ShotSequence(_Identity):
         if len(raw) > 65536:
             raise ValueError("manifest too large")
         return cls.model_validate_json(raw)
+
+
+class ShotSequence(_Manifest):
+    """Each step consumes its named Inputs and the preceding shot's capture."""
+
+    schema_id: Literal["lsp.shot-sequence/v1"]
+    sdk: Literal["0.1.0"]
+    model: Model
+    total_steps: int = Field(ge=0)
+    steps: tuple[ShotStep, ...] = Field(min_length=2, max_length=16)
+
+
+_Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+_Label = Annotated[str, Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$")]
+
+
+class LocalManifest(_Manifest):
+    """Inert provenance only. No fields are interpreted as files or imports."""
+
+    schema_id: Literal["lsp.local-program/v1"]
+    sdk: Literal["0.1.0"]
+    sdk_sha256: _Digest
+    model: Model
+    scope: str = Field(pattern=r"\S", max_length=512)
+    total_steps: int = Field(ge=0)
+    function: str
+    module_sha256: _Digest
+    code_sha256: _Digest
+    input_schema_sha256: _Digest
+    input_module_sha256: _Digest
+    dependencies: dict[_Label, _Digest] = Field(max_length=64)
+
+
+def _file_digest(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+@dataclass(frozen=True, kw_only=True)
+class LocalProgram:
+    """An explicitly trusted Python binding. Only its manifest is published."""
+
+    id: str
+    version: str
+    model: Model
+    scope: str
+    total_steps: int
+    function: Callable
+    input_schema: type[BaseModel]
+    dependencies: dict[str, Path] = field(default_factory=dict)
+
+    def manifest(self):
+        fn, schema = self.function, self.input_schema
+        if (
+            not inspect.isfunction(fn)
+            or not fn.__name__.isidentifier()
+            or fn.__qualname__ != fn.__name__
+            or fn.__closure__
+            or inspect.iscoroutinefunction(fn)
+            or inspect.isgeneratorfunction(fn)
+            or inspect.isasyncgenfunction(fn)
+        ):
+            raise ValueError("expected a synchronous top-level Python function")
+        inspect.signature(fn).bind(
+            None, source=None, seed=0, budget={}, capture=False, runtime=None
+        )
+        if (
+            not isinstance(schema, type)
+            or not issubclass(schema, BaseModel)
+            or schema.model_config.get("strict") is not True
+            or schema.model_config.get("extra") != "forbid"
+        ):
+            raise ValueError("expected a strict input model forbidding extra fields")
+        if self.model not in MODELS.values():
+            raise ValueError("unsupported local program model")
+        description = json.dumps(schema.model_json_schema(), sort_keys=True).encode()
+        # Hash the live code as well as its file. No bytecode is stored or read back.
+        code = marshal.dumps(fn.__code__.replace(co_filename=""))
+        return LocalManifest(
+            schema_id="lsp.local-program/v1",
+            sdk="0.1.0",
+            sdk_sha256=_sdk_digest(),
+            id=self.id,
+            version=self.version,
+            model=self.model,
+            scope=self.scope,
+            total_steps=self.total_steps,
+            function=f"{fn.__module__}.{fn.__name__}",
+            module_sha256=_file_digest(inspect.getfile(fn)),
+            code_sha256=hashlib.sha256(code).hexdigest(),
+            input_schema_sha256=hashlib.sha256(description).hexdigest(),
+            input_module_sha256=_file_digest(inspect.getfile(schema)),
+            dependencies={
+                key: _file_digest(path)
+                for key, path in sorted(self.dependencies.items())
+            },
+        )
 
 
 def _request(capability, inputs, seed, limit):
@@ -88,14 +181,18 @@ class Registry:
             raise ValueError("incorrect total_steps")
         return capabilities
 
-    def export(self, program: Capability | ShotSequence) -> str:
-        if isinstance(program, ShotSequence):
+    def export(self, program: Capability | ShotSequence | LocalProgram) -> str:
+        if isinstance(program, LocalProgram):
+            program = program.manifest()
+        elif isinstance(program, ShotSequence):
             program = ShotSequence.model_validate_json(program.model_dump_json())
             self._resolve(program)
         elif isinstance(program, Capability):
             program = Capability.model_validate_json(program.model_dump_json())
         else:
-            raise TypeError("expected a capability or shot sequence")
+            raise TypeError(
+                "expected a capability, shot sequence or trusted local binding"
+            )
         entry = self._path(_Identity(id=program.id, version=program.version))
         self.directory.mkdir(parents=True, exist_ok=True)
         if entry.exists():
@@ -108,15 +205,35 @@ class Registry:
                 program.export(package)
                 Capability.load(package, expected_digest=program.digest)
             else:
-                (staging / "sequence.json").write_text(
-                    program.model_dump_json(indent=2)
+                filename = (
+                    "local.json"
+                    if isinstance(program, LocalManifest)
+                    else "sequence.json"
                 )
+                path = staging / filename
+                path.write_text(program.model_dump_json(indent=2), encoding="utf-8")
+                type(program).load(path)
             staging.rename(entry)
         return program.digest
 
     def _lookup(self, name, version, expected_digest):
         key = _Reference(id=name, version=version, sha256=expected_digest)
-        path = self._path(key) / "sequence.json"
+        entry = self._path(key)
+        local = entry / "local.json"
+        if local.is_symlink():
+            raise ValueError("registry entries cannot be symlinks")
+        if local.exists():
+            if not local.is_file():
+                raise ValueError("expected a local manifest")
+            manifest = LocalManifest.load(local)
+            if (manifest.id, manifest.version, manifest.digest) != (
+                name,
+                version,
+                expected_digest,
+            ):
+                raise ValueError("untrusted local program")
+            return manifest, []
+        path = entry / "sequence.json"
         if path.is_symlink():
             raise ValueError("registry entries cannot be symlinks")
         if not path.exists():
@@ -148,11 +265,41 @@ class Registry:
         source=None,
         capture=False,
         runtime=None,
+        local: LocalProgram | None = None,
     ):
         program, caps = self._lookup(name, version, expected_digest)
         if not isinstance(budget, dict) or budget.keys() != {"max_inference_steps"}:
             raise ValueError("provide max_inference_steps only")
         limit = budget["max_inference_steps"]
+        if isinstance(program, LocalManifest):
+            if (
+                not isinstance(local, LocalProgram)
+                or local.manifest().digest != expected_digest
+            ):
+                raise ValueError("provide the matching trusted local program")
+            if type(limit) is not int or limit < program.total_steps:
+                raise ValueError("local inference step budget exceeded")
+            if (
+                type(seed) is not int
+                or not 0 <= seed < 2**63
+                or type(capture) is not bool
+            ):
+                raise ValueError("invalid seed or capture")
+            if runtime is not None and runtime.adapter.model != program.model:
+                raise ValueError("local runtime model mismatch")
+            validated = local.input_schema.model_validate_json(
+                json.dumps(inputs, allow_nan=False)
+            )
+            return local.function(
+                validated,
+                source=source,
+                seed=seed,
+                budget={"max_inference_steps": program.total_steps},
+                capture=capture,
+                runtime=runtime,
+            )
+        if local is not None:
+            raise ValueError("portable programs cannot take local bindings")
         if isinstance(program, ShotSequence):
             if type(limit) is not int or limit < program.total_steps:
                 raise ValueError("sequence inference step budget exceeded")

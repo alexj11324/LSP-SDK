@@ -79,3 +79,67 @@ with its sample when requested. The saved `run.json` records the sequence,
 inputs, source hashes and budget under `shot_sequence` alongside the final
 step's normal report. Rerun the sequence with the original source and pinned
 digest. Single-step `lsp replay` cannot reconstruct temporary intermediates.
+
+## Pin a trusted local Python composition
+
+Use a capability or shot sequence for the portable operations above. For a custom
+combination of subject movement, camera and appearance edits, keep the Python
+implementation under your control. Register its binding once from a reviewed
+source module. For example, let `my_edits.py` define a strict Pydantic
+`EditInputs` model (`ConfigDict(strict=True, extra="forbid")`) and a synchronous
+top-level function with this signature:
+
+```python
+def compose_shot(inputs: EditInputs, *, source, seed, budget, capture, runtime):
+    # Validate the supplied shot and references before starting inference.
+    return edit_scene(source, inputs, seed=seed, budget=budget,
+                      capture=capture, runtime=runtime)
+```
+
+Here `edit_scene` is your implementation. Include the files it depends on
+explicitly. Paths come from your own calling project.
+
+```python
+from pathlib import Path
+from lsp import MODELS
+from lsp.registry import LocalProgram, Registry
+from my_edits import EditInputs, compose_shot
+
+library = Registry("library")
+binding = LocalProgram(
+    id="tracked-appearance", version="1.0.0", model=MODELS["minimax-h3"],
+    scope="One H3 shot with supplied subject tracks and a camera path",
+    total_steps=30, function=compose_shot, input_schema=EditInputs,
+    dependencies={"scene_helper": Path("scene_helper.py")},
+)
+digest = library.export(binding)  # Once. Keep this value independently.
+```
+
+In the next project, recreate the binding from your reviewed code. Pass new
+source material and a JSON-compatible dictionary of shot-specific inputs.
+
+```python
+manifest = library.load(binding.id, binding.version, expected_digest=digest)
+result = library.run(
+    binding.id, binding.version, local=binding, expected_digest=digest,
+    inputs=new_inputs, source=new_shot, seed=72,
+    budget={"max_inference_steps": 30}, capture=True,
+)
+```
+
+Only `local.json` is published. It records the scope, model revision, total
+steps, function identifier and digests of the SDK Python sources, function
+module, live code, input schema, schema module and explicitly listed files.
+Reading it never imports a program or resolves a dependency path. Run recomputes
+these pins before calling the supplied function. Use a new version after changing
+code. Even a Python build change may change the code digest.
+
+Only trusted Python callers can supply the binding. There is no CLI execution,
+remote submission, sandbox or automatic replay for these compositions. The
+registry validates the seed, capture flag, requested budget and input schema. A
+supplied runtime must match the pinned model. Without one, the function receives
+`None`. It receives the declared step ceiling even when the caller allows more.
+The function must enforce that ceiling across its own calls and report the
+sources and controls it actually used. Scope is descriptive. Keep source hashes,
+weights, environment and execution records separately. Undeclared helpers,
+mutable globals and external state are outside these checks.
