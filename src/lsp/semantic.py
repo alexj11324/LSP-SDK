@@ -1,0 +1,177 @@
+"""Route prompt fragments to moving H3 patches and release their source latents."""
+
+import hashlib
+from contextlib import contextmanager
+
+import torch
+from pydantic import Field
+
+from .contracts import Contract
+from .regions import _cover, _windows
+
+
+class _Region(Contract):
+    phrase: str = Field(min_length=1, pattern=r"\S")
+    mask: object
+    strength: float = Field(ge=2**-126, le=1)
+    bias: float = Field(ge=2**-126, le=255 * 2**120)
+    frames: tuple[int, int]
+
+
+class Appearance:
+    """One H3 prompt with separate strength and attention for each region."""
+
+    def __init__(self, prompt, *, steps, layers=(0,), start=0, stop=None):
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 1000:
+            raise ValueError("expected a nonempty prompt of up to 1000 characters")
+        stop = steps if stop is None else stop
+        if (
+            any(type(i) is not int for i in (start, stop, steps))
+            or not 2 <= steps <= 50
+            or not 0 <= start < stop <= steps
+        ):
+            raise ValueError("invalid H3 attention step interval")
+        if (
+            not isinstance(layers, (list, tuple))
+            or not layers
+            or any(type(i) is not int or not 0 <= i < 50 for i in layers)
+            or len(set(layers)) != len(layers)
+        ):
+            raise ValueError("select distinct MiniMax-H3 block indices")
+        self.prompt, self.steps = prompt, steps
+        self.layers, self.start, self.stop = tuple(layers), start, stop
+        self._regions, self._protected = [], []
+
+    def region(self, phrase, mask=None, *, strength=0.65, bias=1.5, frames=None):
+        """Assign a prompt phrase to a boolean FHW track, optionally within [first, stop)."""
+        region = _Region(
+            phrase=phrase,
+            mask=mask,
+            strength=strength,
+            bias=bias,
+            frames=(0, 124) if frames is None else frames,
+        )
+        first, stop = region.frames
+        if not 0 <= first < stop <= 124:
+            raise ValueError("invalid region frame interval")
+        left = self.prompt.find(phrase)
+        if left < 0 or self.prompt.find(phrase, left + 1) >= 0:
+            raise ValueError("phrase must occur exactly once in the prompt")
+        for other in self._regions:
+            pos = self.prompt.index(other.phrase)
+            if pos < left + len(phrase) and left < pos + len(other.phrase):
+                raise ValueError("regional prompt phrases must not overlap")
+        self._regions.append(region)
+        return self
+
+    def protect(self, mask):
+        """Exclude every H3 patch touched by this track from the sampling edit."""
+        if mask is None:
+            raise ValueError("provide a protection mask")
+        self._protected.append(mask)
+        return self
+
+    def compile(self, shape, *, protect=None, resolve=None):
+        """Resolve output-view FHW masks before inference. Later regions take precedence."""
+        if not self._regions:
+            raise ValueError("appearance requires at least one region")
+        n, h, w = shape
+        if n != 124 or min(h, w) < 32 or h % 32 or w % 32 or h * w > 1344 * 768:
+            raise ValueError("expected 124 H3 frames on a 32-pixel patch grid")
+
+        def field(value):
+            data = resolve(value, shape) if resolve is not None else value
+            mask = torch.as_tensor(data, device="cpu")
+            if mask.dtype != torch.bool or mask.shape != shape:
+                raise ValueError("expected a matching boolean FHW mask")
+            return mask
+
+        windows = _windows(n)
+        owner = torch.zeros((len(windows), h // 32, w // 32), dtype=torch.long)
+        for i, region in enumerate(self._regions, 1):
+            first, stop = region.frames
+            if region.mask is None:
+                for j, span in enumerate(windows):
+                    if span.start < stop and span.stop > first:
+                        owner[j] = i
+            else:
+                mask = field(region.mask)
+                if region.frames != (0, n):
+                    mask = mask.clone()
+                    mask[:first] = mask[stop:] = False
+                owner[_cover(mask) > 0] = i
+        for mask in self._protected + ([] if protect is None else [protect]):
+            owner[_cover(field(mask)) > 0] = 0
+        targets = []
+        for i, region in enumerate(self._regions, 1):
+            patches = owner == i
+            if not patches.any():
+                raise ValueError(f"no editable H3 patches for {region.phrase!r}")
+            targets.append((patches, region.bias, (self.prompt, region.phrase)))
+        strengths = torch.tensor(
+            [0.0] + [r.strength for r in self._regions], dtype=torch.float32
+        )
+        release = strengths[owner].repeat_interleave(2, 1).repeat_interleave(2, 2)
+        return _Plan(self, targets, release)
+
+
+class _Plan:
+    def __init__(self, program, targets, release):
+        self.prompt, self.steps = program.prompt, program.steps
+        self.layers, self.start, self.stop = program.layers, program.start, program.stop
+        self.release, self._targets = release, targets
+        self._regions = [
+            r.model_dump(mode="json", exclude={"mask"}) for r in program._regions
+        ]
+        self._events = []
+        self._observed = {}
+
+    @contextmanager
+    def attention(self, pipe):
+        """Wrap one full encode/denoise call. Record only verified attention passes."""
+        from .h3_attention import _attention
+
+        self._events, self._observed = [], {}
+        with _attention(
+            pipe, self.layers, self.start, self.stop, self._targets, isolate=True
+        ) as (events, observed):
+            offset = len(events)
+            yield events
+        self._observed = observed
+        self._events = [
+            [step, layer]
+            for step, layer in events[offset:]
+            if self.start <= step < self.stop and layer in self.layers
+        ]
+
+    def report(self):
+        stages, regions = [], []
+        if self._observed:
+            stages.append("h3.video_to_text_attention")
+            if self._observed["clean"]:
+                stages.append("h3.clean_latent_release")
+        for i, (mask, _, _) in enumerate(self._targets):
+            regions.append(
+                {
+                    **self._regions[i],
+                    "prompt_tokens": self._observed["prompt_tokens"][i]
+                    if self._observed
+                    else None,
+                    "patch_mask_sha256": hashlib.sha256(mask.numpy()).hexdigest(),
+                    "windows": [
+                        {"frames": [span.start, span.stop], "patches": count}
+                        for span, count in zip(_windows(124), mask.sum((1, 2)).tolist())
+                        if count
+                    ],
+                }
+            )
+        return {
+            "prompt": self.prompt,
+            "steps": self.steps,
+            "layers": list(self.layers),
+            "start": self.start,
+            "stop": self.stop,
+            "regions": regions,
+            "attention_events": self._events,
+            "stages": stages,
+        }

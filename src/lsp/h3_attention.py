@@ -57,7 +57,7 @@ def temporal_attention(pipe, *, layers, start, stop, mask, bias, history=1):
 
     With FL2VA keyframes, only history=1 is supported and uses the first anchor.
     """
-    return _attention(pipe, layers, start, stop, mask, bias, None, history)
+    return _attention(pipe, layers, start, stop, [(mask, bias, None)], history)
 
 
 def text_attention(pipe, *, prompt, phrase, layers, start, stop, mask, bias):
@@ -66,7 +66,7 @@ def text_attention(pipe, *, prompt, phrase, layers, start, stop, mask, bias):
     Wrap the full H3 call, including Qwen3-VL encoding. Nested contexts share the
     event list and must select disjoint (step, layer) pairs.
     """
-    return _attention(pipe, layers, start, stop, mask, bias, (prompt, phrase))
+    return _attention(pipe, layers, start, stop, [(mask, bias, (prompt, phrase))])
 
 
 def _phrase_tokens(tokenizer, prompt, phrase):
@@ -90,7 +90,7 @@ def _phrase_tokens(tokenizer, prompt, phrase):
 
 
 @contextmanager
-def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
+def _attention(pipe, layers, start, stop, targets, history=1, *, isolate=False):
     if getattr(pipe, "transformer_ref", None) is not None:
         raise ValueError("Ref2VA does not support custom attention")
     model, scheduler = pipe.transformer, pipe.scheduler
@@ -113,37 +113,51 @@ def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
     if type(start) is not int or type(stop) is not int or not 0 <= start < stop <= 50:
         raise ValueError("invalid step interval")
     limits = torch.finfo(model.context_embedder.weight.dtype)
-    if type(bias) not in (float, int) or not limits.tiny <= bias <= limits.max:
-        raise ValueError(
-            "expected a positive finite bias representable in the attention dtype"
-        )
-    if (
-        not isinstance(mask, torch.Tensor)
-        or mask.dtype != torch.bool
-        or mask.ndim != 3
-        or mask.numel() > 37 * 24 * 42
-        or not mask.any()
-    ):
-        raise ValueError("expected a nonempty boolean THW mask up to 37296 tokens")
-
-    if text is None:
-        if type(history) is not int or not 1 <= history <= 36 or history >= len(mask):
+    mask, _, text = targets[0]
+    groups = []
+    for field, bias, fragment in targets:
+        if type(bias) not in (float, int) or not limits.tiny <= bias <= limits.max:
             raise ValueError(
-                "history must select 1 to 36 latent frames and leave a target"
+                "expected a positive finite bias representable in the attention dtype"
             )
-        reference_mask, target_mask = mask[:history], mask[history:]
-        if not reference_mask.any() or not target_mask.any():
-            raise ValueError("temporal attention needs reference and target tokens")
-        keys = reference_mask.flatten().nonzero(as_tuple=True)[0]
-        queries = (
-            target_mask.flatten().nonzero(as_tuple=True)[0] + reference_mask.numel()
-        )
-    else:
-        prompt_ids, keys = _phrase_tokens(pipe.tokenizer, *text)
-        queries = mask.flatten().nonzero(as_tuple=True)[0]
+        if (
+            not isinstance(field, torch.Tensor)
+            or field.shape != mask.shape
+            or field.dtype != torch.bool
+            or mask.ndim != 3
+            or mask.numel() > 37 * 24 * 42
+            or not field.any()
+        ):
+            raise ValueError("expected a nonempty boolean THW mask up to 37296 tokens")
+
+        if text is None:
+            if (
+                type(history) is not int
+                or not 1 <= history <= 36
+                or history >= len(mask)
+            ):
+                raise ValueError(
+                    "history must select 1 to 36 latent frames and leave a target"
+                )
+            reference_mask, target_mask = mask[:history], mask[history:]
+            if not reference_mask.any() or not target_mask.any():
+                raise ValueError("temporal attention needs reference and target tokens")
+            keys = reference_mask.flatten().nonzero(as_tuple=True)[0]
+            queries = (
+                target_mask.flatten().nonzero(as_tuple=True)[0] + reference_mask.numel()
+            )
+        else:
+            prompt_ids, keys = _phrase_tokens(pipe.tokenizer, *fragment)
+            queries = field.flatten().nonzero(as_tuple=True)[0]
+        groups.append((queries, keys, bias))
+    if isolate:
+        observed = {"prompt_tokens": [len(keys) for _, keys, _ in groups]}
+        # Each generated patch has one owner, or no regional phrase at all.
+        others = ~torch.stack([field for field, _, _ in targets]).any(0)
+        uncovered = others.flatten().nonzero(as_tuple=True)[0]
     selected = {model.transformer_blocks[i].attn: i for i in layers}
     expected = {(i, layer) for i in range(start, stop) for layer in layers}
-    step = rows = scores = text_length = None
+    step = batches = text_length = None
 
     has_vision = False
 
@@ -160,7 +174,7 @@ def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
         text_length = ids.size(1)
 
     def prepare(module, args, kwargs):
-        nonlocal step, rows, scores
+        nonlocal step, batches
         step = scheduler.step_index or 0
         video = kwargs["video_indices"]
         positions = kwargs["position_ids"]
@@ -208,12 +222,6 @@ def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
         if not torch.equal(times, expected_time):
             raise ValueError("unexpected MiniMax-H3 video timestep or interval")
         if start <= step < stop:
-            selected_rows = queries.to(video.device)
-            if locked is not None:
-                selected_rows = selected_rows[~locked[selected_rows]]
-                if not selected_rows.numel():
-                    raise ValueError("attention selects only locked H3 patches")
-            rows = video[selected_rows]
             scores = model.context_embedder.weight.new_zeros(
                 (1, length), device=video.device
             )
@@ -235,7 +243,26 @@ def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
                     raise ValueError(
                         "expected live H3 prompt encoding and matching text rows"
                     )
-            scores[0, reference[keys.to(video.device)]] = bias
+            if isolate:
+                observed["clean"] = locked is not None
+                for _, keys, _ in groups:
+                    scores[0, reference[keys.to(video.device)]] = -torch.inf
+            batches = []
+            for queries, keys, bias in groups:
+                selected_rows = queries.to(video.device)
+                if locked is not None:
+                    selected_rows = selected_rows[~locked[selected_rows]]
+                    if not selected_rows.numel():
+                        raise ValueError("attention selects only locked H3 patches")
+                    if isolate and len(selected_rows) != len(queries):
+                        raise ValueError(
+                            "regional targets disagree with clean H3 patches"
+                        )
+                local = scores.clone() if isolate else scores
+                local[0, reference[keys.to(video.device)]] = bias
+                batches.append((video[selected_rows], local))
+            if isolate and uncovered.numel():
+                batches.append((video[uncovered.to(video.device)], scores))
 
     def steer(attn, args, output):
         if step is None or not start <= step < stop:
@@ -246,7 +273,7 @@ def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
             or attn.processor._parallel_config is not None
             or attn.fused_projections
             or previous is not None
-            or x.shape[:2] != (1, scores.shape[1])
+            or x.shape[:2] != (1, batches[0][1].shape[1])
         ):
             raise ValueError("unsupported MiniMax-H3 attention call")
         # Keep the original unmasked result for every other row, including text and audio.
@@ -255,21 +282,22 @@ def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
         key = _apply_rotary_emb(key, *rotary).transpose(1, 2)
         value = attn.to_v(x).unflatten(-1, shape).transpose(1, 2)
         # Bound the masked SDPA fallback even when every video query is selected.
-        for chunk in rows.split(64):
-            query = attn.norm_q(
-                attn.to_q(x.index_select(1, chunk)).unflatten(-1, shape)
-            )
-            query = _apply_rotary_emb(
-                query, *(axis.index_select(0, chunk) for axis in rotary)
-            )
-            guided = (
-                torch.nn.functional.scaled_dot_product_attention(
-                    query.transpose(1, 2), key, value, attn_mask=scores
+        for rows, scores in batches:
+            for chunk in rows.split(64):
+                query = attn.norm_q(
+                    attn.to_q(x.index_select(1, chunk)).unflatten(-1, shape)
                 )
-                .transpose(1, 2)
-                .flatten(2)
-            )
-            output.index_copy_(1, chunk, attn.to_out[1](attn.to_out[0](guided)))
+                query = _apply_rotary_emb(
+                    query, *(axis.index_select(0, chunk) for axis in rotary)
+                )
+                guided = (
+                    torch.nn.functional.scaled_dot_product_attention(
+                        query.transpose(1, 2), key, value, attn_mask=scores
+                    )
+                    .transpose(1, 2)
+                    .flatten(2)
+                )
+                output.index_copy_(1, chunk, attn.to_out[1](attn.to_out[0](guided)))
         events.append((step, selected[attn]))
 
     with ExitStack() as hooks:
@@ -298,6 +326,6 @@ def _attention(pipe, layers, start, stop, mask, bias, text, history=1):
             if type(attn) is not MiniMaxH3Attention:
                 raise ValueError("expected MiniMax-H3 self-attention")
             hooks.enter_context(attn.register_forward_hook(steer, prepend=True))
-        yield events
+        yield (events, observed) if isolate else events
     if Counter(e for e in events[offset:] if e in expected) != Counter(expected):
         raise RuntimeError("missing or repeated MiniMax-H3 attention calls")
