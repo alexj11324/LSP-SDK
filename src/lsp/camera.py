@@ -13,6 +13,49 @@ import torch.nn.functional as F
 from .ops import checked, frame_end
 
 
+def _continue_edges(plate, known, hidden):
+    """Extend supported horizontal and vertical edges through short disocclusions."""
+    plate = filled = plate.nan_to_num()
+    distance = torch.full_like(known, torch.inf, dtype=plate.dtype)
+    # Look for strong transverse contrast along a whole H3 cell. Both the
+    # contrast and the longitudinal variation must come from observed pixels.
+    run = 16
+    for turn in range(4):
+        rgb, ok, gap, out, best = (
+            field.rot90(turn, (-2, -1))
+            for field in (plate, known, hidden, filled, distance)
+        )
+        width = rgb.shape[-1]
+        if width < 2 * run:
+            continue
+        means = F.avg_pool2d(torch.cat([rgb, rgb.square(), ok.float()]), (1, run), 1)
+        color, square, seen = means.split([3, 3, 1])
+        noise = (square - color.square()).clamp_min(0).mean(0, keepdim=True).sqrt()
+        stable = (seen == 1) & (noise < 0.045)
+        hi = F.max_pool2d(color.masked_fill(~stable, -2), (17, 1), 1, (8, 0))
+        lo = -F.max_pool2d((-color).masked_fill(~stable, -2), (17, 1), 1, (8, 0))
+        flank = F.pad(stable, (0, 0, 1, 1))
+        # A glint can raise variance on one row inside an otherwise stable line.
+        support = stable | (flank[:, 2:] & flank[:, :-2] & (seen == 1))
+        line = support & ((hi - lo).mean(0, keepdim=True) > 0.15)
+        x = torch.arange(width, device=rgb.device)
+        anchor = torch.where(F.pad(line, (run - 1, 0)), x, -1).cummax(-1).values
+        last = torch.where(ok, x, -1).cummax(-1).values
+        offset = x - anchor
+        use = (
+            gap
+            & ~ok
+            & (anchor >= 0)
+            & (last - anchor <= run // 2)
+            & (offset <= width / 12)
+            & (offset < best)
+        )
+        sample = color.gather(2, (anchor - run + 1).clamp_min(0).expand_as(rgb))
+        filled = torch.where(use, sample, out).rot90(-turn, (-2, -1))
+        distance = torch.where(use, offset, best).rot90(-turn, (-2, -1))
+    return filled, known | distance.isfinite()
+
+
 @torch.no_grad()
 def background_taps(frames, foreground, stem):
     """Recover stable background glimpsed in other frames, then filter each time tap."""
@@ -30,9 +73,11 @@ def background_taps(frames, foreground, stem):
     plate = rgb.masked_fill(~clear, torch.nan).nanmedian(0).values
     # Never trust a single glimpse, a moving edge or the neighbors of a missing tap.
     agreement = ((rgb - plate).abs().amax(1, keepdim=True) < 0.08) & clear
-    reliable = agreement.sum(0) >= (clear.sum(0) * 0.6).clamp_min(3)
+    observations = clear.sum(0)
+    reliable = agreement.sum(0) >= (observations * 0.6).clamp_min(3)
+    plate, reliable = _continue_edges(plate, reliable, observations < 3)
     reliable = F.max_pool2d((~reliable).float(), 3, 1, 1) == 0
-    image = plate.nan_to_num()[None, :, None].to(stem.weight.dtype)
+    image = plate[None, :, None].to(stem.weight.dtype)
     mean, std = _pixel_stats(image)
     image = ((image - mean) / std).squeeze(2)
     reflect = getattr(stem, "spatial_padding_mode", None) == "reflect"
