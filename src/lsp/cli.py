@@ -7,6 +7,76 @@ from .contracts import MODELS, Capability, Request, ShotProgram
 from .runtime import Runtime
 
 
+def _runtime(model, args):
+    images = {}
+    for name in ("first_frame", "last_frame"):
+        path = getattr(args, name)
+        if path:
+            from PIL import Image, ImageOps
+
+            with Image.open(path) as image:
+                images[name] = ImageOps.exif_transpose(image).convert("RGB")
+    return Runtime.local(model.id, model.revision, **images)
+
+
+def _registry(parser, args):
+    from .registry import Registry, ShotSequence
+
+    registry = Registry(args.directory)
+    if args.action == "export":
+        program = (ShotSequence if args.sequence else Capability).load(args.path)
+        print(registry.export(program))
+        return
+    if args.action == "load":
+        program = registry.load(args.name, args.version, expected_digest=args.sha256)
+        print(program.model_dump_json(indent=2))
+        return
+    if args.output.exists():
+        parser.error("output directory already exists")
+    runtime = None
+    if args.first_frame or args.last_frame:
+        program = registry.load(args.name, args.version, expected_digest=args.sha256)
+        runtime = _runtime(program.model, args)
+    result = registry.run(
+        args.name,
+        args.version,
+        expected_digest=args.sha256,
+        inputs=json.loads(args.inputs.read_text()),
+        seed=args.seed,
+        budget={"max_inference_steps": args.max_steps},
+        source=args.source,
+        capture=args.capture,
+        runtime=runtime,
+    )
+    print(result.save(args.output))
+
+
+def _options(sub, name):
+    if name == "import":
+        sub.add_argument("--sha256", required=True)
+    if name in ("export", "import", "run", "replay"):
+        sub.add_argument("--output", type=Path, required=True)
+    if name in ("run", "replay", "submit"):
+        sub.add_argument("--first-frame", type=Path)
+        sub.add_argument("--last-frame", type=Path)
+    if name in ("run", "replay"):
+        sub.add_argument(
+            "--source",
+            type=Path,
+            help="captured H3 run directory or a compatible MP4",
+        )
+        sub.add_argument(
+            "--capture", action="store_true", help="save final clean latents"
+        )
+    if name in ("run", "submit"):
+        sub.add_argument("--inputs", required=True, type=Path)
+        sub.add_argument("--seed", type=int, default=42)
+    if name in ("run", "submit", "replay"):
+        sub.add_argument("--max-steps", type=int, required=True)
+    if name == "submit":
+        sub.add_argument("--timeout-ms", type=int, required=True)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="lsp")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -14,34 +84,29 @@ def main():
     models.add_parser("list")
     models.add_parser("inspect").add_argument("name", choices=MODELS)
     commands.add_parser("schema")
+    registry = commands.add_parser("registry").add_subparsers(
+        dest="action", required=True
+    )
+    for name in ("export", "load", "run"):
+        sub = registry.add_parser(name)
+        sub.add_argument("--directory", type=Path, required=True)
+        if name == "export":
+            sub.add_argument("path", type=Path)
+            sub.add_argument("--sequence", action="store_true")
+        else:
+            sub.add_argument("name")
+            sub.add_argument("version")
+            sub.add_argument("--sha256", required=True)
+        if name == "run":
+            _options(sub, name)
     for name in ("validate", "export", "import", "run", "submit", "replay"):
         sub = commands.add_parser(name)
         sub.add_argument("path", type=Path)
-        if name == "import":
-            sub.add_argument("--sha256", required=True)
-        if name in ("export", "import", "run", "replay"):
-            sub.add_argument("--output", type=Path, required=True)
-        if name in ("run", "replay", "submit"):
-            sub.add_argument("--first-frame", type=Path)
-            sub.add_argument("--last-frame", type=Path)
-        if name in ("run", "replay"):
-            sub.add_argument(
-                "--source",
-                type=Path,
-                help="captured H3 run directory or a compatible MP4",
-            )
-            sub.add_argument(
-                "--capture", action="store_true", help="save final clean latents"
-            )
-        if name in ("run", "submit"):
-            sub.add_argument("--inputs", required=True, type=Path)
-            sub.add_argument("--seed", type=int, default=42)
-        if name in ("run", "submit", "replay"):
-            sub.add_argument("--max-steps", type=int, required=True)
-        if name == "submit":
-            sub.add_argument("--timeout-ms", type=int, required=True)
+        _options(sub, name)
     args = parser.parse_args()
     cmd = args.command
+    if cmd == "registry":
+        return _registry(parser, args)
     if cmd == "models":
         print(
             "\n".join(MODELS)
@@ -54,6 +119,10 @@ def main():
         return
     if cmd == "replay":
         report = json.loads(args.path.read_text())
+        if "shot_sequence" in report:
+            parser.error(
+                "rerun this sequence via registry run with its original source"
+            )
         if report["custom_hook"]:
             parser.error("custom hooks must be supplied by trusted local Python code")
         data = report["request"]
@@ -119,15 +188,7 @@ def main():
             if any(report.get(k) != v for k, v in source_digests(args.source).items()):
                 parser.error("supply the exact source used for the original edit")
     model = req.capability.model
-    images = {}
-    for name in ("first_frame", "last_frame"):
-        path = getattr(args, name)
-        if path:
-            from PIL import Image, ImageOps
-
-            with Image.open(path) as image:
-                images[name] = ImageOps.exif_transpose(image).convert("RGB")
-    runtime = Runtime.local(model.id, model.revision, **images)
+    runtime = _runtime(model, args)
     if cmd == "replay" and runtime.adapter.keyframe_digests != report.get(
         "keyframes", {}
     ):
