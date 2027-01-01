@@ -147,3 +147,15 @@ class Tests(unittest.TestCase):
         for invalid in (x.double(), x[..., 1:], x * float("nan")):
             with self.assertRaises(ValueError):
                 checked(x, invalid)
+
+    def test_unipc_does_not_restore_replaced_latents(self):
+        request = Request.model_validate_json(json.dumps(payload("wan")))
+        observed = []
+
+        def replace(grid, step, sigma, inputs):
+            observed.append(grid.clone())
+            return torch.zeros_like(grid)
+
+        Runtime(Fixture("wan")).execute(request, hook=replace)
+        self.assertTrue(observed[0].any())
+        self.assertFalse(observed[1].any())

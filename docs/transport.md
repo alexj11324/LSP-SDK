@@ -35,3 +35,11 @@ The hook runs during the capability's post-step interval and replaces its built-
 - The hook copies features. It leaves cells outside the destination and samples beyond the source grid unchanged. It does not erase the original object, locate it automatically, or infer which foreground objects should occlude it. A patch narrower than a latent cell can miss all cell centers. The runtime rejects an entirely ineffective intervention.
 
 The CPU tests check tensor behavior. Visual fidelity, object tracking and identity retention require separate model evaluation.
+
+## Encoder edits
+
+Pass the callback from `move_features(transport, inputs, frame_count, matte=mask, background=plate)` to [encode](scene.md). Supply a THW foreground opacity in [0, 1] and a callable returning a clean BCTHW plate from a feature chunk and its offset. Samples are premultiplied by opacity before interpolation. A zero destination opacity restores the plate. Without either argument, the legacy full-field transform stretches the surrounding features and is unsuitable for a locked camera.
+
+For a causal 3×3×3 stem, `separate_time=True` applies the editor independently to each kernel tap over the full sequence with offset zero. It uses more memory than chunked editing. A callback must return consistent results across taps. The three responses are shifted back into their original temporal alignment and summed with the bias exactly once.
+
+For a camera move, `parallax(disparity, camera_offsets, foreground)` takes a nonnegative THW relative inverse depth field, one normalized (x, y) offset per frame and a THW boolean subject mask. It inverse-samples background features while keeping the subject fixed. The caller provides depth and segmentation. Invalid samples fall back to existing features. Supply a disocclusion mask to `Sample.repair` to regenerate those regions. This approximation does not reconstruct 3D geometry.

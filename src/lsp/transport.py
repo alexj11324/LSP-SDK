@@ -85,8 +85,25 @@ class FeatureTransport(Contract):
         return checked(x, torch.where(mask[None, None] > 0, out, x))
 
 
-def move_features(transport: FeatureTransport, inputs: Inputs, frame_count: int):
-    """Move an encoder patch and stretch the surrounding features to fill gaps."""
+def move_features(
+    transport: FeatureTransport,
+    inputs: Inputs,
+    frame_count: int,
+    *,
+    matte=None,
+    background=None,
+):
+    """Translate masked features over a clean plate, or warp the whole field without a matte."""
+    if (matte is None) != (background is None):
+        raise ValueError("provide both a THW matte and a background feature callback")
+    if matte is not None and (
+        matte.ndim != 3
+        or matte.shape[0] != frame_count
+        or not torch.isfinite(matte).all()
+        or (matte < 0).any()
+        or (matte > 1).any()
+    ):
+        raise ValueError("invalid foreground matte")
     if transport.reference_frame is not None:
         raise ValueError("chunked encoder transport requires a source per frame")
     plan = transport.plan(inputs, frame_count)
@@ -116,6 +133,21 @@ def move_features(transport: FeatureTransport, inputs: Inputs, frame_count: int)
             indexing="ij",
         )
         grid = torch.stack((x, y), dim=-1)
+        if matte is not None:
+            if matte.shape[1:] != (h, w) or features.shape[0] != 1:
+                raise ValueError("expected one clip with a matching matte")
+            plate = checked(features, background(features.clone(), offset))
+            alpha = matte[offset : offset + count].to(
+                device=features.device, dtype=torch.float32
+            )[:, None]
+            coords = 2 * (grid + (src - dst) * transport.strength) - 1
+            # Premultiply to avoid pulling unrelated background across the silhouette.
+            fg = features[0].transpose(0, 1).float() * alpha
+            sample = grid_sample(torch.cat((fg, alpha), 1), coords, align_corners=False)
+            out = (
+                sample[:, :-1] + (1 - sample[:, -1:]) * plate[0].transpose(0, 1).float()
+            )
+            return out.transpose(0, 1).unsqueeze(0).to(features.dtype)
         # At the patch use rigid translation, tapering to zero at frame boundaries.
         taper = torch.minimum(
             grid / (dst - radius), (1 - grid) / (1 - dst - radius)
@@ -130,3 +162,49 @@ def move_features(transport: FeatureTransport, inputs: Inputs, frame_count: int)
         return moved.transpose(0, 1).unsqueeze(0).to(features.dtype)
 
     return shift
+
+
+def parallax(disparity, camera_offsets, foreground):
+    """Inverse-sample an aligned background by relative inverse depth, locking the subject."""
+    if (
+        disparity.ndim != 3
+        or not disparity.is_floating_point()
+        or not torch.isfinite(disparity).all()
+        or (disparity < 0).any()
+        or foreground.shape != disparity.shape
+        or foreground.dtype != torch.bool
+    ):
+        raise ValueError(
+            "expected finite nonnegative THW disparity and a boolean subject mask"
+        )
+    positions = torch.as_tensor(camera_offsets, dtype=torch.float32)
+    if positions.shape != (len(disparity), 2) or not torch.isfinite(positions).all():
+        raise ValueError("provide one normalized camera translation per frame")
+
+    def edit(features, offset):
+        batch, _, count, h, w = features.shape
+        span = slice(offset, offset + count)
+        if batch != 1 or offset < 0 or disparity[span].shape != (count, h, w):
+            raise ValueError("depth maps must match the encoder feature frames")
+        y, x = torch.meshgrid(
+            (torch.arange(h, device=features.device) + 0.5) / h,
+            (torch.arange(w, device=features.device) + 0.5) / w,
+            indexing="ij",
+        )
+        delta = positions[span, None, None].to(features.device) * disparity[
+            span, :, :, None
+        ].to(features.device, torch.float32)
+        coords = 2 * (torch.stack((x, y), -1) - delta) - 1
+        source = features[0].transpose(0, 1).float()
+        locked = foreground[span, None].to(features.device)
+        # Reject samples from the foreground or outside the source. Leave holes for local repair.
+        valid = grid_sample((~locked).float(), coords, align_corners=False) > 0.9999
+        moved = grid_sample(source, coords, align_corners=False)
+        return (
+            torch.where(valid & ~locked, moved, source)
+            .transpose(0, 1)
+            .unsqueeze(0)
+            .to(features.dtype)
+        )
+
+    return edit

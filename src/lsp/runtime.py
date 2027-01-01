@@ -205,6 +205,10 @@ class Runtime:
                     "delta": float((updated.float() - grid.float()).abs().mean()),
                 }
             )
+            if not image and events[-1]["delta"] > 0:
+                # UniPC would otherwise correct the replacement toward the pre-edit trajectory.
+                scheduler.last_sample = None
+                scheduler.lower_order_nums = 0
             return {
                 "latents": updated.flatten(2).transpose(1, 2).contiguous()
                 if image

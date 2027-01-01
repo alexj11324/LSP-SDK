@@ -64,7 +64,9 @@ A trusted Python hook receives a copy of the latent grid, the zero-based step, t
 
 | Goal | Interface |
 | --- | --- |
-| Plan a trajectory, move patches or follow a reference frame | [FeatureTransport](docs/transport.md) |
+| Track and project a path with specified camera motion and acceleration | [motion](docs/motion.md) |
+| Save scene facts, swap hidden objects or transfer a keyframe span | [SceneMemory and reuse_span](docs/memory.md) |
+| Move patches, apply parallax or follow a reference frame | [FeatureTransport](docs/transport.md) |
 | Change features in the VAE encoder, store a scene, reuse a keyframe or repair a moving region | [encode, Sample, compose](docs/scene.md) |
 | Link later patches to the first frame inside Wan attention | [temporal_attention](docs/attention.md) |
 | Optimize selected latents through the frozen decoder | [decoder_refine](docs/refine.md) |
@@ -77,7 +79,7 @@ Try a second pass on the Wan clip when it contains a single visible red ball.
 python examples/move_ball.py runs/video/video.mp4 runs/moved
 ```
 
-This independent implementation follows [CMU's public description](https://latent-space-programming.github.io/). The example tracks a red patch and shifts encoder features before temporal compression. Other objects, depth, occlusion and physics need task-specific handling. The SDK provides the execution loop. Applications provide their own author and evaluator, including any LLM integration.
+This independent implementation follows [CMU's public description](https://latent-space-programming.github.io/). The [revised G4 example](docs/gpu-check.md) combines tracked foreground motion with background anchoring, local repair, attention and decoder feedback. Its assumptions are specific to a red ball on a stationary table. The SDK provides the execution loop. Applications provide their own author and evaluator, including any LLM integration.
 
 ## RunPod Serverless
 

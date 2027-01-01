@@ -58,7 +58,7 @@ class Sample:
 
         return insert
 
-    def repair(self, capability, *, seed, reset=1.0, feather=1, frames=None):
+    def repair(self, capability, *, seed, reset=1.0, feather=1, frames=None, mask=None):
         """Re-noise the selected region once and anchor the rest on every step."""
         p = capability.program
         if (
@@ -82,6 +82,14 @@ class Sample:
             or 2 * feather + 1 > min(self.grid.shape[-2:])
         ):
             raise ValueError("invalid repair window, seed, strength or feather")
+        if mask is not None:
+            if (
+                mask.dtype != torch.bool
+                or mask.shape != self.grid.shape[2:]
+                or not mask[first:last].any()
+            ):
+                raise ValueError("expected non-empty boolean THW repair mask")
+            mask = mask.detach().clone()
         noise = torch.randn(
             self.grid.shape, generator=torch.Generator().manual_seed(seed)
         )
@@ -91,10 +99,14 @@ class Sample:
                 raise ValueError("repair schedule mismatch")
             clean = checked(x, self.grid.to(x))
             source = torch.lerp(clean, noise.to(x), sigma)
-            mask = region_mask(x, inputs)
-            mask[:, :, :first] = False
-            mask[:, :, last:] = False
-            alpha = mask.float()
+            active = (
+                region_mask(x, inputs)
+                if mask is None
+                else mask[None, None].to(x.device, copy=True)
+            )
+            active[:, :, :first] = False
+            active[:, :, last:] = False
+            alpha = active.float()
             if feather:
                 alpha *= F.avg_pool3d(
                     alpha,
@@ -113,14 +125,16 @@ class Sample:
                         seed ^ 0x4C5350
                     ),
                 )
-                x = torch.lerp(source, torch.lerp(clean, fresh, sigma), reset)
+                # Combine independent unit noises without reducing variance at partial reset.
+                mixed = noise.to(x) * (1 - reset**2) ** 0.5 + fresh * reset
+                x = torch.lerp(clean, mixed, sigma)
             return checked(x, torch.lerp(source, x, alpha.to(x)))
 
         return anchor
 
 
 @torch.no_grad()
-def encode(vae, model, frames, *, edit_features=None):
+def encode(vae, model, frames, *, edit_features=None, separate_time=False):
     """Encode PIL frames. Optional hook receives early VAE features and frame offset."""
     if len(frames) != model.frames or any(f.size != (384, 256) for f in frames):
         raise ValueError("expected a full 384x256 sample")
@@ -131,11 +145,20 @@ def encode(vae, model, frames, *, edit_features=None):
         [pil_to_tensor(f.convert("RGB")) for f in frames], dim=1
     ).unsqueeze(0)
     pixels = pixels.to(device=vae.device, dtype=vae.dtype) / 127.5 - 1
+    if separate_time:
+        if edit_features is None:
+            raise ValueError("separate_time needs a feature editor")
+        bank = _edit_temporal_taps(vae.encoder.conv_in, pixels, edit_features)
     offset = 0
 
     def edit(module, args, features):
         nonlocal offset
-        result = checked(features, edit_features(features.clone(), offset))
+        edited = (
+            bank[:, :, offset : offset + features.shape[2]]
+            if separate_time
+            else edit_features(features.clone(), offset)
+        )
+        result = checked(features, edited)
         offset += features.shape[2]
         return result
 
@@ -179,3 +202,26 @@ def decode(vae, sample):
         to_pil_image(frame)
         for frame in ((rgb[0].float() + 1) / 2).clamp(0, 1).cpu().unbind(1)
     ]
+
+
+def _edit_temporal_taps(layer, pixels, edit):
+    """Transport each spatial response before summing the causal filter's time taps."""
+    if (
+        layer.kernel_size != (3, 3, 3)
+        or layer.stride != (1, 1, 1)
+        or layer.dilation != (1, 1, 1)
+        or layer.groups != 1
+    ):
+        raise ValueError("expected a 3x3x3 causal stem")
+    result = pixels.new_zeros(pixels.shape[0], layer.out_channels, *pixels.shape[2:])
+    for delay in range(min(3, pixels.shape[2])):
+        # A whole-frame displacement applied after temporal mixing creates a motion trail.
+        taps = F.conv3d(
+            pixels, layer.weight[:, :, 2 - delay : 3 - delay], padding=(0, 1, 1)
+        )
+        result[:, :, delay:] += checked(taps, edit(taps, 0))[
+            :, :, : pixels.shape[2] - delay
+        ]
+    if layer.bias is not None:
+        result += layer.bias.view(1, -1, 1, 1, 1)
+    return result

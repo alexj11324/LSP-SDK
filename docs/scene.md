@@ -10,9 +10,18 @@ Run the [Wan generator](../README.md#run-locally-on-a-gpu), then use its 17-fram
 python examples/move_ball.py runs/video/video.mp4 runs/moved
 ```
 
-The example measures the centroid of red pixels in each input frame. It plans a straight path, then changes features inside the first causal convolution of the frozen Wan VAE encoder. The selected region moves rigidly while the surrounding features stretch to fill the gap. The original pixels are never composited into the output. The decoder reconstructs the edited video. Check the output and the per-frame centers in `run.json`. A red distractor, a different framing or a busy background can break this simple tracker. The example has no physics solver or depth estimate.
+The [program](../examples/move_ball.py) tracks a single visible red ball, infers its radius from mask area and estimates the table slope from the side strips. Its [motion plan](motion.md) specifies constant velocity. Angular displacement follows horizontal travel divided by radius. This is a rolling texture approximation with a simple contact matte. It assumes a fixed camera and a shadow to the right. It cannot recover unseen surface detail or simulate a physical collision.
+
+1. The program edits the spatial responses of the Wan encoder's first convolution before combining the three causal time taps. Each response uses the displacement for its source frame. This keeps the history of the moving object aligned.
+2. A soft foreground matte isolates the ball and contact shadow. The first frame supplies a stationary background. Mirrored features from unoccluded wood fill the initial hole along the estimated grain. These are reconstructed features, so the hidden pattern is approximate.
+3. A second Wan pass replaces the current latent after step 26 with the edited sample at the appropriate noise level. Only the exposed strip is denoised, with the moving subject protected. [Temporal attention](attention.md) links later positions to the first frame in layers 2 and 5.
+4. Three [decoder feedback](refine.md) updates target the planned circular outline. The frozen VAE decodes the final latent. No output pixels are pasted over the result. Inspect the trajectory, individual attention calls, loss trace and parameter checksums in `run.json`.
+
+The example needs the full Wan pipeline and adequate GPU memory for decoder gradients. It can fail on a red distractor, occlusion, insufficient bare wood, a moving camera or a different background. The author chose the color rule and scene model. The SDK does not learn a tracker from this example.
 
 ## Keep a named reference across runs
+
+See [scene memory and sample reuse](memory.md) for swaps and keyframe spans.
 
 `encode` takes one 384×256 PIL frame for Qwen or 17 for Wan. Its optional `edit_features(features, offset)` receives a BCTHW feature chunk and the first source frame index. It must return the same shape, dtype and device. `Sample` holds a detached CPU copy of clean normalized latents. Store it alongside application state. For example, keep an object's last visible appearance while your application continues to update its position off screen. The SDK does not infer those facts.
 
@@ -46,6 +55,6 @@ result = runtime.run(
 result.save("runs/repaired")
 ```
 
-The initial replacement uses seeded flow noise. Each subsequent post-step keeps the solver prediction inside the moving mask and restores the reference outside at the next scheduler sigma. Feathering tapers inside the boundary. The last sigma is zero. This preserves unmasked latents, with no guarantee of identical decoded pixels. The UniPC solver retains its previous update history.
+The initial replacement uses seeded flow noise. Each subsequent post-step keeps the solver prediction inside the moving mask and restores the reference outside at the next scheduler sigma. Feathering tapers inside the boundary. The last sigma is zero. This preserves unmasked latents, with no guarantee of identical decoded pixels. When a replacement changes the state, the runtime invalidates UniPC's previous corrector sample and restarts at first order. Passing a custom boolean `mask` with shape (5, 32, 48) selects arbitrary Wan latent cells instead of the default box.
 
 Use `lsp.scene.compose(first_hook, second_hook)` to apply several edits in order. All hooks share the capability's interval. Schedule final-only hooks explicitly, for example by checking `sigma == 0` in your callback. Treat samples and run reports as private data. Only trusted local Python can supply hooks. The CLI and remote worker accept declarative programs only.

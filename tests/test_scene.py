@@ -70,3 +70,54 @@ class SceneTests(TestCase):
         self.assertTrue(torch.equal(moved, edit(features, 0)))
         self.assertEqual(moved[0, 0, :, 4].argmax(-1).tolist(), [3, 7, 11])
         self.assertTrue((moved.sum(-1) > 0).all())
+
+    def test_masked_move_leaves_stationary_detail_and_erases_origin(self):
+        from lsp.transport import FeatureTransport, move_features
+
+        inputs = Inputs(prompt="move", target_region=(0.65, 0.3, 0.85, 0.7))
+        plate = torch.arange(16.0).repeat(1, 1, 1, 8, 1)
+        x = plate.clone()
+        x[..., 2:6, 7:9] = 99
+        mask = x[0, 0] == 99
+        shift = move_features(
+            FeatureTransport(), inputs, 1, matte=mask, background=lambda *_: plate
+        )
+        expected = plate.clone()
+        expected[..., 2:6, 11:13] = 99
+        torch.testing.assert_close(shift(x, 0), expected)
+        with self.assertRaises(ValueError):
+            move_features(FeatureTransport(), inputs, 1, matte=mask)
+
+    def test_time_taps_match_causal_conv_and_preserve_prior_displacements(self):
+        from lsp.scene import _edit_temporal_taps
+
+        layer = torch.nn.Conv3d(1, 2, 3, padding=(0, 1, 1))
+        x = torch.randn(1, 1, 5, 8, 8)
+
+        def motion(t, offset):
+            return torch.stack(
+                [frame.roll(i, -1) for i, frame in enumerate(t.unbind(2))], 2
+            )
+
+        actual = _edit_temporal_taps(layer, x, motion)
+        expected = layer(torch.nn.functional.pad(motion(x, 0), (0, 0, 0, 0, 2, 0)))
+        # Ignore padding differences from rolling the convolution boundary.
+        torch.testing.assert_close(actual[..., 5:7], expected[..., 5:7])
+
+    def test_parallax_respects_depth_and_locks_subject(self):
+        from lsp.transport import parallax
+
+        depth = torch.ones(2, 4, 8)
+        depth[:, 2:] = 2
+        subject = torch.zeros_like(depth, dtype=torch.bool)
+        subject[:, :, 3] = True
+        x = torch.arange(8.0).expand(1, 1, 2, 4, 8).clone()
+        x[..., 3] = 90
+        edit = parallax(depth, [(0, 0), (1 / 8, 0)], subject)
+        y = edit(x, 0)
+        torch.testing.assert_close(y[:, :, 0], x[:, :, 0])
+        self.assertEqual(y[0, 0, 1, 0, 7], 6)
+        self.assertEqual(y[0, 0, 1, 3, 7], 5)
+        self.assertEqual(y[0, 0, 1, 0, 3], 90)
+        self.assertEqual(y[0, 0, 1, 0, 4], 4)
+        torch.testing.assert_close(y[:, :, 1:], edit(x[:, :, 1:], 1))
