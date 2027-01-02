@@ -1,6 +1,22 @@
-# Hosted LSP and Runpod clients
+# Hosted LSP, Runpod and Colab clients
 
-Both clients are synchronous and require Python 3.11+ and HTTPX. Neither client needs local model weights or GPU dependencies. Keep credentials on the calling server, out of inputs, logs and source control.
+The Python clients in `lsp_client` are synchronous and require Python 3.11+ and HTTPX. Neither client needs local model weights or GPU dependencies. Keep credentials on the calling server, out of inputs, logs and source control.
+
+## CLI runtime flags (`--no-audio`, `--int8-offload`, `--seconds` / `--frames`)
+
+MiniMax H3 decodes native 32 kHz stereo audio by default (`audio=True`) and defaults to `124` frames (`5.17 s` at 24 fps). Use `--no-audio` to mute explicitly (keeping both streams in the joint denoiser while skipping `decode.audio`), `--int8-offload` to enable `torchao` INT8 weight-only quantization with group offloading on local CUDA hosts (requires the `int8` extra), and `--seconds` or `--frames` (Python `h3_model(seconds=...|frames=...)`) to select native variable H3 duration along `17 * n + 5` from `124` to `345` frames (`5.17..14.38 s`, `37..102` video latents, `207..575` audio latents).
+
+| Entry point | `--no-audio` / `audio=False` | `--int8-offload` / `int8_offload=True` | `--seconds` / `--frames` | Notes |
+| --- | --- | --- | --- | --- |
+| `lsp run` | Supported (H3) | Supported (local H3) | Supported (H3, `124..345` frames) | Sets `audio=False` / `int8_offload=True` on `Runtime.local(...)` and resolves `h3_model(...)` |
+| `lsp replay` | Supported (H3) | Supported (local H3) | From `run.json` | Fails closed if `frames`, `audio`, `int8_offload` or `weights_source` differs from `run.json` |
+| `lsp plan` | Supported (H3) | Supported (local H3) | Supported (H3, `124..345` frames) | Validates flags before loading weights; rejects `--int8-offload` on `--backend runpod` |
+| `lsp submit` | Supported (H3) | Rejected | Supported (H3, `124..345` frames) | Forwards `audio=False` and resolved H3 duration to RunPod; INT8 offload is local-only |
+| `lsp registry run` | Supported (H3) | Supported (local H3) | From registered manifest | Applies the same local runtime flags to single capabilities and shot sequences |
+| `RunPod.submit` / `wait_verified` | `audio=False` | Unsupported | Via `h3_model(seconds=...\|frames=...)` in payload | Pass the same `audio=` flag and payload to both `submit` and `wait_verified` |
+| `scripts/colab.py` | Runtime option inside remote script | Enabled in `--mode model` | Runtime option inside remote script | Sets `LSP_H3_COMMUNITY_ONLY=1` and loads pinned community INT8 weights in `--mode model` |
+
+Passing `--no-audio`, `--int8-offload`, `--seconds`, or `--frames` on non-H3 models (`wan`, `qwen-image`) or requesting `--int8-offload` on RunPod fails validation before inference or remote submission.
 
 ## Invoke a hosted capability
 
@@ -54,7 +70,9 @@ print(job_id, flush=True)
 output = provider.wait_verified(job_id, payload, timeout=1800)
 ```
 
-Save the returned ID and original payload securely before polling. `wait_verified` checks this SDK worker's normalized request (including inputs, seed and step budget), capability digest, keyframe digests, media filename and SHA-256 of the decoded bytes. It returns the worker's `report` and base64-encoded `media` in the same dictionary as `wait`. Invalid results raise `ValueError`. The unsigned report establishes consistency only. This check does not decode the image or video format, attest to inference or establish charges.
+For MiniMax H3 generation jobs, native 32 kHz stereo audio decoding is enabled by default and duration defaults to `124` frames (`5.17 s`). Pass `audio=False` to both `provider.submit(..., audio=False)` and `provider.wait_verified(..., audio=False)` (or `--no-audio` to `lsp submit`) to mute the worker output explicitly, and use `h3_model(seconds=...|frames=...)` (or `--seconds` / `--frames` on `lsp submit`) for native variable durations (`17 * n + 5`, `124..345` frames = `5.17..14.38 s` at 24 fps, subject to the worker's 6,000,000-byte media cap). Local `--int8-offload` is not supported on the RunPod queue worker.
+
+Save the returned ID and original payload securely before polling. `wait_verified` checks this SDK worker's normalized request (including inputs, seed and step budget), capability digest, keyframe digests, audio mode, media filename and SHA-256 of the decoded bytes. It returns the worker's `report` and base64-encoded `media` in the same dictionary as `wait`. Invalid results raise `ValueError`. The unsigned report establishes consistency only. This check does not decode the image or video format, attest to inference or establish charges.
 
 For other queue handlers, `provider.wait(job_id)` returns the output dictionary without these SDK-specific checks. `provider.status(job_id)` and `provider.cancel(job_id)` return the provider's full response. Check for `CANCELLED` to confirm cancellation.
 
@@ -62,7 +80,7 @@ The [execution policy](https://docs.runpod.io/serverless/endpoints/send-requests
 
 ## Send an H3 keyframe
 
-Install the `images` extra on a client that sends local images. Use the Night Mail capability and its inputs in the example above. Pass `first_frame=Path("examples/night-mail/first.png")` to `provider.submit`, or pass `--first-frame` to `lsp submit`. An optional `last_frame` can specify the ending. Pass the same unchanged frame files as keyword arguments to `wait_verified` so it can recompute the RGB digests. The queue worker accepts these temporal keyframes only, with no separate semantic picture input. Local stills must be static PNG, JPEG or WebP files up to 12 MB and two megapixels each. Together the encoded RGB fields must fit in 9,000,000 bytes. The worker caps output media at 6,000,000 bytes before base64 encoding.
+Install the `images` extra on a client that sends local images. Use the Night Mail capability and its inputs in the example above. Pass `first_frame=Path("examples/night-mail/first.png")` to `provider.submit`, or pass `--first-frame` to `lsp submit`. An optional `last_frame` can specify the ending. Pass the same unchanged frame files (and matching `audio=` setting) as keyword arguments to `wait_verified` so it can recompute the RGB digests and validate the audio mode. The queue worker accepts these temporal keyframes only, with no separate semantic picture input or native Ref2VA references. Local stills must be static PNG, JPEG or WebP files up to 12 MB and two megapixels each. Together the encoded RGB fields must fit in 9,000,000 bytes. The worker caps output media at 6,000,000 bytes before base64 encoding.
 
 The queue does not accept local paths to source videos. Use the same [shot program](h3.md) in a Python process on a GPU host with access to the input files.
 
@@ -73,31 +91,27 @@ The queue does not accept local paths to source videos. Use the same [shot progr
 - A failed, cancelled or timed-out job raises `lsp_client.JobError`. Its `.job` contains the full status response and may include sensitive details. Unexpected response shapes raise `TypeError` or `ValueError`.
 - Other HTTP errors and transport failures propagate as `httpx.HTTPError`. Single status requests and all writes are attempted once. If a Runpod submission has an uncertain outcome, reconcile it with the provider before resubmitting to avoid duplicate work.
 
-## Google Colab
+## Google Colab (`scripts/colab.py`)
 
-On an existing authorized CUDA Colab runtime, use the same local Python API. Install the GPU dependencies in a separate environment to avoid changing the notebook's preinstalled PyTorch stack. An NVIDIA A100 with 40 GiB was used for the Wan smoke run. Keep model storage out of the source archive.
+Connect a CUDA GPU (H100, A100 or G4) in the Colab browser first, then attach from the CLI using [scripts/colab.py](../scripts/colab.py). The helper strictly attaches to an existing browser-allocated GPU—it never requests, replaces, or disconnects a runtime. If zero GPUs are active it exits without requesting one; if multiple GPUs are active it requires `--endpoint` to pick the existing session. Transport failures are masked so private Colab URLs or tokens are never printed.
 
-For example, from the SDK root with an existing named CLI session in `COLAB_SESSION`, use the following commands. The job consumes Colab compute units until the runtime is released.
+`scripts/colab.py` packages the SDK sources deterministically, verifies the transfer SHA-256 on the remote host, sets `LSP_H3_COMMUNITY_ONLY=1`, installs missing GPU/INT8 dependencies into `/content/lsp-sdk-8/deps`, and reuses loaded H3 components across calls in kernel globals (`_lsp_colab`, `lsp_runtime`, `lsp_vae`):
+
+- `--mode model` (default): loads the pinned community INT8 H3 pipeline with `int8_offload=True` and prepares `lsp_runtime` and `lsp_vae`.
+- `--mode vae`: loads only the pinned community FP32 H3 VAE into `lsp_vae` (for encoder/decoder-only edits or probes).
+- `--mode sync`: syncs the SDK archive only without loading model weights.
+
+Use `--run <script.py>` to execute a local Python file on the attached GPU. Pass repeatable `--extra <path>` options to sync sibling helper scripts or data files into the same remote script directory (`/content/lsp-sdk-8/scripts/<digest>/`) with `__file__` pointing to the remote entry script, so `Path(__file__).with_name(...)` resolves identically to local execution. Forward CLI arguments to the remote script's `sys.argv` after `--` (or with `--run-args`):
 
 ```sh
-work=$(mktemp -d)
-zip -q -X "$work/sdk.zip" LICENSE NOTICE pyproject.toml src/lsp/*.py src/lsp/whitebox.LICENSE src/lsp_client/*.py examples/*/*.json examples/*.py examples/night-mail/first.png
-colab upload -s "$COLAB_SESSION" "$work/sdk.zip" /content/sdk.zip
-colab exec -s "$COLAB_SESSION" --timeout 1800 <<'PY'
-import subprocess
-subprocess.run("""
-set -e
-cd /content
-mkdir lsp-run
-cd lsp-run
-unzip -q ../sdk.zip
-python -m venv .venv
-.venv/bin/python -m pip install '.[gpu]'
-.venv/bin/lsp run examples/wan --inputs examples/wan/inputs.json --max-steps 30 --output video
-""", shell=True, check=True)
-PY
-colab download -s "$COLAB_SESSION" /content/lsp-run/video/video.mp4 "$work/video.mp4"
-colab download -s "$COLAB_SESSION" /content/lsp-run/video/run.json "$work/run.json"
+# Sync the SDK and load community INT8 H3 into the existing browser-assigned GPU
+python scripts/colab.py --mode model
+
+# Run a local script alongside a sibling helper and pass CLI arguments
+python scripts/colab.py --mode vae \
+  --run path/to/check_modules.py \
+  --extra path/to/probe_memory.py \
+  -- --source /content/clip.mp4 --box 0.1 0.2 0.3 0.4 --output /content/out
 ```
 
-The example uses a fresh directory and leaves the existing session under your control. Copy your run directory to persistent storage before the session expires. No cloud credentials are needed inside the SDK.
+Use `colab download -s <session> <remote_path> <local_path>` to copy rendered artifacts (`video.mp4`, `run.json`, `sequence.mp4`) back to local storage before the session expires. The job consumes Colab compute units until you release the runtime. No cloud credentials are stored inside the SDK.

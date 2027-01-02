@@ -3,8 +3,11 @@ import json
 import tempfile
 from pathlib import Path
 
-from .keyframes import decode, parse_request
+from .community import community_only
+from .contracts import is_h3
+from .keyframes import decode, parse_audio, parse_request
 from .runtime import Runtime
+from .support import capabilities, preflight
 
 
 def handler(job):
@@ -12,14 +15,33 @@ def handler(job):
         raise TypeError("expected a request object")
     payload = job["input"].copy()
     frames = payload.pop("keyframes", {})
-    req = parse_request(payload, with_frames=bool(frames))
-    images = decode(req, frames)
+    audio = parse_audio(payload)
+    payload.pop("audio", None)
+    req = parse_request(payload, with_frames=bool(frames), audio=audio)
+    images = decode(req, frames, audio=audio)
     spec = req.capability.model
+    if is_h3(spec) and community_only():
+        raise ValueError(
+            "RunPod worker does not support LSP_H3_COMMUNITY_ONLY community INT8 offload"
+        )
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "output"
-        result = Runtime.local(spec.id, spec.revision, **images).execute(req)
+        options = dict(images)
+        if audio is not None:
+            options["audio"] = audio
+        result = Runtime.local(spec.id, spec.revision, **options).execute(req)
+        result.metrics["execution_plan"] = preflight(
+            req,
+            backend="runpod",
+            first_frame="first_frame" in images,
+            last_frame="last_frame" in images,
+            audio=audio,
+        )
         media = result.save(out)
-        if media.stat().st_size > 6_000_000:
+        if (
+            media.stat().st_size
+            > capabilities(spec, backend="runpod")["max_output_bytes"]
+        ):
             raise ValueError("media exceeds inline limit")
         return {
             "report": json.loads((out / "run.json").read_text()),

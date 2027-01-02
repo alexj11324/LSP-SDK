@@ -6,7 +6,7 @@ from contextlib import contextmanager
 import torch
 from pydantic import Field
 
-from .contracts import Contract
+from .contracts import H3_MAX_FRAMES, Contract, is_valid_h3_frames
 from .regions import _cover, _windows
 
 
@@ -15,7 +15,7 @@ class _Region(Contract):
     mask: object
     strength: float = Field(ge=2**-126, le=1)
     bias: float = Field(ge=2**-126, le=255 * 2**120)
-    frames: tuple[int, int]
+    frames: tuple[int, int] | None = None
 
 
 class Appearance:
@@ -49,11 +49,12 @@ class Appearance:
             mask=mask,
             strength=strength,
             bias=bias,
-            frames=(0, 124) if frames is None else frames,
+            frames=frames,
         )
-        first, stop = region.frames
-        if not 0 <= first < stop <= 124:
-            raise ValueError("invalid region frame interval")
+        if region.frames is not None:
+            first, stop = region.frames
+            if not 0 <= first < stop <= H3_MAX_FRAMES:
+                raise ValueError("invalid region frame interval")
         left = self.prompt.find(phrase)
         if left < 0 or self.prompt.find(phrase, left + 1) >= 0:
             raise ValueError("phrase must occur exactly once in the prompt")
@@ -76,8 +77,16 @@ class Appearance:
         if not self._regions:
             raise ValueError("appearance requires at least one region")
         n, h, w = shape
-        if n != 124 or min(h, w) < 32 or h % 32 or w % 32 or h * w > 1344 * 768:
-            raise ValueError("expected 124 H3 frames on a 32-pixel patch grid")
+        if (
+            not is_valid_h3_frames(n)
+            or min(h, w) < 32
+            or h % 32
+            or w % 32
+            or h * w > 1344 * 768
+        ):
+            raise ValueError(
+                "expected a valid H3 frame count (124..345, 17*n+5) on a 32-pixel patch grid"
+            )
 
         def field(value):
             data = resolve(value, shape) if resolve is not None else value
@@ -88,15 +97,19 @@ class Appearance:
 
         windows = _windows(n)
         owner = torch.zeros((len(windows), h // 32, w // 32), dtype=torch.long)
+        resolved_frames = []
         for i, region in enumerate(self._regions, 1):
-            first, stop = region.frames
+            first, stop = (0, n) if region.frames is None else region.frames
+            if not 0 <= first < stop <= n:
+                raise ValueError("invalid region frame interval")
+            resolved_frames.append((first, stop))
             if region.mask is None:
                 for j, span in enumerate(windows):
                     if span.start < stop and span.stop > first:
                         owner[j] = i
             else:
                 mask = field(region.mask)
-                if region.frames != (0, n):
+                if (first, stop) != (0, n):
                     mask = mask.clone()
                     mask[:first] = mask[stop:] = False
                 owner[_cover(mask) > 0] = i
@@ -112,16 +125,21 @@ class Appearance:
             [0.0] + [r.strength for r in self._regions], dtype=torch.float32
         )
         release = strengths[owner].repeat_interleave(2, 1).repeat_interleave(2, 2)
-        return _Plan(self, targets, release)
+        return _Plan(self, targets, release, frames=n, resolved_frames=resolved_frames)
 
 
 class _Plan:
-    def __init__(self, program, targets, release):
+    def __init__(self, program, targets, release, *, frames=124, resolved_frames=None):
         self.prompt, self.steps = program.prompt, program.steps
         self.layers, self.start, self.stop = program.layers, program.start, program.stop
         self.release, self._targets = release, targets
+        self._frames = frames
+        spans = resolved_frames or [
+            (0, frames) if r.frames is None else r.frames for r in program._regions
+        ]
         self._regions = [
-            r.model_dump(mode="json", exclude={"mask"}) for r in program._regions
+            {**r.model_dump(mode="json", exclude={"mask"}), "frames": list(span)}
+            for r, span in zip(program._regions, spans, strict=True)
         ]
         self._events = []
         self._observed = {}
@@ -160,7 +178,9 @@ class _Plan:
                     "patch_mask_sha256": hashlib.sha256(mask.numpy()).hexdigest(),
                     "windows": [
                         {"frames": [span.start, span.stop], "patches": count}
-                        for span, count in zip(_windows(124), mask.sum((1, 2)).tolist())
+                        for span, count in zip(
+                            _windows(self._frames), mask.sum((1, 2)).tolist()
+                        )
                         if count
                     ],
                 }

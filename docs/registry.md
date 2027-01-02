@@ -21,10 +21,12 @@ lsp registry run move-object 0.1.0 --directory ./library --sha256 "$digest" \
 
 Export accepts a capability directory, a manifest or an existing `.lsp` package.
 Load prints the checked declaration. Run uses the same local runtime, model
-requirements and input contracts as `lsp run`. Pass keyframes where supported.
-For a Python caller, use `Registry.load(name, version, expected_digest=digest)`
-to inspect a declaration. Supply a configured `runtime=` to `Registry.run` for
-keyframes or an existing adapter.
+requirements and input contracts as `lsp run`, including `--no-audio` and
+`--int8-offload` for MiniMax H3. Pass keyframes, `--picture` or `--reference`
+where supported. For a Python caller, use
+`Registry.load(name, version, expected_digest=digest)` to inspect a declaration.
+Supply a configured `runtime=` to `Registry.run` for keyframes, audio/offload
+options or an existing adapter.
 
 ## Chain source edits
 
@@ -72,13 +74,25 @@ and the caller's total budget before executing any step. Zero-step edits still
 use compute. Tracking quality and source-dependent checks belong to the runtime.
 
 Each step uses the same seed. Intermediate results are captured and saved in
-a temporary directory. The next step reads the preceding 124-frame shot and
-its sample. For continuation, this passes the new shot alone. The runtime may
-use latents from before local RGB corrections. Only the final result survives,
-with its sample when requested. The saved `run.json` records the sequence,
-inputs, source hashes and budget under `shot_sequence` alongside the final
-step's normal report. Rerun the sequence with the original source and pinned
-digest. Single-step `lsp replay` cannot reconstruct temporary intermediates.
+a temporary directory on model-internal latents (legacy captures with
+`sample_stage` or `rgb_seam_width` are rejected). Each subsequent step reads
+the preceding 124-frame segment and its sample while preserving any accumulated
+earlier prefix from prior continuations. For example, chaining two 124-frame
+`continue` steps with 22-frame overlaps yields a complete 328-frame
+`sequence.mp4` (`124 + 102 + 102` frames) with synchronized audio joined on the
+same frame clock (`join_audio`), without dropping the first segment or
+duplicating overlap frames. A subsequent single-segment edit (such as `reframe`,
+`move-object` or `change-setting`) after a continuation likewise preserves the
+earlier accumulated prefix and synced soundtrack in `sequence.mp4`. If a
+subsequent cut would undercut the incoming overlap (`cut < incoming_overlap`),
+sequence assembly fails closed instead of silently truncating the prefix.
+
+Only the final result survives, with its sample (and `audio_latents.safetensors`
+when audio capture is active) when requested. The saved `run.json` records the
+sequence, inputs, source hashes and budget under `shot_sequence` alongside the
+final step's normal report. Rerun the sequence with the original source and
+pinned digest. Single-step `lsp replay` cannot reconstruct temporary
+intermediates.
 
 ## Pin a trusted local Python composition
 

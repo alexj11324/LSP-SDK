@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field
 
-from .contracts import Contract, Unit
+from .contracts import H3_MAX_FRAMES, Contract, Unit
 from .motion import _fps, _point, _scalar, collision
 
 _XY = tuple[float, float]
@@ -157,8 +157,8 @@ def plan_dynamics(bodies, *, size, frames, fps=24, restitution=1.0) -> DynamicsP
     restitution = _scalar.validate_python(restitution)
     if not 0 <= restitution <= 1:
         raise ValueError("restitution must be between 0 and 1")
-    if type(frames) is not int or not 2 <= frames <= 124:
-        raise ValueError("a path requires 2 to 124 frames")
+    if type(frames) is not int or not 2 <= frames <= H3_MAX_FRAMES:
+        raise ValueError(f"a path requires 2 to {H3_MAX_FRAMES} frames")
     radii = np.array([b.radius for b in bodies.values()])
     if min(size) <= 2 * max(radii):
         raise ValueError("each diameter must be smaller than both dimensions")

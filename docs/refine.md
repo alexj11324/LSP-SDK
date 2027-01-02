@@ -93,3 +93,52 @@ forward and checkpointed backward pass plus a final score pass for the run.
 Small pixel masks still require full spatial decodes. Native-resolution
 activation memory can be substantial. The offline score comparison uses a
 reduced, randomly initialized H3 and does not establish a GPU memory budget.
+
+## Multi-stage Adam decoder optimization
+
+Use `refine_stages` with `RefineStage` when a localized refinement needs
+multiple chained passes with different loss terms, learning rates, and masks
+(for example, separating a paint boundary first, then refining fine brush
+bristles). The VAE must already be frozen and in evaluation mode before calling
+`refine_stages`.
+
+```python
+from lsp.refine import RefineStage, refine_stages
+
+stages = [
+    RefineStage(
+        name="paint-boundary",
+        steps=16,
+        lr=0.03,
+        max_delta=0.06,
+        mask=boundary_mask,
+        weights={"color": 1.0, "edge": 0.5, "delta_l2": 0.01},
+    ),
+    RefineStage(
+        name="brush-bristles",
+        steps=16,
+        lr=0.02,
+        max_delta=0.04,
+        mask=bristle_mask,
+        weights={"detail": 1.0, "edge": 1.0, "motion": 0.5},
+    ),
+]
+refined, report = refine_stages(vae, sample, reference_frames, stages, protect=locked)
+```
+
+Composable differentiable loss primitives operate on `(1, 3, T, H, W)` RGB
+tensors in `[0, 1]`:
+
+- `detail_loss(decoded, reference, mask=None)`: masked per-pixel reconstruction MSE.
+- `motion_loss(decoded, reference, mask=None)`: masked frame-to-frame difference MSE.
+- `edge_loss(decoded, reference, mask=None)`: masked horizontal and vertical gradient MSE.
+- `color_loss(decoded, reference, mask=None)`: masked opponent chrominance and channel-mean MSE.
+
+Each `RefineStage` runs up to 64 Adam steps inside `torch.inference_mode(False)`
+and `torch.enable_grad()` through the frozen checkpointed decoder, clamps deltas
+to `[-max_delta, max_delta]`, zeroes gradients and updates outside `editable`
+and inside `protect`, tracks `best_delta` / `best_loss` (`keep_best`), and
+applies a stage only on strict improvement. Optional `loss_fn(decoded,
+reference, mask)` adds a custom differentiable scalar objective. The returned
+report records per-stage `loss_curve`, `before_loss`, `after_loss`, `best_step`,
+`changed_cells`, `max_abs_delta`, and `applied` flags.

@@ -1,4 +1,4 @@
-"""Transform tracked foreground features in a fixed-camera H3 shot."""
+"""Transform tracked foreground features over static or aligned H3 backgrounds."""
 
 from collections.abc import Sequence
 from functools import partial
@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from .camera import _fill, subject_mask
+from .contracts import H3_MAX_FRAMES
 from .motion import track_centroids
 from .ops import center, checked
 from .transport import _translate
@@ -179,6 +180,7 @@ def object_transport(
     background,
     *,
     protected=None,
+    destination_protected=None,
     margin=0,
     angles=None,
     scales=None,
@@ -191,21 +193,31 @@ def object_transport(
     frames, height, width = mask.shape
     if type(margin) is not int or not 0 <= margin < min(height, width):
         raise ValueError("expected a nonnegative feature margin smaller than the frame")
-    if not 2 <= frames <= 124:
-        raise ValueError("expected 2 to 124 frames")
+    if not 2 <= frames <= H3_MAX_FRAMES:
+        raise ValueError(f"expected 2 to {H3_MAX_FRAMES} frames")
     angle, scale, posed = _poses(frames, angles, scales, mode, warp, framing)
     locked = _support(protected) if protected is not None else None
     if locked is not None:
         if locked.shape != mask.shape:
             raise ValueError("expected aligned protection and subject tracks")
         mask &= ~locked
-    reliable, taps = background
-    if (
-        reliable.shape != (1, height, width)
-        or reliable.dtype != torch.bool
-        or len(taps) != 3
-    ):
-        raise ValueError("expected H3 background reliability and three temporal taps")
+    destination_lock = locked
+    if destination_protected is not None:
+        if mode != "copy":
+            raise ValueError("a separate destination mask requires a projected canvas")
+        destination_lock = _support(destination_protected)
+        if destination_lock.shape != mask.shape:
+            raise ValueError("expected aligned destination protection")
+    if not callable(background):
+        valid, taps = background
+        if (
+            valid.shape != (1, height, width)
+            or valid.dtype != torch.bool
+            or len(taps) != 3
+        ):
+            raise ValueError(
+                "expected H3 background reliability and three temporal taps"
+            )
 
     source_path = tuple(
         (i / (frames - 1), x, y) for i, (x, y) in enumerate(track_centroids(mask))
@@ -236,8 +248,8 @@ def object_transport(
             )
         if strict and posed.any() and not (target.amax((1, 2)) > 0).all():
             raise ValueError("transform leaves no visible subject")
-        if locked is not None:
-            target.masked_fill_(locked, 0)
+        if destination_lock is not None:
+            target.masked_fill_(destination_lock, 0)
             if strict and not target.amax((1, 2)).all():
                 raise ValueError("protected region hides the target")
 
@@ -248,13 +260,7 @@ def object_transport(
             checked(features, canvas)
         batch, channels, count, h, w = features.shape
         span = slice(offset, offset + count)
-        tap = taps[delay]
-        if (
-            batch != 1
-            or offset < 0
-            or mask[span].shape != (count, h, w)
-            or tap.shape != (1, channels, h, w)
-        ):
+        if batch != 1 or offset < 0 or mask[span].shape != (count, h, w):
             raise ValueError("expected a matching H3 stem chunk and background tap")
         active = moving[span]
         if canvas is None and not active.any():
@@ -269,11 +275,23 @@ def object_transport(
             erase = F.max_pool2d(origin.float(), 2 * margin + 1, 1, margin).bool()
             paste = F.max_pool2d(alpha, 2 * margin + 1, 1, margin).bool()
             if locked is not None:
-                lock = locked[span, None].to(device)
-                erase &= ~lock
-                paste &= ~lock
+                erase &= ~locked[span, None].to(device)
+            if destination_lock is not None:
+                paste &= ~destination_lock[span, None].to(device)
         plate = base
         if mode != "copy" or margin:
+            if callable(background):
+                reliable, tap = background(delay, offset, count)
+                rows = count
+            else:
+                reliable, tap, rows = valid[None], taps[delay], 1
+            if (
+                reliable.shape != (rows, 1, h, w)
+                or reliable.dtype != torch.bool
+                or tap.shape != (rows, channels, h, w)
+                or not tap.is_floating_point()
+            ):
+                raise ValueError("expected an aligned H3 background tap")
             recover = erase & reliable.to(device)
             plate = torch.where(recover, tap.to(device), base)
             if (erase & ~recover).any():
@@ -364,25 +382,3 @@ def motion_release(support, target, protected, start, frame_count, strength):
     if protected is not None:
         editable &= ~cells(_support(protected))
     return editable.float() * strength
-
-
-def keep_surroundings(frames, edited, support, protected, start, *, radius):
-    """Limit decoder drift to the moving edit and feather only outside its silhouette."""
-    from PIL import Image
-    from PIL.ImageFilter import BoxBlur, MaxFilter
-
-    if len(edited) != len(frames):
-        raise ValueError("decoded frame count changed")
-    output = list(frames)
-    for j, changed in enumerate(support):
-        if not changed.any():
-            continue
-        i = start + j
-        mask = Image.fromarray(changed.numpy()).convert("L")
-        # Don't blend the old antialiased outline back into the recovered background.
-        solid = mask.filter(MaxFilter(5))
-        alpha = Image.composite(solid, solid.filter(BoxBlur(radius)), solid)
-        if protected is not None:
-            alpha.paste(0, mask=Image.fromarray(protected[j] >= 0.5))
-        output[i] = Image.composite(edited[i], frames[i], alpha)
-    return output

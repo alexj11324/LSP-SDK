@@ -43,6 +43,28 @@ class LocalFeedbackTests(unittest.TestCase):
         self.mask = torch.zeros(124, 256, 384, dtype=torch.bool)
         self.target = np.zeros((*self.mask.shape, 3), dtype=np.uint8)
 
+    def test_public_scene_updates_only_latents_and_returns_the_direct_decode(self):
+        import lsp
+
+        self.mask[52:55, 60:87, 110:130] = True
+        self.target[..., 0] = 191
+        scene = lsp.analyze(self.target, device="cpu")
+        self.vae.disable_tiling()
+        result = scene.render(vae=self.vae, feedback=self.mask)
+        evidence = result.metrics["feedback"]
+        self.assertGreater(evidence["iterations"], 0)
+        self.assertLess(evidence["after_mse"], evidence["before_mse"])
+        self.assertGreater(evidence["max_abs_delta"], 0)
+        self.assertEqual(
+            result.metrics["encoder"]["weights_before"],
+            result.metrics["encoder"]["weights_after"],
+        )
+        np.testing.assert_array_equal(
+            np.asarray(result.frames), np.asarray(decode(self.vae, result.sample))
+        )
+        self.assertTrue((self.target[..., 0] == 191).all())
+        self.assertFalse(self.target[..., 1:].any())
+
     def test_middle_overlap_and_disjoint_windows_match_full_decode(self):
         self.mask[51:53, 34:57, 120:156] = True
         self.mask[70, 20:40, 100:127] = True

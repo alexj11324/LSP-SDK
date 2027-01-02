@@ -9,6 +9,7 @@ from lsp.viewguide import View, project_views
 class ViewGuideTests(unittest.TestCase):
     def setUp(self):
         self.camera = Camera.from_fov((8, 4), 90)
+        self.indices = np.arange(32).reshape(4, 8)
         self.rgb = np.arange(4 * 8 * 3, dtype=np.uint8).reshape(4, 8, 3)
 
     def test_mask_and_black_are_distinct_with_or_without_depth(self):
@@ -21,10 +22,10 @@ class ViewGuideTests(unittest.TestCase):
             out = project_views([view], self.camera)
             np.testing.assert_array_equal(out.known, mask)
             np.testing.assert_array_equal(out.source, np.where(mask, 0, -1))
-            np.testing.assert_array_equal(out.image[mask], self.rgb[mask])
-            self.assertFalse(out.image[~mask].any())
+            np.testing.assert_array_equal(out.index[mask], self.indices[mask])
+            self.assertTrue((out.index[~mask] == -1).all())
             self.assertTrue(np.isnan(out.depth[~mask]).all())
-            self.assertEqual(out.image.dtype, np.uint8)
+            self.assertFalse(hasattr(out, "image"))
             self.assertEqual(out.known.dtype, np.bool_)
             if z is None:
                 self.assertTrue(np.isnan(out.depth).all())
@@ -40,12 +41,12 @@ class ViewGuideTests(unittest.TestCase):
         expected = np.ones((4, 8), bool)
         expected[:, [3, 7]] = False
         np.testing.assert_array_equal(out.known, expected)
-        np.testing.assert_array_equal(out.image[:, 2], self.rgb[:, 4])
-        np.testing.assert_array_equal(out.image[:, 4], self.rgb[:, 5])
+        np.testing.assert_array_equal(out.index[:, 2], self.indices[:, 4])
+        np.testing.assert_array_equal(out.index[:, 4], self.indices[:, 5])
         self.assertTrue((out.depth[:, 2] == 1).all())
         self.assertTrue(np.isnan(out.depth[~expected]).all())
 
-    def test_z_buffer_uses_target_axial_depth_and_rgb_only_fills_holes(self):
+    def test_z_buffer_uses_target_axial_depth_and_rotation_only_fills_holes(self):
         target = self.camera.translate((0, 0, 1))
         mask = np.zeros((4, 8), bool)
         mask[1, 3] = True
@@ -57,7 +58,7 @@ class ViewGuideTests(unittest.TestCase):
             out = project_views(refs, target)
             self.assertEqual(out.source[1, 3], refs.index(close))
             self.assertEqual(out.depth[1, 3], 2)
-            np.testing.assert_array_equal(out.image[1, 3], self.rgb[1, 3])
+            np.testing.assert_array_equal(out.index[1, 3], self.indices[1, 3])
             self.assertEqual(out.source[0, 0], refs.index(fill))
             self.assertTrue(np.isnan(out.depth[0, 0]))
             self.assertTrue(out.known.all())
@@ -71,7 +72,7 @@ class ViewGuideTests(unittest.TestCase):
         self.assertTrue((out.source[:, :4] == 0).all())
         self.assertTrue((out.source[:, 4:] == 1).all())
         reverse = project_views([right, left], target)
-        np.testing.assert_array_equal(out.image, reverse.image)
+        np.testing.assert_array_equal(out.index, reverse.index)
         self.assertFalse(project_views([left], target).known[:, -1].any())
         back = self.camera.turn(yaw=180)
         for z in (None, np.ones((4, 8))):
@@ -86,15 +87,21 @@ class ViewGuideTests(unittest.TestCase):
         out = project_views([a, b], large)
         self.assertEqual(out.known.sum(), 32)
         self.assertTrue((out.source[out.known] == 0).all())
-        np.testing.assert_array_equal(out.image[1::3, 1::3], self.rgb)
+        np.testing.assert_array_equal(out.index[1::3, 1::3], self.indices)
         self.assertFalse(out.known[:, 0].any())
 
     def test_different_resolution_and_chunk_boundary(self):
         target = Camera.from_fov((512, 256), 90)
         out = project_views([View(self.rgb, self.camera)], target)
-        np.testing.assert_array_equal(out.image, self.rgb.repeat(64, 0).repeat(64, 1))
-        view = View(out.image, target, depth=np.ones((256, 512)))
-        np.testing.assert_array_equal(project_views([view], target).image, out.image)
+        np.testing.assert_array_equal(
+            out.index, self.indices.repeat(64, 0).repeat(64, 1)
+        )
+        view = View(
+            np.zeros((256, 512, 3), np.uint8), target, depth=np.ones((256, 512))
+        )
+        np.testing.assert_array_equal(
+            project_views([view], target).index, np.arange(512 * 256).reshape(256, 512)
+        )
 
     def test_rejects_unmeasured_translation_and_invalid_observations(self):
         for kwargs in (

@@ -144,4 +144,4 @@ class MotionGoalTests(unittest.TestCase):
             goal.require_path([(0, -1e4, 0.2), (1, 1e4, 0.2)], frames=3, size=SIZE)
         target = PathTarget(frame=0, xy=(0.0, 0.0), tolerance_px=1)
         with self.assertRaises(ValueError):
-            MotionGoal(targets=(target,) * 125)
+            MotionGoal(targets=(target,) * 346)

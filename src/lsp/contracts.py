@@ -1,9 +1,98 @@
 import hashlib
-import json
+import math
 from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .goals import MotionGoal
+
+H3_FPS = 24
+H3_MIN_FRAMES = 124
+H3_MAX_FRAMES = 345
+H3_MIN_VIDEO_LATENTS = 37
+H3_MAX_VIDEO_LATENTS = 102
+H3_MIN_SECONDS = 5.0
+H3_MAX_SECONDS = 15.0
+
+
+def is_valid_h3_frames(frames: int) -> bool:
+    """Return True iff ``frames`` is a native MiniMax-H3 count ``17*n + 5`` in ``[124, 345]``."""
+    return (
+        type(frames) is int
+        and H3_MIN_FRAMES <= frames <= H3_MAX_FRAMES
+        and (frames - 5) % 17 == 0
+    )
+
+
+def h3_frames(
+    seconds: float | None = None,
+    *,
+    frames: int | None = None,
+    exact: bool = False,
+) -> int:
+    """Resolve a native MiniMax-H3 frame count (``17*n + 5`` in ``[124, 345]`` at 24 fps)."""
+    if type(exact) is not bool:
+        raise TypeError("exact must be a boolean")
+    if seconds is not None and frames is not None:
+        raise ValueError("specify either seconds or frames, not both")
+    if seconds is None and frames is None:
+        return H3_MIN_FRAMES
+    if frames is not None:
+        if type(frames) is not int:
+            raise ValueError("frames must be an integer")
+        if exact:
+            if not is_valid_h3_frames(frames):
+                raise ValueError(
+                    f"MiniMax H3 frames must be 17*n + 5 in "
+                    f"[{H3_MIN_FRAMES}, {H3_MAX_FRAMES}], got {frames}"
+                )
+            return frames
+        if frames < 120:
+            raise ValueError(
+                f"MiniMax H3 requires at least 120 frames (5.0s at 24 fps), got {frames}"
+            )
+        snapped = frames + (5 - frames) % 17
+        if not is_valid_h3_frames(snapped):
+            raise ValueError(
+                f"MiniMax H3 frames {frames} snap up to {snapped}, exceeding "
+                f"the maximum {H3_MAX_FRAMES} frames (14.375s at 24 fps)"
+            )
+        return snapped
+    if exact:
+        raise ValueError("exact=True requires explicit frames, not seconds")
+    if (
+        type(seconds) not in (int, float)
+        or not math.isfinite(seconds)
+        or not H3_MIN_SECONDS <= seconds <= H3_MAX_SECONDS
+    ):
+        raise ValueError(
+            f"MiniMax H3 duration must be between {H3_MIN_SECONDS} and "
+            f"{H3_MAX_SECONDS} seconds, got {seconds!r}"
+        )
+    target = round(seconds * H3_FPS)
+    snapped = target + (5 - target) % 17
+    return min(snapped, H3_MAX_FRAMES)
+
+
+def h3_video_latents(frames: int) -> int:
+    """Return MiniMax-H3 video latent frame count ``5*n + 2`` for ``17*n + 5`` frames."""
+    if not is_valid_h3_frames(frames):
+        raise ValueError(
+            f"MiniMax H3 frames must be 17*n + 5 in "
+            f"[{H3_MIN_FRAMES}, {H3_MAX_FRAMES}], got {frames!r}"
+        )
+    return ((frames - 5) // 17) * 5 + 2
+
+
+def h3_audio_latents(frames: int) -> int:
+    """Return MiniMax-H3 40 Hz audio latent frame count for ``frames`` at 24 fps."""
+    if not is_valid_h3_frames(frames):
+        raise ValueError(
+            f"MiniMax H3 frames must be 17*n + 5 in "
+            f"[{H3_MIN_FRAMES}, {H3_MAX_FRAMES}], got {frames!r}"
+        )
+    return round(frames / H3_FPS * 40)
 
 
 class Contract(BaseModel):
@@ -31,7 +120,7 @@ class Model(Contract):
             raise ValueError("unsupported model resolution")
         if self.scheduler == "MiniMaxH3Scheduler":
             width, height = size
-            return (1, 24, 37, height // 16, width // 16)
+            return (1, 24, h3_video_latents(self.frames), height // 16, width // 16)
         return (1, 64, 1, 16, 24) if self.frames == 1 else (1, 16, 5, 32, 48)
 
 
@@ -62,8 +151,40 @@ MODELS = {
         scheduler="UniPCMultistepScheduler",
     ),
 }
+
+
+def is_h3(model: object) -> bool:
+    """Return True iff ``model`` matches the pinned MiniMax-H3 contract with valid duration."""
+    if not isinstance(model, Model):
+        return False
+    base = MODELS["minimax-h3"]
+    return (
+        model.id == base.id
+        and model.revision == base.revision
+        and model.adapter == base.adapter
+        and model.layout == base.layout
+        and model.scheduler == base.scheduler
+        and model.license == base.license
+        and model.hook == base.hook
+        and is_valid_h3_frames(model.frames)
+    )
+
+
+def h3_model(
+    *,
+    frames: int | None = None,
+    seconds: float | None = None,
+    exact: bool = False,
+) -> Model:
+    """Return a pinned MiniMax-H3 ``Model`` contract for the requested duration."""
+    return MODELS["minimax-h3"].model_copy(
+        update={"frames": h3_frames(seconds, frames=frames, exact=exact)}
+    )
+
+
 Unit = Annotated[float, Field(ge=0, le=1)]
-Track = tuple[Annotated[int, Field(ge=0, lt=124)], Unit, Unit, Unit, Unit]
+Coordinate = Annotated[float, Field(ge=-1e4, le=1e4)]
+Track = tuple[Annotated[int, Field(ge=0, lt=H3_MAX_FRAMES)], Unit, Unit, Unit, Unit]
 
 
 class RigidLayer(Contract):
@@ -84,7 +205,18 @@ class EditRegion(Contract):
 class Inputs(Contract):
     prompt: str = Field(min_length=1, max_length=1000, pattern=r"\S")
     target_region: tuple[Unit, Unit, Unit, Unit]
-    path: tuple[tuple[Unit, Unit, Unit], ...] = Field(default=(), max_length=124)
+    path: tuple[tuple[Unit, Coordinate, Coordinate], ...] = Field(
+        default=(), max_length=H3_MAX_FRAMES
+    )
+    framing: Literal["strict", "clip"] = "strict"
+    goal: MotionGoal | None = None
+    camera_offsets: tuple[tuple[Coordinate, Coordinate], ...] = Field(
+        default=(), max_length=H3_MAX_FRAMES
+    )
+    angles: tuple[float, ...] = Field(default=(), max_length=H3_MAX_FRAMES)
+    scales: tuple[Annotated[float, Field(gt=0)], ...] = Field(
+        default=(), max_length=H3_MAX_FRAMES
+    )
     resolution: Literal["384x256", "1344x768"] = "384x256"
     protect: tuple[Track, ...] = Field(default=(), max_length=8)
     rigid_layers: tuple[RigidLayer, ...] = Field(default=(), max_length=4)
@@ -117,6 +249,10 @@ class Inputs(Contract):
             or any(a[0] >= b[0] for a, b in zip(self.path, self.path[1:]))
         ):
             raise ValueError("path must increase strictly from time 0 to 1")
+        if self.framing == "strict" and any(
+            not (0 <= u <= 1 and 0 <= v <= 1) for _, u, v in self.path
+        ):
+            raise ValueError("offscreen object centers require clip framing")
         return self
 
 
@@ -128,8 +264,8 @@ class Program(Contract):
 
 
 class Transition(Contract):
-    frame: int = Field(ge=0, lt=123)
-    ramp: int = Field(ge=1, le=123)
+    frame: int = Field(ge=0, lt=H3_MAX_FRAMES - 1)
+    ramp: int = Field(ge=1, le=H3_MAX_FRAMES - 1)
     before: Unit = 0
 
 
@@ -138,12 +274,13 @@ class ShotProgram(Contract):
 
     op: Literal["reframe", "reframe-fast", "change-setting", "continue", "move-object"]
     motion_frames: tuple[int, int] | None = None
+    mode: Literal["move", "copy", "remove"] | None = None
     change: Transition | None = None
     repair: float | None = Field(default=None, gt=0, le=1)
     refine_return: Literal[True] | None = None
     clean: Literal[True] | None = None
     overlap: Literal[5, 22, 39, 56, 73, 90] | None = None
-    after_frames: int | None = Field(default=None, ge=5, le=124)
+    after_frames: int | None = Field(default=None, ge=5, le=H3_MAX_FRAMES)
 
     @property
     def context_slices(self):
@@ -153,7 +290,9 @@ class ShotProgram(Contract):
     @model_validator(mode="after")
     def timing(self):
         if self.op == "continue":
-            if self.overlap is None or self.overlap > (self.after_frames or 124):
+            if self.overlap is None or self.overlap > (
+                self.after_frames or H3_MAX_FRAMES
+            ):
                 raise ValueError("continuation requires an overlap inside the source")
         elif self.overlap is not None or self.after_frames is not None:
             raise ValueError("overlap and after_frames require continuation")
@@ -167,14 +306,17 @@ class ShotProgram(Contract):
             raise ValueError("repair requires reframe or move-object")
         if self.refine_return and self.op != "reframe":
             raise ValueError("return refinement requires reframe")
+        if self.mode is not None and self.op != "move-object":
+            raise ValueError("object mode requires move-object")
         if self.motion_frames is not None:
             start, stop = self.motion_frames
-            if self.op != "move-object" or not 0 <= start < stop - 1 < 124:
+            if self.op != "move-object" or not 0 <= start < stop - 1 < H3_MAX_FRAMES:
                 raise ValueError(
                     "move-object needs at least two frames in [start, stop)"
                 )
         if self.change is not None and (
-            self.op != "change-setting" or self.change.frame + self.change.ramp > 123
+            self.op != "change-setting"
+            or self.change.frame + self.change.ramp > H3_MAX_FRAMES - 1
         ):
             raise ValueError("expected a setting transition within this clip")
         return self
@@ -201,7 +343,7 @@ class AttentionSelection(Contract):
 
 class H3Attention(AttentionSelection):
     require_first_frame: bool = False
-    history: int | None = Field(default=None, ge=1, le=36)
+    history: int | None = Field(default=None, ge=1, le=H3_MAX_VIDEO_LATENTS - 1)
 
 
 class TextCue(AttentionSelection):
@@ -210,7 +352,7 @@ class TextCue(AttentionSelection):
 
     @model_validator(mode="after")
     def interval(self):
-        if not 0 <= self.frames[0] < self.frames[1] <= 124:
+        if not 0 <= self.frames[0] < self.frames[1] <= H3_MAX_FRAMES:
             raise ValueError("invalid cue frame interval")
         return self
 
@@ -229,10 +371,11 @@ class Capability(Contract):
 
     @model_validator(mode="after")
     def compatible(self):
-        if self.model not in MODELS.values():
+        h3 = is_h3(self.model)
+        if self.model not in MODELS.values() and not h3:
             raise ValueError("unsupported model, revision, license or adapter")
         if isinstance(self.program, ShotProgram):
-            if self.model != MODELS["minimax-h3"] or (
+            if not h3 or (
                 self.attention is not None
                 and (
                     self.program.op != "continue" or self.attention.require_first_frame
@@ -241,6 +384,26 @@ class Capability(Contract):
                 raise ValueError(
                     "shot programs require an H3 source without keyframe attention"
                 )
+            if (
+                self.program.after_frames is not None
+                and self.program.after_frames > self.model.frames
+            ):
+                raise ValueError("after_frames exceeds model frame count")
+            if self.program.op == "continue" and self.program.overlap > (
+                self.program.after_frames or self.model.frames
+            ):
+                raise ValueError("continuation requires an overlap inside the source")
+            if (
+                self.program.motion_frames is not None
+                and self.program.motion_frames[1] > self.model.frames
+            ):
+                raise ValueError("move-object motion_frames exceeds model frame count")
+            if (
+                self.program.change is not None
+                and self.program.change.frame + self.program.change.ramp
+                > self.model.frames - 1
+            ):
+                raise ValueError("expected a setting transition within this clip")
             if (
                 self.program.op == "continue"
                 and self.attention is not None
@@ -261,8 +424,16 @@ class Capability(Contract):
             raise ValueError("invalid post-step interval")
         taken = set()
         for steering in self.selections:
-            if self.model != MODELS["minimax-h3"]:
+            if not h3:
                 raise ValueError("temporal attention requires MiniMax H3")
+            if (
+                isinstance(steering, H3Attention)
+                and steering.history is not None
+                and steering.history >= h3_video_latents(self.model.frames)
+            ):
+                raise ValueError("attention history exceeds model latent frames")
+            if isinstance(steering, TextCue) and steering.frames[1] > self.model.frames:
+                raise ValueError("cue frame interval exceeds model frame count")
             if not steering.start < steering.stop <= self.steps:
                 raise ValueError("invalid attention step interval")
             slots = {
@@ -286,15 +457,12 @@ class Capability(Contract):
         ).hexdigest()
 
     def export(self, path):
-        with Path(path).open("x") as f:
-            json.dump(
-                {
-                    "capability": self.model_dump(mode="json", exclude_none=True),
-                    "sha256": self.digest,
-                },
-                f,
-                indent=2,
-            )
+        package = Package(capability=self, sha256=self.digest)
+        raw = package.model_dump_json(exclude_none=True).encode()
+        if len(raw) > 65536:
+            raise ValueError("manifest too large")
+        with Path(path).open("xb") as f:
+            f.write(raw)
 
     @classmethod
     def load(cls, path, *, expected_digest=None):
@@ -336,10 +504,39 @@ class Request(Contract):
     def check(self):
         *_, height, width = self.latent_shape
         program = self.capability.program
+        transformed = bool(self.inputs.angles or self.inputs.scales)
+        if self.inputs.goal and (program.op != "move-object" or not self.inputs.path):
+            raise ValueError(
+                "a screen motion goal needs a move-object destination path"
+            )
+        if (
+            transformed or self.inputs.camera_offsets or self.inputs.framing == "clip"
+        ) and program.op != "move-object":
+            raise ValueError("object transforms and clip framing require move-object")
         if isinstance(program, ShotProgram):
             path = self.inputs.path
             if program.op == "move-object":
-                if not path:
+                first, stop = program.motion_frames or (0, self.capability.model.frames)
+                if self.inputs.goal:
+                    self.inputs.goal.require_path(
+                        path, frames=stop - first, start=first, size=self.inputs.size
+                    )
+                offsets = self.inputs.camera_offsets
+                if offsets and (len(offsets) != stop - first or offsets[0] != (0, 0)):
+                    raise ValueError(
+                        "camera offsets must match the motion window and start at zero"
+                    )
+                if any(
+                    len(values) not in (0, 1, stop - first)
+                    for values in (self.inputs.angles, self.inputs.scales)
+                ):
+                    raise ValueError(
+                        "expected a constant or one value per motion frame"
+                    )
+                if program.mode == "remove":
+                    if path or transformed or self.inputs.framing == "clip":
+                        raise ValueError("removal takes no destination or transform")
+                elif not path and (not transformed or program.mode == "copy"):
                     raise ValueError("provide a path of absolute object centers")
                 if program.motion_frames and any(
                     at >= program.motion_frames[1] for at, *_ in self.inputs.protect
@@ -374,6 +571,16 @@ class Request(Contract):
                 )
         if self.capability.steps > self.max_inference_steps:
             raise ValueError("inference step budget exceeded")
+        max_frames = self.capability.model.frames
+        tracks = self.inputs.protect + tuple(
+            t for layer in self.inputs.rigid_layers for t in layer.tracks
+        )
+        if any(at >= max_frames for at, *_ in tracks):
+            raise ValueError("track frame index exceeds model frame count")
+        if is_h3(self.capability.model) and len(self.inputs.path) > max_frames:
+            raise ValueError("path length exceeds model frame count")
+        if self.inputs.goal and len(self.inputs.goal.targets) > max_frames:
+            raise ValueError("motion goal targets exceed model frame count")
         if self.inputs.path and self.capability.model.frames == 1:
             raise ValueError("paths require a video model")
         return self

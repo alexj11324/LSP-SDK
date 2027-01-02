@@ -112,6 +112,7 @@ class RunPod(_API):
         *,
         first_frame: Path | None = None,
         last_frame: Path | None = None,
+        audio: bool | None = None,
     ) -> str:
         if not isinstance(payload, dict):
             raise TypeError("payload must be an object")
@@ -119,14 +120,28 @@ class RunPod(_API):
             raise ValueError(
                 "timeout_ms must be between 5000 and 604800000 milliseconds"
             )
+        if audio is not None and type(audio) is not bool:
+            raise ValueError("audio must be a boolean")
+        if "audio" in payload:
+            if type(payload["audio"]) is not bool:
+                raise ValueError("audio must be a boolean")
+            if audio is not None and audio != payload["audio"]:
+                raise ValueError("conflicting audio option")
+            effective_audio = payload["audio"]
+        else:
+            effective_audio = audio
         if first_frame is not None or last_frame is not None:
             from lsp.keyframes import attach
 
-            payload = attach(payload, first_frame, last_frame)
+            payload = attach(payload, first_frame, last_frame, audio=effective_audio)
         elif "capability" in payload:
-            from lsp.keyframes import decode, parse_request
+            from lsp.keyframes import parse_request
 
-            decode(parse_request(payload, with_frames=False), {})
+            parse_request(payload, with_frames=False, audio=effective_audio)
+            if effective_audio is not None and "audio" not in payload:
+                payload = {**payload, "audio": effective_audio}
+        elif effective_audio is not None and "audio" not in payload:
+            payload = {**payload, "audio": effective_audio}
         body = {"input": payload, "policy": {"executionTimeout": timeout_ms}}
         return _identifier(self._request("POST", "/run", body=body).get("id"))
 
@@ -147,16 +162,33 @@ class RunPod(_API):
         *,
         first_frame: Path | None = None,
         last_frame: Path | None = None,
+        audio: bool | None = None,
     ) -> dict:
         """Wait for this SDK's worker and verify its report against the original inputs."""
-        from lsp.keyframes import attach, decode, parse_request
+        from lsp.contracts import is_h3
+        from lsp.keyframes import attach, decode, parse_audio, parse_request
         from lsp.runtime import _image_digest
 
+        if not isinstance(payload, dict):
+            raise TypeError("payload must be an object")
+        if audio is not None and type(audio) is not bool:
+            raise ValueError("audio must be a boolean")
+        payload_audio = parse_audio(payload)
+        if payload_audio is not None and audio is not None and audio != payload_audio:
+            raise ValueError("conflicting audio option")
+        requested_audio = payload_audio if payload_audio is not None else audio
         frames = {}
         if first_frame is not None or last_frame is not None:
-            frames = attach(payload, first_frame, last_frame)["keyframes"]
-        req = parse_request(payload, with_frames=bool(frames))
-        expected = {k: _image_digest(v) for k, v in decode(req, frames).items()}
+            frames = attach(payload, first_frame, last_frame, audio=requested_audio)[
+                "keyframes"
+            ]
+        req = parse_request(payload, with_frames=bool(frames), audio=requested_audio)
+        expected = {
+            k: _image_digest(v)
+            for k, v in decode(req, frames, audio=requested_audio).items()
+        }
+        h3 = is_h3(req.capability.model)
+        expected_audio = h3 if requested_audio is None else requested_audio
         job = self._wait(f"/status/{_identifier(job_id)}", timeout)
         if job.get("id", job_id) != job_id or job.get("error"):
             raise ValueError("Runpod returned a different job or reported an error")
@@ -175,8 +207,27 @@ class RunPod(_API):
             req.model_dump(mode="json"), sort_keys=True
         ):
             raise ValueError("Worker request mismatch")
-        if report.get("keyframes", {}) != expected or report.get("pictures", []) != []:
+        if (
+            report.get("keyframes", {}) != expected
+            or report.get("pictures", []) != []
+            or report.get("references", []) != []
+        ):
             raise ValueError("Worker reference mismatch")
+        plan = report.get("execution_plan")
+        if plan is not None:
+            if not isinstance(plan, dict) or plan.get("audio") is not expected_audio:
+                raise ValueError("Worker audio plan mismatch")
+        elif requested_audio is not None:
+            raise ValueError("Worker report missing audio plan confirmation")
+        audio_source = report.get("audio_source")
+        if audio_source is not None:
+            expected_source = "generated" if expected_audio else "silent"
+            if audio_source != expected_source:
+                raise ValueError("Worker audio source mismatch")
+        elif requested_audio is not None and h3:
+            raise ValueError("Worker report missing audio source confirmation")
+        if not expected_audio and report.get("audio") is not None:
+            raise ValueError("Worker returned unexpected audio")
         name = "image.png" if req.capability.model.frames == 1 else "video.mp4"
         encoded = output["media"]
         if (

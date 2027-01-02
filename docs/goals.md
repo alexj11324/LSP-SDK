@@ -43,7 +43,9 @@ provides no evidence of rendered motion.
   positions separated by at least that amount in that direction.
 - `travel_px` sums distances between adjacent visible frames, skipping gaps.
   Repeated jitter can increase travel without meeting a span requirement.
-  A crossing tests visible positions, without promising continuous visibility.
+  Missing in-view observations fail the check. Pass the original plan's
+  `hidden_frames` to `check` for intentional exits or known occlusions.
+  The saved-output observer carries these through automatically.
 - Each of up to 124 targets uses one absolute zero-based frame or a time in
   seconds from the beginning of the clip. Time rounds to the nearest frame,
   ties forward. `start` is the absolute index of the first supplied frame.

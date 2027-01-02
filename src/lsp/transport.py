@@ -6,7 +6,7 @@ import torch
 from pydantic import Field, field_validator
 from torch.nn.functional import grid_sample
 
-from .contracts import Contract, Inputs, Unit
+from .contracts import H3_MAX_FRAMES, Contract, Inputs, Unit
 from .ops import center, checked, time_at
 
 
@@ -14,7 +14,7 @@ class FeatureTransport(Contract):
     """Copy a moving patch or anchor its appearance to one latent frame."""
 
     source_path: tuple[tuple[Unit, Unit, Unit], ...] = Field(
-        default=((0, 0.5, 0.5), (1, 0.5, 0.5)), min_length=2, max_length=124
+        default=((0, 0.5, 0.5), (1, 0.5, 0.5)), min_length=2, max_length=H3_MAX_FRAMES
     )
     reference_frame: int | None = Field(default=None, ge=0)
     strength: float = Field(default=1.0, gt=0, le=1)

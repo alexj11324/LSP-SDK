@@ -5,6 +5,8 @@ from numbers import Real
 
 import numpy as np
 
+from .contracts import H3_MAX_FRAMES
+
 COCO_LIMBS = ((5, 7, 9), (6, 8, 10), (11, 13, 15), (12, 14, 16))
 
 
@@ -65,7 +67,7 @@ def transfer_pose(
     source = _pose(source, size)
     reference = _pose(reference, reference_size)
     if (
-        len(source) > 124
+        len(source) > H3_MAX_FRAMES
         or type(max_gap) is not int
         or max_gap < 0
         or any(

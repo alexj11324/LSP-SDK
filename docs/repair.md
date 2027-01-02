@@ -123,3 +123,39 @@ protected pixel vetoes the whole cell, including selections on another frame
 in that window. An empty release means skip denoising. Unselected feature or
 latent values stay fixed at the repair boundary. Decoding and later processing
 can still affect nearby RGB pixels.
+
+## Plan human-feedback localized defect repairs
+
+When a human reviewer flags specific frames and normalized boxes (for example,
+an untouched paint edge or a localized wrist blur), represent each review note
+as a `FeedbackPatch` and map all patches to H3 latent slices with
+`plan_feedback_repair`:
+
+```python
+from lsp.repair import FeedbackPatch, plan_feedback_repair
+
+patches = [
+    FeedbackPatch(
+        frame_span=(17, 26),
+        region_xyxy=(0.25, 0.25, 0.5, 0.5),
+        defect="unpainted_edge",
+        instruction="Brush has not touched this edge yet; complete stroke.",
+        strength=0.85,
+        protect_margin_px=16,
+    ),
+]
+plan = plan_feedback_repair((124, 256, 384), patches, protect=locked, fps=24)
+if plan["actionable"]:
+    guide = sample.guide(plan["release"], seed=seed)
+```
+
+`plan_feedback_repair` maps pixel `frame_span` and normalized `region_xyxy` to
+exact H3 causal latent slices and spatial cells, dilates any `protect` mask by
+each patch's `protect_margin_px` before pooling, and builds a continuous
+float32 `release` tensor that is strictly `0` on protected cells and outside
+flagged patches. The returned dict is an audit record marked with
+`human_intervention: True`, per-patch slice/box/time metadata, `editable_cells`,
+`protected_cells`, `protected_blocked_cells`, `latent_slices`, and
+`affected_frame_spans`. If `protect` covers the entire flagged patch, the
+planner fails closed with `actionable: False`, `reason: "empty_editable_region"`,
+an explicit `notice`, and an all-zero `release` tensor.

@@ -35,4 +35,4 @@ def replace(features, offset, delay):
     return paste[delay](features, offset, canvas=canvas)
 ```
 
-Use the same delay and offset throughout a pass. The canvas must match the original shape, dtype and device. Later copies win where they overlap. Combine the supports of all edits for the final decoder blend. Pass the same pose options to `motion_support` so a rotation of a symmetric silhouette still updates its internal features. A supplied warp conservatively marks every affected silhouette, even when its outline stays fixed.
+Use the same delay and offset throughout a pass. The canvas must match the original shape, dtype and device. Later copies win where they overlap. Combine the supports of all edits when building `motion_release` and latent protection masks; the SDK decodes the edited latents directly without blending decoded pixels. Pass the same pose options to `motion_support` so a rotation of a symmetric silhouette still updates its internal features. A supplied warp conservatively marks every affected silhouette, even when its outline stays fixed.

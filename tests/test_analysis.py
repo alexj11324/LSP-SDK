@@ -15,6 +15,59 @@ class AnalysisTests(TestCase):
         self.mask = np.zeros(self.frames.shape[:3], np.float32)
         self.mask[:, 4:12, 4:12] = 1
 
+    def test_callbacks_receive_readonly_snapshots_without_freezing_the_source(self):
+        source = np.arange(self.frames.size, dtype=np.uint8).reshape(self.frames.shape)[
+            :, :, ::-1
+        ]
+        original = source.copy()
+        calls = []
+
+        def check(name, pixels):
+            calls.append(name)
+            self.assertTrue(source.flags.writeable)
+            self.assertFalse(pixels.flags.writeable)
+            self.assertTrue(pixels.flags.c_contiguous)
+            self.assertFalse(np.shares_memory(source, pixels))
+            np.testing.assert_array_equal(
+                pixels, original[0] if pixels.ndim == 3 else original
+            )
+            with self.assertRaises(ValueError):
+                pixels[...] = 255
+            with self.assertRaises(ValueError):
+                pixels.setflags(write=True)
+
+        def tracker(frames, parts, *, device):
+            check("tracker", frames)
+            return self.mask
+
+        scene = analyze(
+            source,
+            device="cpu",
+            depth=lambda frames: check("depth", frames) or self.mask,
+            detector=lambda frame, name: check("detector", frame) or (4, 4, 12, 12),
+            tracker=tracker,
+            pose=lambda frames, matte: (
+                check("pose", frames) or np.zeros((5, 17, 3), np.float32)
+            ),
+        )
+        self.assertEqual(scene.find("subject").pose.shape, (5, 17, 3))
+        self.assertEqual(calls, ["depth", "detector", "tracker", "pose"])
+        self.assertTrue(source.flags.writeable)
+        np.testing.assert_array_equal(source, original)
+
+    def test_builtin_tracker_can_convert_readonly_input_to_tensor(self):
+        self.frames.flags.writeable = False
+
+        def logits(frames, box, device):
+            self.assertTrue(frames.flags.writeable)
+            self.assertFalse(np.shares_memory(frames, self.frames))
+            tensor = torch.from_numpy(frames)
+            return torch.full((len(tensor), 1, 1, 16, 32), 2.0)
+
+        with patch("lsp.vision._track_masks", side_effect=logits):
+            analyze(self.frames, subjects={"subject": (4, 4, 12, 12)}, device="cpu")
+        self.assertFalse(self.frames.flags.writeable)
+
     def test_masks_without_models_and_partial_visibility(self):
         self.mask[1:3] = 0.01
         with (

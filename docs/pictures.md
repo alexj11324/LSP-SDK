@@ -71,21 +71,21 @@ Use repeated `--reference` arguments with local `run`, `registry run` or
 `references`, separately from `pictures`. Replay rejects missing, changed
 or reordered images before loading the model.
 
-To try the reference workflow with the existing harbor example, export a
-separate capability that omits its temporal attention. Keep the original
-manifest unchanged.
-
-```python
-from lsp import Capability
-
-spec = Capability.load("examples/minimax-h3").model_dump()
-spec.update(id="harbor-reference", attention=None)
-Capability.model_validate(spec).export("harbor-reference.lsp")
-```
+The [reference example](../examples/references) uses two images in prompt
+order. The planner validates explicit numbered media tags such as
+`<Picture 2>`. The first image supplies the subject and the second the
+location. This is a prompt convention. The model can still mix attributes.
 
 ```sh
-lsp run harbor-reference.lsp --inputs examples/minimax-h3/inputs.json \
+lsp plan examples/references --inputs examples/references/inputs.json --references 2 --max-steps 30
+lsp run examples/references --inputs examples/references/inputs.json \
   --reference subject.png --reference scene.png --max-steps 30 --output take
 lsp replay take/run.json --reference subject.png --reference scene.png \
   --max-steps 30 --output another-take
 ```
+
+The inline RunPod worker supports timed keyframes only. Use the local SDK on
+the GPU host for native references and semantic pictures. These are image
+inputs. The public H3 model's reference video and audio modes are outside
+this adapter's current contract. Use [view guides](viewguide.md) when
+the task depends on observing a surface from another angle.

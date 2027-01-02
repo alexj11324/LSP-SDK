@@ -13,7 +13,6 @@ from lsp import Capability, Request, Runtime
 from lsp.motion import plan_rebound, track_centroids
 from lsp.object_motion import (
     clean_track,
-    keep_surroundings,
     motion_release,
     motion_support,
     object_transport,
@@ -53,14 +52,19 @@ class ObjectShot(unittest.TestCase):
         self.assertEqual(len(path), 124)
         self.assertEqual(center(path, 72 / 123), (0.12, 0.13))
         self.assertLess(path[72][1], min(path[71][1], path[73][1]))
+        self.assertEqual(req.inputs.goal.min_span_x, 0.5)
+        self.assertEqual(req.inputs.goal.targets[0].seconds, 3)
         expected = plan_rebound(
             (0.82, 0.67), (0.12, 0.13), contact_frame=72, gravity=0.12
         )
         np.testing.assert_allclose(path, expected, atol=1e-8)
         with self.assertRaisesRegex(ValueError, "absolute object centers"):
-            request(self.cap, dict(self.inputs, path=[]))
+            request(self.cap, dict(self.inputs, path=[], goal=None))
         # Holding a moving subject still is a valid path.
-        request(self.cap, dict(self.inputs, path=[[0, 0.4, 0.4], [1, 0.4, 0.4]]))
+        still = [[0, 0.4, 0.4], [1, 0.4, 0.4]]
+        with self.assertRaisesRegex(ValueError, "planned motion"):
+            request(self.cap, dict(self.inputs, path=still))
+        request(self.cap, dict(self.inputs, path=still, goal=None))
         for bad in (
             {"motion_frames": [0, 1]},
             {"motion_frames": [30, 26]},
@@ -85,7 +89,7 @@ class ObjectShot(unittest.TestCase):
         with self.assertRaises(ValueError):
             request(
                 self.window,
-                dict(self.inputs, protect=[[92, 0.5, 0.5, 0.6, 0.6]]),
+                dict(self.inputs, goal=None, protect=[[92, 0.5, 0.5, 0.6, 0.6]]),
             )
 
     def test_contact_hits_on_frame_72_without_changing_a_stationary_mark(self):
@@ -143,7 +147,7 @@ class ObjectShot(unittest.TestCase):
         self.assertFalse(release[:, 1, 3:5].any())
         self.assertFalse(release[:, 0, 0].any())
 
-    def test_specks_do_not_drag_the_background_and_pixels_outside_are_exact(self):
+    def test_specks_do_not_drag_the_background(self):
         track = np.zeros((4, 64, 96), np.float32)
         track[:, 26:38, 12:32] = 1
         track[:, 2, 82:84] = 1
@@ -151,27 +155,16 @@ class ObjectShot(unittest.TestCase):
         mask = clean_track(track)
         self.assertFalse(mask[:, :, 80:].any())
         self.assertEqual(mask[1, 16, 25], 1)
-        pixels = [Image.new("RGB", (96, 64), "black") for _ in range(7)]
-        changed = [Image.new("RGB", (96, 64), "white") for _ in range(7)]
-        locked = np.zeros_like(mask)
-        locked[:, 30, 23] = 1
-        out = keep_surroundings(
-            pixels, changed, torch.from_numpy(mask).bool(), locked, 1, radius=2
-        )
-        self.assertEqual(out[1].getpixel((17, 29)), (255, 255, 255))
-        self.assertEqual(out[1].getpixel((10, 29)), (255, 255, 255))
-        for index in (0, 5, 6):
-            self.assertEqual(out[index].tobytes(), pixels[index].tobytes())
-        for frame in out:
-            self.assertEqual(frame.getpixel((90, 29)), (0, 0, 0))
-            self.assertEqual(frame.getpixel((23, 30)), (0, 0, 0))
         with self.assertRaisesRegex(ValueError, "lost subject"):
             clean_track(np.zeros_like(track))
 
-    def test_runtime_uses_tracked_encoder_and_preserves_after_exit(self):
+    def test_runtime_changes_only_encoder_features_and_delivers_the_decoder_unchanged(
+        self,
+    ):
         cap = self.window
         config = dict(
             self.inputs,
+            goal=None,
             resolution="384x256",
             target_region=[0.27, 0.34, 0.32, 0.40],
             path=[[0, 0.29, 0.38], [0.45, 0.62, 0.25], [1, 0.52, 0.33]],
@@ -184,7 +177,11 @@ class ObjectShot(unittest.TestCase):
         vae.encoder = torch.nn.Module()
         vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
 
+        decoded = [Image.new("RGB", (384, 256), "white")] * 124
+
         def capture(encoder, model, frames, *, edit_features, separate_time):
+            self.assertIs(frames, images)
+            self.assertTrue(all(frame.getbbox() is None for frame in frames))
             self.assertTrue(separate_time)
             x = torch.zeros(1, 1, 3, 256, 384)
             x[..., 94:100, 110:116] = 1
@@ -203,7 +200,7 @@ class ObjectShot(unittest.TestCase):
             patch("lsp.shot.encode", side_effect=capture),
             patch(
                 "lsp.shot.decode",
-                return_value=[Image.new("RGB", (384, 256), "white")] * 124,
+                return_value=decoded,
             ),
             patch.object(runtime.adapter, "load") as load,
         ):
@@ -219,12 +216,12 @@ class ObjectShot(unittest.TestCase):
             self.assertEqual(len(track.call_args.args[0]), 80)
         self.assertEqual(len(result.metrics["motion"]["source"]), 80)
         self.assertEqual(result.metrics["motion"]["frames"], [12, 92])
-        self.assertIs(result.frames[11], images[11])
+        self.assertIs(result.frames, decoded)
         self.assertEqual(
             result.metrics["encoder"]["weights_before"],
             result.metrics["encoder"]["weights_after"],
         )
         self.assertNotIn("offsets", result.metrics)
-        self.assertIs(result.frames[92], images[92])
+        self.assertNotIn("sample_stage", result.metrics)
         self.assertEqual(result.frames[36].getpixel((112, 96)), (255, 255, 255))
-        self.assertEqual(result.frames[36].getpixel((14, 29)), (0, 0, 0))
+        self.assertEqual(result.frames[36].getpixel((14, 29)), (255, 255, 255))

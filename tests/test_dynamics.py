@@ -200,7 +200,7 @@ class DynamicsTests(unittest.TestCase):
             {"restitution": 1.01},
             {"restitution": -0.1},
             {"fps": 0},
-            {"frames": 125},
+            {"frames": 346},
             {"frames": True},
             {"frames": 2.5},
         ):

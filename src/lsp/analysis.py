@@ -17,6 +17,11 @@ OWL = "google/owlv2-base-patch16-ensemble"
 OWL_REVISION = "cfd3195ba4ea9592eec887ded089f4c08eff231d"
 
 
+def _readonly_pixels(frames):
+    # Native consumers can ignore NumPy write protection. Isolate their storage too.
+    return np.asarray(memoryview(frames.copy()).toreadonly())
+
+
 def _field(value, shape):
     a = np.asarray(value)
     if a.shape != shape or a.dtype != np.float32 or not (a.min() >= 0 and a.max() <= 1):
@@ -188,7 +193,7 @@ class Track:
         points = (
             _skeleton(self._frames, self.matte, self._device)
             if self._pose is True
-            else self._pose(self._frames, self.matte)
+            else self._pose(_readonly_pixels(self._frames), self.matte)
         )
         return _field(points, (len(self.matte), 17, 3))
 
@@ -230,8 +235,14 @@ class Analysis:
                 source="mask", frame=start + int(visible[0]) if visible.size else None
             )
         elif spec:
+            # SAM2 converts the input with torch.from_numpy, which needs writable storage.
+            pixels = (
+                frames.copy()
+                if self._tracker is vision.track_group
+                else _readonly_pixels(frames)
+            )
             local = _field(
-                self._tracker(frames, spec, device=self._device), frames.shape[:3]
+                self._tracker(pixels, spec, device=self._device), frames.shape[:3]
             )
             for i, x, y, r, b in spec:
                 region = local[i, int(y) : int(np.ceil(b)), int(x) : int(np.ceil(r))]
@@ -334,7 +345,7 @@ class Analysis:
         scores = {}
         for shot, (start, stop) in enumerate(self._shots):
             for i in range(start, stop):
-                box = detect(self.frames[i], name)
+                box = detect(_readonly_pixels(self.frames[i]), name)
                 if box is not None:
                     if isinstance(box, Mapping):
                         if "box" not in box:
@@ -402,7 +413,11 @@ def analyze(
     tracker=None,
     pose=False,
 ):
-    """Analyze a clip without loading any weights until an inference step is requested."""
+    """Analyze a clip without loading weights until inference is requested.
+
+    External callbacks receive read-only RGB snapshots. Use a private copy
+    before passing them to libraries requiring writable arrays, including torch.from_numpy.
+    """
     frames = vision._checked_frames(frames)
     if (
         isinstance(fps, bool)
@@ -445,7 +460,8 @@ def analyze(
         scene.depth = raw
     elif depth is not False:
         scene.depth = _field(
-            depth(frames) if callable(depth) else depth, frames.shape[:3]
+            depth(_readonly_pixels(frames)) if callable(depth) else depth,
+            frames.shape[:3],
         )
     for name, spec in specs.items():
         scene._add(name, spec)

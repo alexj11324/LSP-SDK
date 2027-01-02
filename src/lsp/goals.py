@@ -68,7 +68,7 @@ class MotionGoal(_Constraint):
     min_span_x: float | None = Field(default=None, gt=0, le=1)
     min_span_y: float | None = Field(default=None, gt=0, le=1)
     direction: _Direction | None = None
-    targets: tuple[PathTarget, ...] = Field(default=(), max_length=124)
+    targets: tuple[PathTarget, ...] = Field(default=(), max_length=345)
 
     @model_validator(mode="after")
     def constrained(self):
@@ -83,11 +83,11 @@ class MotionGoal(_Constraint):
         axis = "min_span_x" if direction in ("left", "right") else "min_span_y"
         return cls(direction=direction, **{axis: 0.5})
 
-    def check(self, points, *, size, fps=24, start=0):
+    def check(self, points, *, size, fps=24, start=0, hidden_frames=()):
         """Evaluate independently observed centers, one per frame including losses."""
-        return self._report(points, size, fps, start, "observed")
+        return self._report(points, size, fps, start, "observed", hidden_frames)
 
-    def require_path(self, path, *, frames, size, fps=24, start=0):
+    def require_path(self, path, *, frames, size, fps=24, start=0, occluded=None):
         """Sample the proposed path at actual frame times before rendering."""
         if type(frames) is not int or frames < 2:
             raise ValueError("expected at least two active frames")
@@ -112,12 +112,19 @@ class MotionGoal(_Constraint):
             b, u, v = knots[j]
             w = (t - a) / (b - a)
             points.append((u, v) if t == b else (x + w * (u - x), y + w * (v - y)))
-        report = self._report(points, size, fps, start, "planned")
+        if occluded is not None:
+            if len(occluded) != frames or any(type(v) is not bool for v in occluded):
+                raise ValueError("expected a boolean occlusion flag per frame")
+            points = [None if hidden else p for p, hidden in zip(points, occluded)]
+        report = self._report(points, size, fps, start, "planned", ())
         if not report["passed"]:
-            raise ValueError("planned motion failed: " + ", ".join(report["reasons"]))
+            detail = " with occluded frames" if occluded and any(occluded) else ""
+            raise ValueError(
+                "planned motion failed" + detail + ": " + ", ".join(report["reasons"])
+            )
         return report
 
-    def _report(self, points, size, fps, start, kind):
+    def _report(self, points, size, fps, start, kind, hidden_frames):
         MotionGoal.model_validate(self)
         width, height = size
         if any(type(n) is not int or n <= 0 for n in (width, height)):
@@ -140,6 +147,28 @@ class MotionGoal(_Constraint):
             return math.hypot((a[0] - b[0]) * width, (a[1] - b[1]) * height)
 
         reasons = []
+        visibility = {}
+        if kind == "observed":
+            hidden = set(hidden_frames)
+            if any(
+                type(i) is not int or not start <= i < start + len(visible)
+                for i in hidden
+            ):
+                raise ValueError(
+                    "hidden frames must be absolute indices within the window"
+                )
+            missing = [
+                i for i, p in enumerate(visible, start) if p is None and i not in hidden
+            ]
+            if missing:
+                reasons.append(f"missing {len(missing)} required in-view observations")
+            visibility["missing_in_view"] = missing
+            for i in hidden:
+                visible[i - start] = None
+        else:
+            visibility["hidden_frames"] = [
+                i for i, p in enumerate(visible, start) if p is None
+            ]
         sx, dx = _axis(
             visible, 0, "left", "right", self.min_span_x, self.direction, reasons
         )
@@ -165,6 +194,7 @@ class MotionGoal(_Constraint):
                 )
             hits.append({"frame": frame, "error_px": error, "passed": passed})
         return {
+            **visibility,
             "kind": kind,
             "passed": not reasons,
             "reasons": reasons,

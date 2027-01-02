@@ -66,15 +66,76 @@ class AppearanceTests(TestCase):
         mask = self.mask.clone()
         mask[..., 1] = 0.25
         x = torch.randn(1, 4, 5, 5, 9)
+        mean, std = _pixel_stats(self.stem.weight)
+        zero = (
+            self.stem.weight.detach()[:, :, 2].sum((2, 3)) @ (mean / std).reshape(3)
+        ).view(1, 4, 1, 1, 1)
         with (
             patch.object(Image.Image, "convert", side_effect=AssertionError),
             patch.object(Image.Image, "tobytes", side_effect=AssertionError),
             patch("torch.nn.functional.conv3d", side_effect=AssertionError),
         ):
             edit = grade(self.frames, self.stem, mask=mask, exposure=1)[0]
-            torch.testing.assert_close(edit(x, 0), x * (1 + mask))
-            torch.testing.assert_close(edit(-x, 0), -edit(x, 0))
-            self.assertFalse(edit(torch.zeros_like(x), 0).any())
+            torch.testing.assert_close(edit(x, 0), x * (1 + mask) + mask * zero)
+            # True black (response = -zero) stays fixed under multiplicative exposure;
+            # ImageNet mid-gray (response = 0) brightens by +zero (+1 stop).
+            black = -zero.expand_as(x)
+            torch.testing.assert_close(edit(black, 0), black)
+            torch.testing.assert_close(
+                edit(torch.zeros_like(x), 0), mask.expand_as(x) * zero
+            )
+
+    def test_exposure_matches_photometric_linear_rgb_including_dark_objects(self):
+        torch.manual_seed(7)
+        stem = torch.nn.Conv3d(3, 8, 3, bias=False)
+        stem.spatial_padding_mode = "reflect"
+        # Include dark maroon (like a dark red car), midtone, and pure black.
+        rgb = torch.zeros(1, 3, 5, 5, 9)
+        rgb[:, :, :, :2, :] = torch.tensor([51, 13, 13]).view(1, 3, 1, 1, 1) / 255.0
+        rgb[:, :, :, 2:4, :] = torch.tensor([120, 115, 110]).view(1, 3, 1, 1, 1) / 255.0
+        # Row 4 stays pure black (0, 0, 0).
+        mean, std = _pixel_stats(rgb)
+        norm = (rgb - mean) / std
+        from lsp.scene import _edit_temporal_taps
+
+        for ev in (-1.0, 0.5, 1.0):
+            with (
+                patch.object(Image.Image, "convert", side_effect=AssertionError),
+                patch.object(Image.Image, "tobytes", side_effect=AssertionError),
+            ):
+                editors = grade(self.frames, stem, mask=self.mask, exposure=ev)
+            edited = _edit_temporal_taps(stem, norm, editors, delta_only=False)
+            target_norm = (rgb * (2.0**ev) - mean) / std
+            expected = _edit_temporal_taps(
+                stem, target_norm, lambda t, _off: t, delta_only=False
+            )
+            torch.testing.assert_close(edited, expected, atol=1e-4, rtol=1e-4)
+
+        # Positive-luminance filter confirms dark maroon gets brighter at +1 EV
+        # rather than collapsing toward black.
+        luma_stem = torch.nn.Conv3d(3, 1, 3, bias=False)
+        luma_stem.spatial_padding_mode = "reflect"
+        with torch.no_grad():
+            luma_stem.weight.zero_()
+            luma_stem.weight[0, :, 2, 1, 1] = torch.tensor([1.0, 1.0, 1.0])
+        base = _edit_temporal_taps(luma_stem, norm, lambda t, _off: t, delta_only=False)
+        brighter = _edit_temporal_taps(
+            luma_stem,
+            norm,
+            grade(self.frames, luma_stem, mask=self.mask, exposure=1.0),
+            delta_only=False,
+        )
+        darker = _edit_temporal_taps(
+            luma_stem,
+            norm,
+            grade(self.frames, luma_stem, mask=self.mask, exposure=-1.0),
+            delta_only=False,
+        )
+        self.assertTrue((brighter[:, :, :, :2, :] > base[:, :, :, :2, :]).all())
+        self.assertTrue((darker[:, :, :, :2, :] < base[:, :, :, :2, :]).all())
+        torch.testing.assert_close(
+            brighter[:, :, :, 4:, :], base[:, :, :, 4:, :], atol=1e-5, rtol=1e-5
+        )
 
     def test_h3_clip_reset_and_short_tail_use_global_source_offsets(self):
         stem = self.stem
@@ -99,7 +160,11 @@ class AppearanceTests(TestCase):
             F.pad(pixels[:, :, -1:], (1, 1, 1, 1, 0, 0), mode="reflect"),
             stem.weight[:, :, 2:],
         )
-        torch.testing.assert_close(last[0], current.expand_as(last[0]))
+        mean, std = _pixel_stats(stem.weight)
+        zero = (
+            stem.weight.detach()[:, :, 2].sum((2, 3)) @ (mean / std).reshape(3)
+        ).view(1, -1, 1, 1, 1)
+        torch.testing.assert_close(last[0], (current + zero).expand_as(last[0]))
 
     def test_spotlight_and_per_frame_controls(self):
         stem = torch.nn.Conv3d(3, 3, 3, bias=False)
@@ -116,12 +181,14 @@ class AppearanceTests(TestCase):
             light_radius=0.2,
             exposure=[0, 0, 0.5],
         )[0]
-        features = torch.ones(1, 3, 3, 5, 9)
-        result = edit(features, 0)
-        self.assertTrue((result[0, :, 0, 2, 4] > result[0, :, 0, 2, 5]).all())
-        torch.testing.assert_close(result[0, :, 0, 2, 5], result[0, :, 2, 2, 5])
-        torch.testing.assert_close(result[0, :, 0, 2, 4], result[0, :, 1, 2, 0])
-        self.assertTrue((features == 1).all())
+        # Verify both bright (+1) and dark negative (-1.5) normalized features brighten at spotlight center.
+        for fill in (1.0, -1.5):
+            features = torch.full((1, 3, 3, 5, 9), fill)
+            result = edit(features, 0)
+            self.assertTrue((result[0, :, 0, 2, 4] > result[0, :, 0, 2, 5]).all())
+            torch.testing.assert_close(result[0, :, 0, 2, 5], result[0, :, 2, 2, 5])
+            torch.testing.assert_close(result[0, :, 0, 2, 4], result[0, :, 1, 2, 0])
+            self.assertTrue((features == fill).all())
 
     def test_gain_and_opponent_selectivity_use_frozen_filters(self):
         stem = torch.nn.Conv3d(3, 3, 3, bias=False)
@@ -130,6 +197,8 @@ class AppearanceTests(TestCase):
             stem.weight[:, :, 2, 1, 1] = torch.tensor(
                 [[1, 1, 1], [1, -1, 0], [0, 0, 1.0]]
             )
+        mean, std = _pixel_stats(stem.weight)
+        zero = stem.weight.detach()[:, :, 2].sum((2, 3)) @ (mean / std).reshape(3)
         features = torch.ones(1, 3, 5, 5, 9)
         edit = grade(
             self.frames,
@@ -139,9 +208,11 @@ class AppearanceTests(TestCase):
             saturation=[1, 0, 1, 1, 1],
         )[0]
         result = edit(features, 0)
-        torch.testing.assert_close(result[0, :, 0, 0, 0], torch.tensor([2.0, 1.5, 3.0]))
         torch.testing.assert_close(
-            result[0, :, 1, 0, 0], torch.tensor([1.0, 0.0, 1 / 3])
+            result[0, :, 0, 0, 0], (1.0 + zero) * torch.tensor([2.0, 1.5, 3.0]) - zero
+        )
+        torch.testing.assert_close(
+            result[0, :, 1, 0, 0], (1.0 + zero) * torch.tensor([1.0, 0.0, 1 / 3]) - zero
         )
         self.assertTrue(torch.equal(result[:, :, 2:], features[:, :, 2:]))
         for tap in grade(self.frames, self.stem, mask=self.mask):

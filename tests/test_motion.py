@@ -98,7 +98,7 @@ class MotionTests(unittest.TestCase):
 
     def test_rebound_rejects_invalid_parameters_and_offscreen_arcs(self):
         for options in (
-            {"frames": 125},
+            {"frames": 346},
             {"frames": 4.5},
             {"frames": 2},
             {"contact_frame": 0},
@@ -155,7 +155,7 @@ class MotionTests(unittest.TestCase):
             track_centroids([[[1]]], camera_offsets=[(0, float("inf"))])
         for kwargs in (
             {"frames": 1},
-            {"frames": 125},
+            {"frames": 346},
             {"frames": 2.5},
             {"acceleration": (0, 5)},
             {"acceleration": (float("nan"), 0)},

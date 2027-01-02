@@ -286,3 +286,150 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.host.jobs.wait("job", float("nan"))
         self.assertEqual(self.requests, [])
+
+    def test_runpod_audio_validation_submission_and_verification(self):
+        from lsp.worker import handler
+
+        h3_payload, h3_output = worker_case("minimax-h3")
+        wan_payload, _ = worker_case("wan")
+
+        # Non-H3 audio=True and non-bool audio fail before any network call.
+        for bad_call in (
+            (wan_payload, {"audio": True}),
+            (h3_payload, {"audio": "false"}),
+            (h3_payload, {"audio": 0}),
+            ({**h3_payload, "audio": "no"}, {}),
+            ({**h3_payload, "audio": False}, {"audio": True}),
+        ):
+            with self.assertRaises(ValueError):
+                self.pod.submit(bad_call[0], 5_000, **bad_call[1])
+        self.assertEqual(self.requests, [])
+
+        # Submit H3 with audio=False sends strict boolean in input payload.
+        self.reply({"id": "job-silent", "status": "IN_QUEUE"})
+        job_id = self.pod.submit(h3_payload, 5_000, audio=False)
+        self.assertEqual(job_id, "job-silent")
+        sent = json.loads(self.requests[0].content)
+        self.assertIs(sent["input"]["audio"], False)
+
+        # wait_verified accepts matching silent report and rejects mismatches fail-closed.
+        silent_report = {
+            **h3_output["report"],
+            "execution_plan": {"audio": False},
+            "audio_source": "silent",
+        }
+        silent_output = {**h3_output, "report": silent_report}
+        self.reply({"id": "job-silent", "status": "COMPLETED", "output": silent_output})
+        self.assertEqual(
+            self.pod.wait_verified("job-silent", h3_payload, audio=False),
+            silent_output,
+        )
+
+        for bad_report in (
+            # Missing execution_plan when audio=False explicitly requested.
+            {**h3_output["report"], "audio_source": "silent"},
+            # Missing audio_source on H3 when audio=False explicitly requested.
+            {**h3_output["report"], "execution_plan": {"audio": False}},
+            # execution_plan["audio"] mismatch or non-bool.
+            {**silent_report, "execution_plan": {"audio": True}},
+            {**silent_report, "execution_plan": {"audio": 0}},
+            # audio_source mismatch.
+            {**silent_report, "audio_source": "generated"},
+            # Unexpected muxed audio present on muted job.
+            {**silent_report, "audio": {"status": "muxed"}},
+        ):
+            self.reply(
+                {
+                    "id": "job-silent",
+                    "status": "COMPLETED",
+                    "output": {**h3_output, "report": bad_report},
+                }
+            )
+            with self.assertRaisesRegex(ValueError, "audio"):
+                self.pod.wait_verified("job-silent", h3_payload, audio=False)
+
+        # Default H3 wait_verified fails closed when worker report declares audio=False or silent.
+        self.reply({"id": "job-silent", "status": "COMPLETED", "output": silent_output})
+        with self.assertRaisesRegex(ValueError, "audio"):
+            self.pod.wait_verified("job-silent", h3_payload)
+
+        # Worker handler rejects invalid audio flags before calling Runtime.local.
+        with patch("lsp.worker.Runtime.local", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "MiniMax H3"):
+                handler({"input": {**wan_payload, "audio": True}})
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                handler({"input": {**h3_payload, "audio": "false"}})
+
+        # Worker handler forwards audio=False to Runtime.local and execution_plan.
+        from PIL import Image
+
+        from lsp.runtime import Result
+
+        fake_result = Result(
+            [Image.new("RGB", (16, 16), "black") for _ in range(124)],
+            {
+                "fps": 24,
+                "request": h3_output["report"]["request"],
+                "capability_digest": h3_output["report"]["capability_digest"],
+                "audio_source": "silent",
+            },
+            h3_payload["capability"]["model"]["revision"],
+        )
+        with patch("lsp.worker.Runtime.local") as mock_local:
+            mock_local.return_value.execute.return_value = fake_result
+            worker_out = handler({"input": {**h3_payload, "audio": False}})
+        self.assertIs(mock_local.call_args.kwargs["audio"], False)
+        self.assertIs(worker_out["report"]["execution_plan"]["audio"], False)
+        self.assertEqual(worker_out["report"]["audio_source"], "silent")
+
+    def test_runpod_supports_variable_h3_duration_submission_and_verification(self):
+        from lsp import h3_model
+
+        payload, _ = worker_case("minimax-h3")
+        payload["capability"] = {
+            **payload["capability"],
+            "model": h3_model(seconds=10).model_dump(mode="json"),
+        }
+        request = Request.model_validate_json(json.dumps(payload))
+        media = b"10s worker bytes"
+        report = {
+            "request": request.model_dump(mode="json"),
+            "capability_digest": request.capability.digest,
+            "media": "video.mp4",
+            "sha256": hashlib.sha256(media).hexdigest(),
+            "execution_plan": {"audio": True},
+            "audio_source": "generated",
+        }
+        verified_out = {
+            "media": base64.b64encode(media).decode(),
+            "report": report,
+        }
+
+        self.reply({"id": "job-10s", "status": "IN_QUEUE"})
+        job_id = self.pod.submit(payload, 5_000)
+        self.assertEqual(job_id, "job-10s")
+        self.assertEqual(
+            json.loads(self.requests[0].content)["input"]["capability"]["model"][
+                "frames"
+            ],
+            243,
+        )
+
+        # Default H3 audio=True must be expected for 243-frame H3 requests too.
+        self.reply({"id": "job-10s", "status": "COMPLETED", "output": verified_out})
+        self.assertEqual(self.pod.wait_verified("job-10s", payload), verified_out)
+
+        silent_report = {
+            **report,
+            "execution_plan": {"audio": False},
+            "audio_source": "silent",
+        }
+        silent_out = {**verified_out, "report": silent_report}
+        self.reply({"id": "job-10s", "status": "COMPLETED", "output": silent_out})
+        with self.assertRaisesRegex(ValueError, "audio"):
+            self.pod.wait_verified("job-10s", payload)
+
+        self.reply({"id": "job-10s", "status": "COMPLETED", "output": silent_out})
+        self.assertEqual(
+            self.pod.wait_verified("job-10s", payload, audio=False), silent_out
+        )

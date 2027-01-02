@@ -119,3 +119,75 @@ class ObservationTests(TestCase):
         for bad in (np.zeros((2, 4, 8), bool), np.full((3, 4, 8), np.nan, np.float32)):
             with self.assertRaises(ValueError):
                 observe_motion(self.source, self.root, masks=bad)
+
+    def test_visible_target_errors_are_measured_even_if_the_plan_hits(self):
+        motion = self.run.pop("motion")
+        motion["goal"] = {
+            "targets": [{"frame": 15, "xy": [0.5, 0.5], "tolerance_px": 0.6}]
+        }
+        self.run["objects"] = {"actor": motion}
+        self.write_run()
+        masks = self.frames[14:17, ..., 0] > 0
+        report = observe_motion(self.source, self.root, masks=masks, subject="actor")
+        self.assertTrue(report["plan"]["passed"])
+        self.assertFalse(report["evaluation"]["passed"])
+        self.assertEqual(report["evaluation"]["targets"][0]["offset_px"], [0.5, -0.5])
+        masks[1] = False
+        missing = observe_motion(self.source, self.root, masks=masks, subject="actor")
+        self.assertEqual(missing["missing_in_view"], [15])
+        self.assertIsNone(missing["evaluation"]["targets"][0]["offset_px"])
+        self.assertFalse(missing["evaluation"]["passed"])
+
+    def test_sequence_uses_the_persistent_origin_not_the_deleted_intermediate(self):
+        original = self.run["source_sha256"]
+        self.run["source_sha256"] = "f" * 64
+        self.run["shot_sequence"] = {"origin": {"source_sha256": original}}
+        self.write_run()
+        masks = self.frames[14:17, ..., 0] > 0
+        report = observe_motion(self.source, self.root, masks=masks)
+        self.assertEqual(report["source_sha256"], original)
+        self.assertEqual(report["last_step_source_sha256"], "f" * 64)
+        with self.assertRaisesRegex(ValueError, "OpenFilm"):
+            observe_motion(self.source, self.root, masks=masks, save=True)
+        self.source.write_bytes(b"wrong")
+        with self.assertRaisesRegex(ValueError, "source_sha256"):
+            observe_motion(self.source, self.root, masks=masks)
+
+    def test_a_missing_middle_frame_requires_explicit_visibility_evidence(self):
+        motion = self.run["motion"]
+        motion["target"] = [[0, 0.1, 0.5], [0.5, 0.5, 0.5], [1, 0.9, 0.5]]
+        motion["goal"] = {"min_span_x": 0.5, "direction": "right"}
+        self.write_run()
+        masks = np.zeros((3, 4, 8), bool)
+        masks[0, 2, 0] = masks[2, 2, 7] = True
+        report = observe_motion(self.source, self.root, masks=masks)
+        self.assertFalse(report["evaluation"]["passed"])
+        self.assertEqual(report["missing_in_view"], [15])
+        self.assertEqual(report["evaluation"]["travel_px"], 0)
+        motion["occluded"] = [False, True, False]
+        self.write_run()
+        covered = observe_motion(self.source, self.root, masks=masks)
+        self.assertTrue(covered["evaluation"]["passed"])
+        self.assertEqual(covered["missing_in_view"], [])
+        del motion["occluded"]
+        motion["framing"] = "clip"
+        motion["target"][1][2] = -1
+        self.write_run()
+        self.assertTrue(
+            observe_motion(self.source, self.root, masks=masks)["evaluation"]["passed"]
+        )
+
+    def test_copy_uses_projected_output_seed_or_requires_an_observation(self):
+        motion = self.run["motion"]
+        motion.update(mode="copy", output_seed=[0.75, 0.0, 1.0, 0.5])
+        self.write_run()
+        with patch(
+            "lsp.vision.track_group", return_value=self.frames[14:17, ..., 0] > 0
+        ) as track:
+            observe_motion(self.source, self.root)
+            self.assertEqual(track.call_args.args[1], [(0, 6, 0, 8, 2)])
+            motion["output_seed"] = None
+            self.write_run()
+            with self.assertRaisesRegex(ValueError, "no visible output seed"):
+                observe_motion(self.source, self.root)
+            track.assert_called_once()

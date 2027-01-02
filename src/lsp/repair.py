@@ -1,13 +1,37 @@
 """Inspect pixel evidence, then repair selected aligned features or H3 cells."""
 
 import hashlib
+import math
+from collections.abc import Sequence
 
 import torch
+import torch.nn.functional as F
+from pydantic import Field, model_validator
 
 from .camera import subject_mask
+from .contracts import MODELS, Contract, Model, Unit
 from .motion import track_centroids
 from .ops import center, checked, frame_end
 from .transport import FeatureTransport, _translate
+
+
+def _is_h3_frames(frames: int) -> bool:
+    return type(frames) is int and 124 <= frames <= 345 and (frames - 5) % 17 == 0
+
+
+def _is_h3_model(model: Model) -> bool:
+    base = MODELS["minimax-h3"]
+    return (
+        isinstance(model, Model)
+        and model.id == base.id
+        and model.revision == base.revision
+        and model.adapter == base.adapter
+        and model.layout == base.layout
+        and model.scheduler == base.scheduler
+        and model.license == base.license
+        and model.hook == base.hook
+        and _is_h3_frames(model.frames)
+    )
 
 
 def _rgb(value):
@@ -206,14 +230,13 @@ def auto_repair(
     """
     import numpy as np
 
-    from .contracts import MODELS
     from .refine import _limits, refine_region
     from .scene import Sample, decode
 
     _limits(iterations, max_delta)
     if (
         not isinstance(sample, Sample)
-        or sample.model != MODELS["minimax-h3"]
+        or not _is_h3_model(sample.model)
         or sample.grid.dtype not in (torch.float32, torch.float16, torch.bfloat16)
     ):
         raise ValueError("expected a MiniMax H3 sample")
@@ -375,3 +398,214 @@ def restore_temporal(grid, mask, *, protect=None, strength=1.0):
     restored = torch.lerp(grid[:, :, left, y, x], grid[:, :, right, y, x], weight)
     output[:, :, t, y, x] = torch.lerp(grid[:, :, t, y, x], restored, strength)
     return checked(grid, output)
+
+
+class FeedbackPatch(Contract):
+    """One human-pointed localized defect region and repair instruction."""
+
+    frame_span: tuple[int, int]
+    region_xyxy: tuple[Unit, Unit, Unit, Unit]
+    defect: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    instruction: str = Field(min_length=1, max_length=1000, pattern=r"\S")
+    strength: float = Field(default=0.85, gt=0, le=1)
+    protect_margin_px: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def geometry(self):
+        start, stop = self.frame_span
+        if start < 0 or start >= stop:
+            raise ValueError("frame_span must satisfy 0 <= start < stop")
+        x0, y0, x1, y1 = self.region_xyxy
+        if x0 >= x1 or y0 >= y1:
+            raise ValueError("region_xyxy must satisfy x0 < x1 and y0 < y1")
+        return self
+
+
+def _merge_frame_spans(spans):
+    merged = []
+    for start, stop in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], stop)
+        else:
+            merged.append([start, stop])
+    return merged
+
+
+def plan_feedback_repair(shape, patches, *, protect=None, fps=24) -> dict:
+    """Map human-pointed defect patches to H3 latent slices, release map and audit record.
+
+    Fails closed with an explicit empty-region notice and all-zero release tensor
+    when protected masks cover the entire flagged patch.
+    """
+    if (
+        not isinstance(shape, (tuple, list))
+        or len(shape) != 3
+        or any(type(n) is not int or n < 1 for n in shape)
+    ):
+        raise ValueError("shape must be a positive (T, H, W) pixel triple")
+    frames, height, width = shape
+    if height % 16 or width % 16:
+        raise ValueError("shape spatial dimensions must be multiples of 16 for H3")
+    ends = [
+        frame_end(i) for i in range((frames + 16) // 17 * 5) if frame_end(i) < frames
+    ]
+    if not ends or ends[-1] != frames - 1:
+        raise ValueError("shape frame count does not align with H3 causal windows")
+    latent_t, latent_h, latent_w = len(ends), height // 16, width // 16
+    slice_spans = [
+        (frame_end(i - 1) + 1 if i else 0, frame_end(i) + 1) for i in range(latent_t)
+    ]
+
+    if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("fps must be a positive finite number")
+    if (
+        not isinstance(patches, Sequence)
+        or isinstance(patches, (str, bytes))
+        or not patches
+        or not all(isinstance(p, FeedbackPatch) for p in patches)
+    ):
+        raise ValueError("expected a non-empty sequence of FeedbackPatch")
+    for patch in patches:
+        if patch.frame_span[1] > frames:
+            raise ValueError("patch frame_span exceeds clip frame count")
+
+    if protect is None:
+        protect_kind = None
+        protect_px = None
+        base_locked = torch.zeros((latent_t, latent_h, latent_w), dtype=torch.bool)
+    else:
+        p = torch.as_tensor(protect, device="cpu")
+        if p.dtype != torch.bool or p.ndim != 3:
+            raise ValueError("expected a boolean THW protect mask")
+        if p.shape == (frames, height, width):
+            protect_kind = "pixel"
+            protect_px = p.clone()
+            base_locked = subject_mask(protect_px.float())
+        elif p.shape == (latent_t, latent_h, latent_w):
+            protect_kind = "latent"
+            protect_px = None
+            base_locked = p.clone()
+        else:
+            raise ValueError("protect mask must match pixel or H3 latent THW shape")
+
+    def locked_for_margin(margin_px: int) -> torch.Tensor:
+        if protect_kind is None or margin_px == 0 or not base_locked.any():
+            return base_locked
+        if protect_kind == "pixel":
+            if margin_px >= max(height, width):
+                dilated = (
+                    protect_px.flatten(1)
+                    .any(1)[:, None, None]
+                    .expand(frames, height, width)
+                )
+            else:
+                dilated = (
+                    F.max_pool2d(
+                        protect_px[:, None].float(),
+                        kernel_size=2 * margin_px + 1,
+                        stride=1,
+                        padding=margin_px,
+                    )[:, 0]
+                    > 0
+                )
+            return subject_mask(dilated.float())
+        cell_margin = math.ceil(margin_px / 16)
+        if cell_margin >= max(latent_h, latent_w):
+            return (
+                base_locked.flatten(1)
+                .any(1)[:, None, None]
+                .expand(latent_t, latent_h, latent_w)
+            )
+        return (
+            F.max_pool2d(
+                base_locked[:, None].float(),
+                kernel_size=2 * cell_margin + 1,
+                stride=1,
+                padding=cell_margin,
+            )[:, 0]
+            > 0
+        )
+
+    release = torch.zeros((latent_t, latent_h, latent_w), dtype=torch.float32)
+    all_locked = base_locked.clone()
+    all_blocked = torch.zeros_like(base_locked)
+    patch_records = []
+
+    for patch in patches:
+        t0, t1 = patch.frame_span
+        x0, y0, x1, y1 = patch.region_xyxy
+        px0 = max(0, min(width - 1, math.floor(x0 * width)))
+        py0 = max(0, min(height - 1, math.floor(y0 * height)))
+        px1 = max(px0 + 1, min(width, math.ceil(x1 * width)))
+        py1 = max(py0 + 1, min(height, math.ceil(y1 * height)))
+
+        pixel_mask = torch.zeros((frames, height, width), dtype=torch.bool)
+        pixel_mask[t0:t1, py0:py1, px0:px1] = True
+        flagged = subject_mask(pixel_mask.float())
+        locked = locked_for_margin(patch.protect_margin_px)
+        all_locked |= locked
+        editable = flagged & ~locked
+        blocked = flagged & locked
+        all_blocked |= blocked
+        release = torch.maximum(release, editable.float() * float(patch.strength))
+
+        t_indices = flagged.flatten(1).any(1).nonzero(as_tuple=True)[0].tolist()
+        y_indices = flagged.any(dim=(0, 2)).nonzero(as_tuple=True)[0].tolist()
+        x_indices = flagged.any(dim=(0, 1)).nonzero(as_tuple=True)[0].tolist()
+        patch_editable_cells = int(editable.count_nonzero().item())
+        patch_records.append(
+            {
+                "defect": patch.defect,
+                "instruction": patch.instruction,
+                "frame_span": [t0, t1],
+                "time_span_s": [t0 / fps, t1 / fps],
+                "region_xyxy": [float(x0), float(y0), float(x1), float(y1)],
+                "pixel_box_xyxy": [px0, py0, px1, py1],
+                "latent_t_indices": t_indices,
+                "latent_y_span": [y_indices[0], y_indices[-1] + 1] if y_indices else [],
+                "latent_x_span": [x_indices[0], x_indices[-1] + 1] if x_indices else [],
+                "strength": float(patch.strength),
+                "protect_margin_px": int(patch.protect_margin_px),
+                "flagged_cells": int(flagged.count_nonzero().item()),
+                "editable_cells": patch_editable_cells,
+                "protected_blocked_cells": int(blocked.count_nonzero().item()),
+                "empty": patch_editable_cells == 0,
+            }
+        )
+
+    editable_mask = release > 0
+    editable_cells = int(editable_mask.count_nonzero().item())
+    protected_cells = int(all_locked.count_nonzero().item())
+    protected_blocked_cells = int(all_blocked.count_nonzero().item())
+    latent_slices = editable_mask.flatten(1).any(1).nonzero(as_tuple=True)[0].tolist()
+    affected_frame_spans = _merge_frame_spans([slice_spans[i] for i in latent_slices])
+
+    if editable_cells == 0:
+        actionable = False
+        reason = "empty_editable_region"
+        notice = (
+            "Protected masks cover the entire flagged patch; refusing repair "
+            "with zero editable H3 cells."
+        )
+    else:
+        actionable = True
+        reason = "ready"
+        notice = None
+
+    return {
+        "human_intervention": True,
+        "actionable": actionable,
+        "reason": reason,
+        "notice": notice,
+        "fps": float(fps),
+        "pixel_shape": [frames, height, width],
+        "latent_shape": [latent_t, latent_h, latent_w],
+        "release": release,
+        "editable_mask": editable_mask,
+        "latent_slices": latent_slices,
+        "affected_frame_spans": affected_frame_spans,
+        "editable_cells": editable_cells,
+        "protected_cells": protected_cells,
+        "protected_blocked_cells": protected_blocked_cells,
+        "patches": patch_records,
+    }

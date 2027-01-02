@@ -4,15 +4,26 @@ import hashlib
 import inspect
 import json
 import marshal
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import CodeType
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
-from .contracts import MODELS, Capability, Contract, Inputs, Model, Request, ShotProgram
+from .contracts import (
+    MODELS,
+    Capability,
+    Contract,
+    Inputs,
+    Model,
+    Request,
+    ShotProgram,
+    is_h3,
+)
 from .runtime import Runtime, _sdk_digest
 
 
@@ -114,11 +125,19 @@ class LocalProgram:
             or schema.model_config.get("extra") != "forbid"
         ):
             raise ValueError("expected a strict input model forbidding extra fields")
-        if self.model not in MODELS.values():
+        if self.model not in MODELS.values() and not is_h3(self.model):
             raise ValueError("unsupported local program model")
         description = json.dumps(schema.model_json_schema(), sort_keys=True).encode()
+
         # Hash the live code as well as its file. No bytecode is stored or read back.
-        code = marshal.dumps(fn.__code__.replace(co_filename=""))
+        def portable_code(code):
+            constants = tuple(
+                portable_code(c) if isinstance(c, CodeType) else c
+                for c in code.co_consts
+            )
+            return code.replace(co_filename="", co_consts=constants)
+
+        code = marshal.dumps(portable_code(fn.__code__))
         return LocalManifest(
             schema_id="lsp.local-program/v1",
             sdk="0.1.0",
@@ -147,6 +166,31 @@ def _request(capability, inputs, seed, limit):
     return Request(
         capability=capability, inputs=inputs, seed=seed, max_inference_steps=limit
     )
+
+
+def _validate_chain(caps):
+    incoming_overlap = 0
+    for cap in caps:
+        if cap.program.op == "continue":
+            cut = cap.program.after_frames or cap.model.frames
+            if cut < incoming_overlap:
+                raise ValueError("continuation cut falls inside the preceding overlap")
+            incoming_overlap = cap.program.overlap
+
+
+def _source_audio(source, *, frames, fps):
+    if not isinstance(source, (str, os.PathLike)):
+        return None, None
+    path = Path(source)
+    media = path / "video.mp4" if path.is_dir() else path
+    if not media.is_file():
+        return None, None
+    from .audio import read_audio
+
+    try:
+        return read_audio(path, frames=frames, fps=fps)
+    except (OSError, ValueError, RuntimeError):
+        return None, None
 
 
 class Registry:
@@ -285,12 +329,16 @@ class Registry:
                 or type(capture) is not bool
             ):
                 raise ValueError("invalid seed or capture")
-            if runtime is not None and runtime.adapter.model != program.model:
+            if (
+                runtime is not None
+                and runtime.adapter.model != program.model
+                and not (is_h3(runtime.adapter.model) and is_h3(program.model))
+            ):
                 raise ValueError("local runtime model mismatch")
             validated = local.input_schema.model_validate_json(
                 json.dumps(inputs, allow_nan=False)
             )
-            return local.function(
+            result = local.function(
                 validated,
                 source=source,
                 seed=seed,
@@ -298,6 +346,19 @@ class Registry:
                 capture=capture,
                 runtime=runtime,
             )
+            if hasattr(result, "metrics") and isinstance(result.metrics, dict):
+                result.metrics.update(
+                    custom_hook=True,
+                    local_program={
+                        "id": name,
+                        "version": version,
+                        "sha256": expected_digest,
+                        "inputs": validated.model_dump(mode="json"),
+                        "seed": seed,
+                        "max_inference_steps": program.total_steps,
+                    },
+                )
+            return result
         if local is not None:
             raise ValueError("portable programs cannot take local bindings")
         if isinstance(program, ShotSequence):
@@ -313,34 +374,199 @@ class Registry:
             ]
             if len({r.inputs.size for r in requests}) != 1:
                 raise ValueError("all shot resolutions must match")
+            _validate_chain(caps)
         else:
             requests = [_request(program, inputs, seed, limit)]
         if isinstance(caps[0].program, ShotProgram) != (source is not None):
             raise ValueError("provide a source only for shot programs")
         if runtime is None:
             runtime = Runtime.local(program.model.id, program.model.revision)
+        if isinstance(runtime, Runtime):
+            for i, request in enumerate(requests):
+                runtime.plan(
+                    request, source=source, capture=capture or i < len(requests) - 1
+                )
         if isinstance(program, Capability):
             return runtime.execute(requests[0], capture=capture, source=source)
 
+        from .audio import join_audio
+
+        muted = getattr(getattr(runtime, "adapter", None), "audio", True) is False
+        initial_source = source
+        accumulated_frames = None
+        accumulated_audio = (None, None)
+        active_start = 0
+        has_continue = False
+        segments = []
+        history = []
         with TemporaryDirectory() as temp:
-            history = []
-            for i, request in enumerate(requests[:-1]):
-                intermediate = runtime.execute(request, source=source, capture=True)
-                if intermediate.sample is None:
-                    raise RuntimeError("missing intermediate shot capture")
-                history.append(
-                    {
-                        key: intermediate.metrics.get(key)
-                        for key in ("source_sha256", "source_sample_sha256")
-                    }
+            for i, request in enumerate(requests):
+                is_last = i == len(requests) - 1
+                step_res = runtime.execute(
+                    request, source=source, capture=capture if is_last else True
                 )
-                source = Path(temp) / str(i)
-                intermediate.save(source)
-                del intermediate
-            result = runtime.execute(requests[-1], source=source, capture=capture)
-        result.metrics["shot_sequence"] = {
+                if not is_last and step_res.sample is None:
+                    raise RuntimeError("missing intermediate shot capture")
+                prog = request.capability.program
+                count = request.capability.model.frames
+                fps = step_res.metrics.get("fps", 24)
+                if prog.op == "continue":
+                    cut = prog.after_frames or count
+                    overlap = prog.overlap
+                    if accumulated_frames is None:
+                        if step_res.sequence is not None:
+                            accumulated_frames = list(step_res.sequence)
+                            if muted:
+                                accumulated_audio = (None, None)
+                            elif step_res.sequence_audio is not None:
+                                accumulated_audio = (
+                                    step_res.sequence_audio,
+                                    step_res.sequence_sample_rate,
+                                )
+                            else:
+                                prefix_audio = (
+                                    _source_audio(initial_source, frames=count, fps=fps)
+                                    if i == 0
+                                    else (None, None)
+                                )
+                                if (
+                                    prefix_audio[0] is not None
+                                    or step_res.audio is not None
+                                ):
+                                    accumulated_audio = join_audio(
+                                        prefix_audio,
+                                        (step_res.audio, step_res.sample_rate),
+                                        cut=cut,
+                                        overlap=overlap,
+                                        fps=fps,
+                                    )
+                                else:
+                                    accumulated_audio = (None, None)
+                            active_start = cut - overlap
+                            has_continue = True
+                            segments.append(
+                                {
+                                    "step": i,
+                                    "op": "continue",
+                                    "cut": cut,
+                                    "overlap": overlap,
+                                    "global_cut": cut,
+                                    "active_start": active_start,
+                                    "sequence_frames": len(accumulated_frames),
+                                }
+                            )
+                    else:
+                        if len(step_res.frames) != count:
+                            raise RuntimeError("unexpected continuation frame count")
+                        global_cut = active_start + cut
+                        if len(accumulated_frames) < global_cut:
+                            raise RuntimeError("incomplete accumulated sequence")
+                        accumulated_frames = accumulated_frames[:global_cut] + list(
+                            step_res.frames[overlap:]
+                        )
+                        if muted:
+                            accumulated_audio = (None, None)
+                        else:
+                            accumulated_audio = join_audio(
+                                accumulated_audio,
+                                (step_res.audio, step_res.sample_rate),
+                                cut=global_cut,
+                                overlap=overlap,
+                                fps=fps,
+                            )
+                        active_start = global_cut - overlap
+                        has_continue = True
+                        segments.append(
+                            {
+                                "step": i,
+                                "op": "continue",
+                                "cut": cut,
+                                "overlap": overlap,
+                                "global_cut": global_cut,
+                                "active_start": active_start,
+                                "sequence_frames": len(accumulated_frames),
+                            }
+                        )
+                else:
+                    if accumulated_frames is None:
+                        if len(step_res.frames) == count:
+                            accumulated_frames = list(step_res.frames)
+                            if muted:
+                                accumulated_audio = (None, None)
+                            elif step_res.audio is not None:
+                                accumulated_audio = (
+                                    step_res.audio,
+                                    step_res.sample_rate,
+                                )
+                            elif (
+                                i == 0
+                                and step_res.metrics.get("audio_source") != "silent"
+                            ):
+                                accumulated_audio = _source_audio(
+                                    initial_source, frames=count, fps=fps
+                                )
+                            else:
+                                accumulated_audio = (None, None)
+                            active_start = 0
+                    else:
+                        if len(step_res.frames) != count:
+                            raise RuntimeError("unexpected shot frame count")
+                        if len(accumulated_frames) < active_start:
+                            raise RuntimeError("incomplete accumulated sequence")
+                        accumulated_frames = accumulated_frames[:active_start] + list(
+                            step_res.frames
+                        )
+                        if muted:
+                            accumulated_audio = (None, None)
+                        elif active_start > 0:
+                            accumulated_audio = join_audio(
+                                accumulated_audio,
+                                (step_res.audio, step_res.sample_rate),
+                                cut=active_start,
+                                overlap=0,
+                                fps=fps,
+                            )
+                        else:
+                            accumulated_audio = (
+                                step_res.audio,
+                                step_res.sample_rate,
+                            )
+                    if accumulated_frames is not None:
+                        segments.append(
+                            {
+                                "step": i,
+                                "op": prog.op,
+                                "active_start": active_start,
+                                "sequence_frames": len(accumulated_frames),
+                            }
+                        )
+                if not is_last:
+                    history.append(
+                        {
+                            key: step_res.metrics.get(key)
+                            for key in ("source_sha256", "source_sample_sha256")
+                        }
+                    )
+                    step_res.sequence = None
+                    step_res._sequence_digest = None
+                    step_res.sequence_audio = None
+                    step_res.sequence_sample_rate = None
+                    source = Path(temp) / str(i)
+                    step_res.save(source)
+                    del step_res
+                else:
+                    result = step_res
+        if has_continue and accumulated_frames is not None:
+            result._join(
+                accumulated_frames,
+                audio=accumulated_audio[0],
+                sample_rate=accumulated_audio[1],
+            )
+        shot_sequence = {
             "manifest": program.model_dump(mode="json"),
             "intermediate_sources": history,
+            "origin": history[0],
+            "last_step_source_sha256": result.metrics.get("source_sha256"),
             "sha256": program.digest,
             "inputs": {
                 s.input: r.inputs.model_dump(mode="json")
@@ -348,5 +574,9 @@ class Registry:
             },
             "seed": seed,
             "max_inference_steps": limit,
+            "segments": segments,
         }
+        if result.sequence is not None:
+            shot_sequence["sequence_frames"] = len(result.sequence)
+        result.metrics["shot_sequence"] = shot_sequence
         return result

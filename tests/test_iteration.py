@@ -3,7 +3,7 @@ import unittest
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from lsp import MODELS, Capability, Inputs, Runtime
 from lsp.iteration import Candidate, Evaluation, PathTarget, check_trajectory, iterate
@@ -162,6 +162,7 @@ class IterationTests(unittest.TestCase):
         folder = EXAMPLE.parent / "move-object"
         cap = Capability.load(folder)
         defaults = json.loads((folder / "inputs.json").read_text())
+        defaults.pop("goal")
 
         def author(goal, trace):
             if not trace:
@@ -211,6 +212,53 @@ class IterationTests(unittest.TestCase):
         self.assertIn("adapter mismatch", outcome.trace[2].error)
         self.assertNotIn("private", outcome.trace[3].error)
         self.runtime.execute.assert_called_once()
+
+    def test_a_revision_cannot_remove_the_original_goal_or_override_a_missed_contact(
+        self,
+    ):
+        folder = EXAMPLE.parent / "move-object"
+        cap = Capability.load(folder)
+        defaults = json.loads((folder / "inputs.json").read_text())
+        defaults.pop("goal")
+        unbound = Inputs.model_validate_json(json.dumps(defaults))
+        defaults["goal"] = {
+            "targets": [{"seconds": 3, "xy": [0.12, 0.13], "tolerance_px": 1}]
+        }
+        miss = {
+            "evaluation": {
+                "passed": False,
+                "reasons": ["missed"],
+                "targets": [{"offset_px": [3, -2]}],
+            }
+        }
+        hit = {"evaluation": {"passed": True, "reasons": []}}
+
+        def propose(goal, trace):
+            if not trace:
+                return Candidate(cap, inputs=unbound)
+            if len(trace) == 2:
+                self.assertEqual(trace[-1].observation, miss)
+            return Candidate(cap)
+
+        track = Mock()
+        with patch(
+            "lsp.observation.observe_motion", side_effect=[miss, hit]
+        ) as measure:
+            result = self.run_loop(
+                author=propose,
+                inputs=defaults,
+                source="clip",
+                max_total_steps=0,
+                motion_tracker=track,
+            )
+        self.assertIn("cannot drop", result.trace[0].error)
+        self.assertEqual(result.trace[1].error, "missed")
+        self.assertIsNone(result.trace[1].evaluation)
+        self.assertEqual(result.trace[2].observation, hit)
+        self.assertIsNotNone(result.best)
+        self.assertEqual(measure.call_count, 2)
+        self.assertIs(measure.call_args.kwargs["tracker"], track)
+        self.options["evaluator"].assert_called_once()
 
     def test_bad_source_and_shot_hooks_are_free_then_zero_step_is_allowed(self):
         folder = EXAMPLE.parent / "change-setting"

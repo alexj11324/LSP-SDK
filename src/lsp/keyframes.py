@@ -4,23 +4,42 @@ import base64
 import json
 from pathlib import Path
 
-from .contracts import MODELS, Request, ShotProgram
+from .contracts import Request, ShotProgram, is_h3
+from .support import preflight
 
 
-def _check_frames(req, frames):
+def parse_audio(payload):
+    if not isinstance(payload, dict) or "audio" not in payload:
+        return None
+    audio = payload["audio"]
+    if type(audio) is not bool:
+        raise ValueError("audio must be a boolean")
+    return audio
+
+
+def _resolve_audio(payload, audio):
+    if audio is not None and type(audio) is not bool:
+        raise ValueError("audio must be a boolean")
+    payload_audio = parse_audio(payload)
+    if payload_audio is not None:
+        if audio is not None and audio != payload_audio:
+            raise ValueError("conflicting audio option")
+        return payload_audio
+    return audio
+
+
+def _check_frames(req, frames, *, audio=None):
     if not isinstance(frames, dict) or frames.keys() - {"first_frame", "last_frame"}:
         raise ValueError("invalid keyframes")
-    if frames and req.capability.model != MODELS["minimax-h3"]:
-        raise ValueError("keyframes require MiniMax H3")
-    attention = req.capability.attention
-    if frames and attention and (attention.history or 1) > 1:
-        raise ValueError("multi-frame history requires video context without stills")
-    if (
-        attention
-        and (attention.require_first_frame or "last_frame" in frames)
-        and "first_frame" not in frames
-    ):
-        raise ValueError("attention requires a first frame for this run")
+    if audio is not None and type(audio) is not bool:
+        raise ValueError("audio must be a boolean")
+    preflight(
+        req,
+        backend="runpod",
+        first_frame="first_frame" in frames,
+        last_frame="last_frame" in frames,
+        audio=audio,
+    )
 
 
 def _check_size(width, height):
@@ -36,26 +55,39 @@ def _check_budget(frames):
         raise ValueError("keyframes exceed inline limit")
 
 
-def parse_request(payload, *, with_frames):
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+def parse_request(payload, *, with_frames, audio=None):
+    if not isinstance(payload, dict):
+        raise TypeError("expected a request object")
+    effective_audio = _resolve_audio(payload, audio)
+    clean = (
+        {k: v for k, v in payload.items() if k != "audio"}
+        if "audio" in payload
+        else payload
+    )
+    raw = json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode()
     if with_frames and len(raw) > 500_000:
         raise ValueError("request exceeds inline limit")
     req = Request.model_validate_json(raw)
     if isinstance(req.capability.program, ShotProgram):
         raise TypeError("source clips must run locally on the GPU host")
+    if effective_audio is not None and not is_h3(req.capability.model):
+        raise ValueError("audio control is only supported on MiniMax H3")
+    if not with_frames:
+        _check_frames(req, {}, audio=effective_audio)
     return req
 
 
-def attach(payload, first_frame, last_frame):
+def attach(payload, first_frame, last_frame, *, audio=None):
     from PIL import Image, ImageOps
 
-    req = parse_request(payload, with_frames=True)
+    effective_audio = _resolve_audio(payload, audio)
+    req = parse_request(payload, with_frames=True, audio=effective_audio)
     paths = {
         name: path
         for name, path in (("first_frame", first_frame), ("last_frame", last_frame))
         if path is not None
     }
-    _check_frames(req, paths)
+    _check_frames(req, paths, audio=effective_audio)
     frames = {}
     for name, path in paths.items():
         path = Path(path)
@@ -72,11 +104,14 @@ def attach(payload, first_frame, last_frame):
                 "rgb_base64": base64.b64encode(rgb.tobytes()).decode(),
             }
     _check_budget(frames)
-    return {**payload, "keyframes": frames}
+    result = {**payload, "keyframes": frames}
+    if effective_audio is not None:
+        result["audio"] = effective_audio
+    return result
 
 
-def decode(req, frames):
-    _check_frames(req, frames)
+def decode(req, frames, *, audio=None):
+    _check_frames(req, frames, audio=audio)
     for frame in frames.values():
         if not isinstance(frame, dict) or frame.keys() != {
             "width",

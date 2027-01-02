@@ -39,6 +39,27 @@ class CameraPath:
     def time(self):
         return torch.linspace(0, 1, self.frames)
 
+    def window(self, start, stop):
+        """Slice a camera path without renormalizing any motion."""
+        if (
+            type(start) is not int
+            or type(stop) is not int
+            or not 0 <= start < stop <= self.frames
+        ):
+            raise ValueError("camera window outside the source clock")
+        path = CameraPath(stop - start)
+        for name, values in vars(self).items():
+            if isinstance(values, torch.Tensor):
+                setattr(path, name, values[start:stop].clone())
+        return path
+
+    def describe(self):
+        return {
+            key.removeprefix("_"): value.tolist()
+            for key, value in vars(self).items()
+            if isinstance(value, torch.Tensor)
+        }
+
     def _curve(self, value, *, unit=False):
         x = torch.as_tensor(value, dtype=torch.float32, device="cpu")
         if x.ndim == 0:
@@ -84,16 +105,16 @@ class CameraPath:
             raise ValueError("dolly must stay short of the nearest plane")
         return path
 
-    def follow(self, centers, target=(0.5, 0.5)):
+    def follow(self, centers, target=(0.5, 0.5), *, framing="strict"):
         """Recenter the supplied normalized subject positions on an output point."""
         xy = self._track(centers)
+        if framing not in ("strict", "clip") or xy.abs().max() > 1e4:
+            raise ValueError("invalid framing or follow coordinates")
+        if framing == "strict" and not ((xy >= 0) & (xy <= 1)).all():
+            raise ValueError("offscreen tracking requires clip framing")
         point = torch.as_tensor(target, dtype=torch.float32, device="cpu")
-        if (
-            point.shape != (2,)
-            or not ((point >= 0) & (point <= 1)).all()
-            or not ((xy >= 0) & (xy <= 1)).all()
-        ):
-            raise ValueError("centers and target must be in frame")
+        if point.shape != (2,) or not ((point >= 0) & (point <= 1)).all():
+            raise ValueError("follow target must be in frame")
         path = self.pan(*(point - 0.5))
         path._center = self._center + (xy - 0.5)
         return path
@@ -120,7 +141,39 @@ class CameraPath:
             raise ValueError("blur radius cannot be negative")
         return path
 
-    def editor(self, disparity=None, *, missing=None):
+    def project(self, centers, *, disparity=None):
+        """Project a rigid layer to screen centers and relative magnifications.
+
+        A center may be outside the source frame. Compose the view before
+        clipping the subject, so a tracking camera can follow it past an edge.
+        """
+        xy = self._track(centers)
+        if disparity is None and (self._orbit.any() or self._dolly.any()):
+            raise ValueError("depth-dependent motion requires a subject disparity")
+        z = self._curve(0 if disparity is None else disparity, unit=True)
+        scale = self._zoom / (1 - self._dolly * (0.22 + 0.78 * z))
+        position = (xy - self._center) * scale[:, None] + 0.5
+        position = position + self._pan + self._orbit * z[:, None]
+        if not (
+            position.isfinite().all() and scale.isfinite().all() and (scale > 0).all()
+        ):
+            raise ValueError("invalid camera projection")
+        return position, scale
+
+    def project_mask(self, mask, disparity=None):
+        """Map a source-space selection to the output without inventing edge coverage."""
+        mask = torch.as_tensor(mask)
+        if mask.ndim != 3 or mask.shape[0] != self.frames or mask.dtype != torch.bool:
+            raise ValueError("expected a boolean THW mask on the camera clock")
+        edit = self.editor(disparity, _mask_only=True)
+        output = torch.empty_like(mask)
+        for i in range(0, self.frames, 4):
+            span = slice(i, i + 4)
+            projected = edit(mask[None, None, span].float(), i)
+            output[span] = projected[0, 0] >= 0.5
+        return output
+
+    def editor(self, disparity=None, *, missing=None, _mask_only=False):
         """Return a causal stem editor. Optionally write unsupported pixels to bool THW."""
         depth = None if disparity is None else torch.as_tensor(disparity)
         if depth is not None and (
@@ -172,7 +225,7 @@ class CameraPath:
             for j, source in enumerate(features[0].unbind(1)):
                 i = offset + j
                 z = depth[i].to(device) if layered[i] else None
-                image, gap = self._project(source, canvas, i, z)
+                image, gap = self._project(source, canvas, i, z, _mask_only)
                 out[0, :, j].copy_(image)
                 if missing is not None and delay == 0:
                     missing[i].copy_(gap)
@@ -180,7 +233,7 @@ class CameraPath:
 
         return edit
 
-    def _project(self, source, canvas, i, depth):
+    def _project(self, source, canvas, i, depth, mask_only=False):
         center = self._center[i] - 0.5
         pan = self._pan[i]
         zoom = self._zoom[i].item()
@@ -213,12 +266,19 @@ class CameraPath:
             support += alpha
             pixels = base * visible if bands is not None else base
             radius = round(abs(z - self._focus[i].item()) * self._blur[i].item())
-            if radius:
+            if radius and not mask_only:
                 pixels = _blur_plane(pixels, visible, radius)
             if result is None:
-                plate = _fill(pixels, visible) if count < visible.numel() else pixels
+                plate = (
+                    _fill(pixels, visible)
+                    if not mask_only and count < visible.numel()
+                    else pixels
+                )
                 result = F.grid_sample(
-                    plate, grid, padding_mode="border", align_corners=False
+                    plate,
+                    grid,
+                    padding_mode="zeros" if mask_only else "border",
+                    align_corners=False,
                 )
                 del plate
             else:

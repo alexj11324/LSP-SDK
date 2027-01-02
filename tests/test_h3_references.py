@@ -62,7 +62,11 @@ class ReferenceTests(unittest.TestCase):
 
     def runtime(self, **opts):
         return Runtime.local(
-            self.model.id, self.model.revision, references=self.refs, **opts
+            self.model.id,
+            self.model.revision,
+            references=self.refs,
+            audio=False,
+            **opts,
         )
 
     def test_ref2va_joint_steps_preserve_image_prefix_and_audio(self):
@@ -83,7 +87,7 @@ class ReferenceTests(unittest.TestCase):
             patch.object(SequentialPipelineBlocks, "init_pipeline", init),
             patch.object(MiniMaxH3ModularPipeline, "load_components") as load,
         ):
-            pipe = load_pipeline(self.model, references=True)
+            pipe = load_pipeline(self.model, references=True, audio=False)
         self.assertEqual(download.call_args.kwargs["revision"], self.model.revision)
         parts = load.call_args.kwargs["names"]
         self.assertIn("transformer_ref", parts)
@@ -248,3 +252,34 @@ class ReferenceTests(unittest.TestCase):
                 with patch("sys.argv", replay + refs):
                     main()
                 run.assert_called_once()
+
+                # Replaying a muted / INT8 run requires matching --no-audio and --int8-offload.
+                report.write_text(
+                    json.dumps(
+                        {
+                            "request": request.model_dump(mode="json"),
+                            "references": digests,
+                            "custom_hook": False,
+                            "capability_digest": self.cap.digest,
+                            "int8_offload": True,
+                            "execution_plan": {"audio": False, "int8_offload": True},
+                            "audio_source": "silent",
+                        }
+                    )
+                )
+                run.reset_mock()
+                for missing in (refs, refs + ["--no-audio"], refs + ["--int8-offload"]):
+                    with (
+                        patch("sys.argv", replay + missing),
+                        self.assertRaises(SystemExit),
+                    ):
+                        main()
+                run.assert_not_called()
+                with patch(
+                    "sys.argv", replay + refs + ["--no-audio", "--int8-offload"]
+                ):
+                    main()
+                run.assert_called_once()
+                replayed_rt = run.call_args.args[0]
+                self.assertFalse(replayed_rt.adapter.audio)
+                self.assertTrue(replayed_rt.adapter.int8_offload)

@@ -1,0 +1,694 @@
+"""A shared screen, clock and set of tracks for trusted H3 edit programs."""
+
+import hashlib
+import time
+from dataclasses import dataclass
+from functools import partial
+from os import PathLike
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from PIL import Image
+from torch.nn import functional as F
+
+from . import appearance, shot
+from .analysis import analyze
+from .audio import read_audio
+from .camera import background_taps, subject_mask
+from .community import community_only, community_source
+from .contracts import (
+    MODELS,
+    Capability,
+    Inputs,
+    Request,
+    ShotProgram,
+    h3_model,
+    is_h3,
+    is_valid_h3_frames,
+)
+from .object_motion import within_window
+from .optics import CameraPath
+from .repair import repair_release
+from .runtime import Result, Runtime, _sdk_digest, weights
+from .scene import Sample, decode, encode
+from .subject import Subject
+
+
+def _mask(mask, shape):
+    if isinstance(mask, Subject):
+        region = torch.zeros(shape, dtype=torch.bool)
+        region[mask.first : mask.stop] = torch.as_tensor(mask.matte >= 0.5)
+        return region
+    field = torch.as_tensor(mask, device="cpu")
+    if field.shape != shape or field.dtype != torch.bool:
+        raise ValueError("expected a subject or a matching boolean THW mask")
+    return field
+
+
+def _digest(value):
+    data = np.ascontiguousarray(value)
+    digest = hashlib.sha256(f"{data.dtype}:{data.shape}".encode())
+    digest.update(data)
+    return digest.hexdigest()
+
+
+def _source_track(audio):
+    if audio is None or audio is False:
+        return None, None
+    if isinstance(audio, tuple) and len(audio) == 2:
+        pcm, rate = audio
+        if pcm is None and rate is None:
+            return None, None
+        if type(rate) is not int or rate <= 0:
+            raise ValueError("source audio requires a positive integer sample rate")
+        if not isinstance(pcm, torch.Tensor) or not pcm.is_floating_point():
+            raise TypeError("source audio requires a floating torch.Tensor")
+        if pcm.ndim == 3 and pcm.shape[0] == 1:
+            pcm = pcm[0]
+        if pcm.ndim == 1:
+            pcm = pcm[None]
+        if pcm.ndim != 2 or pcm.shape[0] not in (1, 2) or not pcm.shape[1]:
+            raise ValueError(
+                "expected nonempty mono or stereo channel-first source audio"
+            )
+        pcm = pcm.detach().to(device="cpu", dtype=torch.float32).clone().contiguous()
+        if not torch.isfinite(pcm).all():
+            raise ValueError("non-finite source audio samples")
+        return pcm, rate
+    raise ValueError("audio must be None, False, or a (pcm, sample_rate) tuple")
+
+
+@dataclass
+class _Draft:
+    sample: Sample
+    metadata: dict
+    release: torch.Tensor | None = None
+    regions: object | None = None
+    feedback: tuple | None = None
+    repair: tuple | None = None
+
+
+class Scene:
+    """Plan edits in source time. Render all object layers from one frozen source."""
+
+    def __init__(self, source, *, audio=None, **options):
+        self.source_sha256 = None
+        source_audio = _source_track(audio) if audio is not None else (None, None)
+        if isinstance(source, (str, PathLike)):
+            if options.get("fps", 24) != 24:
+                raise ValueError("H3 source clips use 24 fps")
+            source_path = source
+            _, source, info = shot.read_clip(source_path)
+            self.source_sha256 = info["sha256"]
+            if audio is None:
+                source_audio = read_audio(source_path, frames=len(source), fps=24)
+        self._source_audio = source_audio
+        self._rgb_sha256 = hashlib.sha256(np.ascontiguousarray(source)).hexdigest()
+        self.analysis = analyze(source, **options)
+        self.frames = self.analysis.frames
+        self.fps = self.analysis.fps
+        self.size = self.frames.shape[2:0:-1]
+        self.camera = CameraPath(len(self.frames))
+        self._subjects = {}
+        self._order = ()
+
+    def find(self, name):
+        if name not in self._subjects:
+            self._subjects[name] = Subject(self.analysis.find(name), self.fps)
+        else:
+            self._subjects[name].track = self.analysis.find(name)
+        return self._subjects[name]
+
+    def stack(self, *names):
+        """Declare the back-to-front order of overlapping target subjects."""
+        if len(set(names)) != len(names) or any(
+            name not in self._subjects for name in names
+        ):
+            raise ValueError("expected distinct subject names from this scene")
+        self._order = names
+        return self
+
+    def world(self, cameras, depth, *, units):
+        """Ground this scene's existing measurements using calibrated axial depths."""
+        from .world import WorldScene
+
+        return WorldScene(self.analysis, cameras, depth, units=units)
+
+    def replace(self, original, donor):
+        """Remove one track and place a copy of another on its path."""
+        a, b = self.find(original), self.find(donor)
+        if a is b or a.mode or b.mode or a.locked:
+            raise ValueError(
+                "select distinct unedited tracks and an unlocked destination"
+            )
+        path = a.path
+        b.during(a.first, a.stop).copy(path)
+        a.remove()
+        return b
+
+    def plan(self, camera=None):
+        """Resolve the final screen coordinates and check every requirement before model loading."""
+        if camera is not None and (
+            not isinstance(camera, CameraPath) or camera.frames != len(self.frames)
+        ):
+            raise ValueError("camera and source must share a frame clock")
+        if (
+            hashlib.sha256(np.ascontiguousarray(self.frames)).hexdigest()
+            != self._rgb_sha256
+        ):
+            raise ValueError("source RGB changed after analysis")
+        plans = {}
+        for obj in self._subjects.values():
+            obj.track = self.analysis.find(obj.name)
+            if not obj.mode:
+                continue
+            if any(obj.first < cut < obj.stop for cut in self.analysis.cuts):
+                raise ValueError("split the object edit at the scene cut")
+            if any(p is None for p in obj.centers):
+                raise ValueError(
+                    f"{obj.name} is missing in the selected source interval"
+                )
+            disparity = None
+            if self.analysis.depth is not None and camera is not None:
+                depth = self.analysis.depth[obj.first : obj.stop]
+                disparity = [
+                    float(np.median(d[m >= 0.5])) for d, m in zip(depth, obj.matte)
+                ]
+            plans[obj.name] = obj.plan(camera, disparity=disparity)
+        return plans
+
+    def compile(self, stem, *, camera=None, align=False, protect=None, grade=None):
+        """Build chunked H3 editors without running the VAE or denoiser."""
+        return _Layers(self, self.plan(camera), stem, camera, align, protect, grade)
+
+    def render(
+        self,
+        *,
+        camera=None,
+        align=False,
+        protect=None,
+        grade=None,
+        redraw=None,
+        appearance=None,
+        feedback=None,
+        auto_repair=False,
+        vae=None,
+        runtime=None,
+        seed=42,
+        max_steps=0,
+        audio=None,
+    ):
+        """Execute the scene, optionally resampling selected cells and fitting references."""
+        if not is_valid_h3_frames(len(self.frames)) or self.fps != 24:
+            raise ValueError(
+                "H3 rendering requires a valid H3 frame count (124..345, 17*n+5) at 24 fps"
+            )
+        model = h3_model(frames=len(self.frames))
+        model.grid_shape(self.size)
+        plans = self.plan(camera)
+        if type(auto_repair) is not bool:
+            raise TypeError("auto_repair must be boolean")
+        if auto_repair and (camera is not None or feedback is not None):
+            raise ValueError(
+                "automatic repair requires a fixed view without explicit feedback"
+            )
+        if appearance is not None:
+            from .semantic import Appearance
+
+            if not isinstance(appearance, Appearance) or redraw is not None:
+                raise ValueError("choose one Appearance or Redraw program")
+            redraw = Redraw(appearance.prompt, steps=appearance.steps)
+        if not (
+            plans or camera or grade or redraw or feedback is not None or auto_repair
+        ):
+            raise ValueError("no edit requested")
+        if feedback is not None:
+            feedback = _mask(feedback, self.frames.shape[:3])
+            if not feedback.any() or camera is not None:
+                raise ValueError(
+                    "feedback needs visible reference pixels in the original view"
+                )
+        if protect is not None:
+            protect = _mask(protect, self.frames.shape[:3])
+        if camera is not None:
+            camera.editor(self.analysis.depth)
+
+        def prepare(vae):
+            layers = _Layers(
+                self, plans, vae.encoder.conv_in, camera, align, protect, grade
+            )
+            frames = layers.frames
+            taps = layers.taps if layers.active else None
+            release = regions = None
+            if appearance is not None:
+                regions = appearance.compile(
+                    layers.support.shape,
+                    protect=layers.protected | layers.identity,
+                    resolve=layers.output_mask,
+                )
+                release = regions.release
+            draft = encode(
+                vae, model, frames, edit_features=taps, separate_time=taps is not None
+            )
+            metadata = layers.report()
+            metadata.update(
+                source_sha256=self.source_sha256,
+                source_rgb_sha256=self._rgb_sha256,
+                encoder_features=layers.active,
+            )
+            prepared = _Draft(draft, metadata, release, regions)
+            if redraw is not None and regions is None:
+                prepared.release, selected = redraw.selection(layers)
+                if not prepared.release.any():
+                    raise ValueError("redraw has no editable latent cells")
+                metadata["redraw"] = {
+                    "prompt": redraw.prompt,
+                    "strength": redraw.strength,
+                    "selection_sha256": _digest(selected),
+                }
+            if feedback is not None:
+                constrained = (
+                    layers.protected
+                    | layers.identity
+                    | layers.occupied
+                    | layers.vacated
+                )
+                editable = subject_mask(feedback.float()) & ~subject_mask(
+                    constrained.float()
+                )
+                if not editable.any():
+                    raise ValueError("feedback contains no writable latent cells")
+                metadata["reference_mask_sha256"] = _digest(feedback)
+                prepared.feedback = (frames, feedback, editable)
+            if auto_repair:
+                protected = layers.protected | layers.identity | layers.support
+                if prepared.release is not None:
+                    from .regions import _windows
+
+                    for span, cells in zip(
+                        _windows(len(frames)), prepared.release, strict=True
+                    ):
+                        protected[span] |= (
+                            (cells > 0)
+                            .repeat_interleave(16, 0)
+                            .repeat_interleave(16, 1)
+                        )
+                prepared.repair = (frames, protected)
+            return prepared
+
+        return _render(
+            self.size,
+            prepare,
+            redraw,
+            vae,
+            runtime,
+            seed,
+            max_steps,
+            source_audio=self._source_audio,
+            audio=audio,
+            model=model,
+        )
+
+
+def _render(
+    size,
+    prepare,
+    redraw,
+    vae,
+    runtime,
+    seed,
+    max_steps,
+    *,
+    source_audio=(None, None),
+    audio=None,
+    model=None,
+):
+    """Use the same budgets, model checks and decoder for all local scene programs."""
+    if not (audio is None or audio is False or audio == "generated"):
+        raise ValueError("audio must be None, False, or 'generated'")
+    model = MODELS["minimax-h3"] if model is None else model
+    if not is_h3(model):
+        raise ValueError("expected a MiniMax H3 model")
+    if runtime is not None and not is_h3(runtime.adapter.model):
+        raise ValueError("expected a MiniMax H3 runtime")
+    req = None if redraw is None else redraw.request(size, seed, max_steps, model=model)
+    if audio == "generated":
+        if req is None:
+            raise ValueError(
+                "generated audio requires a redraw or appearance denoising pass"
+            )
+        if runtime is not None and getattr(runtime.adapter, "audio", True) is False:
+            raise ValueError("generated audio requires a runtime with audio enabled")
+    if req is not None:
+        if runtime is None:
+            rt_options = {}
+            if audio is False:
+                rt_options["audio"] = False
+            if model.frames != MODELS["minimax-h3"].frames:
+                rt_options["frames"] = model.frames
+            runtime = Runtime.local(model.id, model.revision, **rt_options)
+        runtime.plan(req, source=True, capture=True)
+    if type(seed) is not int or not 0 <= seed < 2**63 or type(max_steps) is not int:
+        raise ValueError("expected an integer seed and step budget")
+    if req is None and max_steps:
+        raise ValueError("denoising requires a redraw instruction")
+    if (
+        req is None
+        and runtime is not None
+        and any(
+            getattr(runtime.adapter, role, ())
+            for role in ("pictures", "references", "keyframes")
+        )
+    ):
+        raise ValueError("image conditioning requires a compatible denoising pass")
+    implementation = _sdk_digest()
+    begin = time.monotonic()
+    supplied = vae
+    if vae is None:
+        vae, reused = shot._acquire_vae(runtime)
+        if reused:
+            supplied = vae
+    components = SimpleNamespace(components={"vae": vae})
+    before = weights(components)
+    prepared = prepare(vae)
+    metadata = prepared.metadata
+    refine = prepared.feedback is not None or prepared.repair is not None
+    if weights(components) != before:
+        raise RuntimeError("encoder weights changed")
+    if req is not None:
+        # Free the standalone encoder before loading the denoiser.
+        del vae, components
+        if prepared.regions is None:
+            result = shot._guided(runtime, req, prepared.sample, prepared.release)
+        else:
+            with runtime._lock:
+                if runtime._tainted:
+                    raise RuntimeError("model parameters changed")
+                with prepared.regions.attention(runtime.adapter.load()):
+                    result = shot._guided(
+                        runtime, req, prepared.sample, prepared.release
+                    )
+            metadata["appearance"] = prepared.regions.report()
+        # The inner re-noising request alone cannot reproduce this scene.
+        for key in ("request", "capability_digest", "execution_plan"):
+            if key in result.metrics:
+                result.metrics["sampler_" + key] = result.metrics.pop(key)
+        if refine:
+            # Never move shared sampler components outside the runtime lock.
+            vae = supplied if supplied is not None else shot.load_vae()
+            components = SimpleNamespace(components={"vae": vae})
+            if weights(components) != before:
+                raise RuntimeError("feedback requires the original frozen VAE")
+    else:
+        result = Result([], {}, model.revision, prepared.sample)
+    if prepared.feedback is not None:
+        from .refine import refine_region
+
+        frames, feedback, editable = prepared.feedback
+        result.sample, metadata["feedback"] = refine_region(
+            vae,
+            result.sample,
+            frames,
+            feedback,
+            editable=editable,
+        )
+    if prepared.repair is not None:
+        from .repair import auto_repair
+
+        frames, protected = prepared.repair
+        result.sample, metadata["auto_repair"] = auto_repair(
+            vae, result.sample, frames, protect=protected
+        )
+    if req is None or refine:
+        result._decoded(decode(vae, result.sample))
+        if weights(components) != before:
+            raise RuntimeError("decoder weights changed")
+    muted = audio is False or (
+        runtime is not None and getattr(runtime.adapter, "audio", True) is False
+    )
+    if muted:
+        result._use_source_audio((None, None))
+    elif audio == "generated":
+        result.metrics.setdefault(
+            "audio_source", "generated" if result.audio is not None else "silent"
+        )
+    elif source_audio is not None and source_audio[0] is not None:
+        result._use_source_audio(source_audio)
+    elif req is None:
+        result._use_source_audio((None, None))
+    else:
+        result.metrics.setdefault(
+            "audio_source", "generated" if result.audio is not None else "silent"
+        )
+    if community_only():
+        metadata["weights_source"] = community_source()
+    result.metrics.update(
+        **metadata,
+        sdk_source_sha256=implementation,
+        model_revision=model.revision,
+        seed=seed,
+        generator="MiniMax H3",
+        custom_hook=True,
+        fps=24,
+        steps=0 if req is None else req.capability.steps,
+        encoder={"weights_before": before, "weights_after": before},
+        seconds=time.monotonic() - begin,
+    )
+    return result
+
+
+class Redraw:
+    """Prompt-guided resampling inside an explicit mask or newly revealed areas."""
+
+    def __init__(self, prompt, *, mask=None, strength=0.65, steps):
+        if type(strength) not in (int, float) or not 0 < strength <= 1:
+            raise ValueError("expected strength in (0, 1]")
+        self.prompt, self.mask, self.strength, self.steps = (
+            prompt,
+            mask,
+            strength,
+            steps,
+        )
+
+    def request(self, size, seed, max_steps, *, model=None):
+        model = MODELS["minimax-h3"] if model is None else model
+        if not is_h3(model):
+            raise ValueError("expected a MiniMax H3 model")
+        cap = Capability(
+            schema_id="lsp.capability/v1",
+            id="local-redraw",
+            version="1.0.0",
+            sdk="0.1.0",
+            model=model,
+            steps=self.steps,
+            program=ShotProgram(op="change-setting", clean=True),
+        )
+        inputs = Inputs(
+            prompt=self.prompt,
+            target_region=(0, 0, 1, 1),
+            resolution=f"{size[0]}x{size[1]}",
+        )
+        return Request(
+            capability=cap, inputs=inputs, seed=seed, max_inference_steps=max_steps
+        )
+
+    def selection(self, layers):
+        if self.mask is None:
+            selected = layers.vacated | layers.missing
+            selected = F.max_pool2d(selected.float(), 5, 1, 2).bool()
+            locked = layers.protected | layers.identity | layers.occupied
+        else:
+            selected = layers.output_mask(self.mask, layers.support.shape)
+            locked = layers.protected | layers.identity
+        return repair_release(
+            selected, protect=locked, strength=self.strength
+        ), selected & ~locked
+
+
+class _Layers:
+    """Erase first, move the viewpoint, then sample every donor from the original."""
+
+    def __init__(self, scene, plans, stem, camera, align, protect, grade):
+        shape = scene.frames.shape[:3]
+        if type(align) is not bool:
+            raise ValueError("align must be a boolean")
+        self.frames = [Image.fromarray(f) for f in scene.frames]
+        self.protected = (
+            torch.zeros(shape, dtype=torch.bool)
+            if protect is None
+            else _mask(protect, shape)
+        )
+        source_protected = self.protected
+        self.support = torch.full(shape, camera is not None, dtype=torch.bool)
+        self.vacated = torch.zeros_like(self.support)
+        self.occupied = torch.zeros_like(self.support)
+        self.identity = torch.zeros_like(self.support)
+        self.missing = torch.zeros_like(self.support)
+        self.layers, self.erase, self.records = [], [], {}
+        self.scene, self.view, self.placements = scene, camera, {}
+        self.details = {
+            "camera": camera.describe() if camera is not None else None,
+            "alignment": scene.analysis.camera_offsets.tolist() if align else None,
+            "protect_sha256": _digest(self.protected) if protect is not None else None,
+        }
+        self.color = None
+        if grade is not None:
+            params = dict(grade)
+            mask = params.pop("mask", None)
+            selection = (
+                torch.ones_like(self.support) if mask is None else _mask(mask, shape)
+            )
+            selection = selection & ~source_protected
+            self.color = appearance.grade(self.frames, stem, mask=selection, **params)
+            self.details["grade"] = {
+                key: _digest(value)
+                if key == "reference"
+                else np.asarray(value).tolist()
+                for key, value in params.items()
+                if value is not None
+            }
+            self.details["grade"]["stage"] = appearance.GRADE_STAGE
+            if params.get("reference") is not None:
+                self.details["grade"]["reference_role"] = "stem_feature_statistics"
+            self.details["grade"]["mask_sha256"] = _digest(selection)
+            self.support |= selection
+        active = [obj for obj in scene._subjects.values() if obj.mode]
+        if scene._order:
+            targets = {obj.name for obj in active if obj.mode != "remove"}
+            if set(scene._order) != targets:
+                raise ValueError(
+                    "stack must list all pasted objects from back to front"
+                )
+            order = {name: i for i, name in enumerate(scene._order)}
+            active.sort(key=lambda obj: order.get(obj.name, -1))
+        hidden = self.protected.numpy().astype(np.float32) if active else None
+        for obj in scene._subjects.values():
+            if obj.mode:
+                span = slice(obj.first, obj.stop)
+                np.maximum(hidden[span], obj.matte, out=hidden[span])
+            if obj.locked and obj.mode in (None, "copy"):
+                self.identity |= _mask(obj, shape)
+        if camera is not None:
+            if protect is not None:
+                self.protected = camera.project_mask(
+                    self.protected, scene.analysis.depth
+                )
+            if self.identity.any():
+                self.identity = camera.project_mask(self.identity, scene.analysis.depth)
+        plates = {}
+        for obj in active:
+            start, stop = obj.first, obj.stop
+            span = slice(start, stop)
+            inputs = plans[obj.name]
+            if (start, stop) not in plates:
+                offsets = None
+                if align:
+                    observed = scene.analysis.camera_offsets[span]
+                    offsets = observed - observed[0]
+                plates[start, stop] = background_taps(
+                    self.frames[span], hidden[span], stem, offsets=offsets
+                )
+            bg = plates[start, stop]
+            fixed = (
+                source_protected[span].float().numpy() if protect is not None else None
+            )
+            if obj.mode != "copy":
+                eraser, _, erased, record = shot._object_layer(
+                    inputs, obj.matte, bg, fixed, "remove"
+                )
+                self.erase.append(within_window(eraser, start, stop))
+                self.vacated[span] |= erased
+                self.support[span] |= erased
+            if obj.mode != "remove":
+                copier, alpha, changed, record = shot._object_layer(
+                    inputs,
+                    obj.matte,
+                    bg,
+                    fixed,
+                    "copy",
+                    warp=obj._warp,
+                    destination_protected=self.protected[span].float()
+                    if camera is not None and protect is not None
+                    else None,
+                )
+                visible = torch.ones(shape[0], dtype=torch.bool)
+                if obj._occluded is not None:
+                    visible[span] = ~torch.as_tensor(obj._occluded, dtype=torch.bool)
+                    record["occluded"] = obj._occluded.tolist()
+                    if obj._occluded[0]:
+                        record["output_seed"] = None
+                self.layers.append((within_window(copier, start, stop), visible))
+                placed = (alpha > 0) & visible[span, None, None] & ~self.protected[span]
+                if not scene._order and (placed & self.occupied[span]).any():
+                    raise ValueError(
+                        "overlapping targets need scene.stack in back-to-front order"
+                    )
+                for mask in self.placements.values():
+                    mask[span] &= ~placed
+                destination = torch.zeros_like(self.support)
+                destination[span] = placed
+                self.placements[obj] = destination
+                self.occupied[span] |= placed
+                self.support[span] |= changed & placed
+                if obj.locked:
+                    self.identity[span] |= placed
+            record["binding"] = obj.track.describe()
+            record["mask_sha256"] = _digest(obj.matte)
+            record["identity_locked"] = obj.locked
+            record.update(
+                mode=obj.mode, frames=[start, stop], target_region=inputs.target_region
+            )
+            self.records[obj.name] = record
+        self.camera = None
+        if camera is not None:
+            if self.vacated.any():
+                self.vacated = camera.project_mask(self.vacated, scene.analysis.depth)
+            self.camera = camera.editor(scene.analysis.depth, missing=self.missing)
+        self.active = bool(self.color or self.erase or self.layers or self.camera)
+
+    def output_mask(self, value, shape):
+        if not isinstance(value, Subject):
+            return _mask(value, shape)
+        if self.scene._subjects.get(value.name) is not value or value.mode == "remove":
+            raise ValueError("expected a visible subject in this scene")
+        if value in self.placements:
+            return self.placements[value]
+        mask = _mask(value, shape)
+        return (
+            mask
+            if self.view is None
+            else self.view.project_mask(mask, self.scene.analysis.depth)
+        )
+
+    @property
+    def taps(self):
+        return tuple(partial(self._apply, delay=d) for d in range(3))
+
+    def _apply(self, features, offset, *, delay):
+        original = self.color[delay](features, offset) if self.color else features
+        canvas = original
+        for remove in self.erase:
+            canvas = remove[delay](canvas, offset)
+        if self.camera is not None:
+            canvas = self.camera(canvas, offset, delay=delay)
+        span = slice(offset, offset + features.shape[2])
+        for paste, visible in self.layers:
+            changed = paste[delay](original, offset, canvas=canvas)
+            keep = self.protected[span] | ~visible[span, None, None]
+            canvas = torch.where(keep.to(features.device)[None, None], canvas, changed)
+        return canvas
+
+    def report(self):
+        result = {
+            **self.details,
+            "objects": self.records,
+            "layer_order": [
+                name for name, info in self.records.items() if info["mode"] != "remove"
+            ],
+            "camera_edit": self.camera is not None,
+            "missing_pixels": int(self.missing.sum()),
+        }
+        if len(self.records) == 1:
+            result["motion"] = next(iter(self.records.values()))
+        return result

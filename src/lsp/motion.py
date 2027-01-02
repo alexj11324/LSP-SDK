@@ -6,6 +6,8 @@ from typing import NamedTuple
 
 from pydantic import ConfigDict, StrictFloat, TypeAdapter
 
+from .contracts import H3_MAX_FRAMES
+
 _scalar = TypeAdapter(StrictFloat, config=ConfigDict(allow_inf_nan=False))
 _point = TypeAdapter(
     tuple[StrictFloat, StrictFloat], config=ConfigDict(allow_inf_nan=False)
@@ -62,8 +64,8 @@ def plan_path(
     framing="strict",
 ):
     """Solve for the initial velocity given two stabilized endpoints and acceleration."""
-    if type(frames) is not int or not 2 <= frames <= 124:
-        raise ValueError("a path requires 2 to 124 frames")
+    if type(frames) is not int or not 2 <= frames <= H3_MAX_FRAMES:
+        raise ValueError(f"a path requires 2 to {H3_MAX_FRAMES} frames")
     low, high = _bounds(framing)
     x0, y0 = _point.validate_python(start)
     x1, y1 = _point.validate_python(end)
@@ -84,7 +86,7 @@ def plan_path(
 
 def _fps(value):
     value = _scalar.validate_python(value)
-    if value <= 0 or not math.isfinite(124 / value):
+    if value <= 0 or not math.isfinite(H3_MAX_FRAMES / value):
         raise ValueError("expected a positive frame rate")
     return value
 
@@ -97,8 +99,13 @@ def _timeline(times, fps, unit):
         frame = _scalar.validate_python(time)
         if unit == "seconds":
             frame *= fps
-        if not 0 <= frame <= 123 + 1e-9 or abs(frame - round(frame)) > 1e-9:
-            raise ValueError("event must fall exactly on frame 0 to 123")
+        if (
+            not 0 <= frame <= H3_MAX_FRAMES - 1 + 1e-9
+            or abs(frame - round(frame)) > 1e-9
+        ):
+            raise ValueError(
+                f"event must fall exactly on frame 0 to {H3_MAX_FRAMES - 1}"
+            )
         if ticks and round(frame) <= ticks[-1]:
             raise ValueError("event times must increase strictly")
         ticks.append(round(frame))
@@ -142,8 +149,8 @@ def plan_inertia(
     start, velocity, frames, *, fps=24, acceleration=(0, 0), framing="strict"
 ):
     """Continue from a known velocity in normalized image units/s."""
-    if type(frames) is not int or not 2 <= frames <= 124:
-        raise ValueError("a path requires 2 to 124 frames")
+    if type(frames) is not int or not 2 <= frames <= H3_MAX_FRAMES:
+        raise ValueError(f"a path requires 2 to {H3_MAX_FRAMES} frames")
     dt = (frames - 1) / _fps(fps)
     p, v, a = map(_point.validate_python, (start, velocity, acceleration))
     end = tuple(x + dt * (u + 0.5 * dt * g) for x, u, g in zip(p, v, a))
@@ -362,8 +369,8 @@ def plan_rebound(
     Restitution scales only normal speed at contact and at subsequent floor hits.
     ground_y is the center's floor limit; horizontal sliding is frictionless.
     """
-    if type(frames) is not int or not 3 <= frames <= 124:
-        raise ValueError("a rebound requires 3 to 124 frames")
+    if type(frames) is not int or not 3 <= frames <= H3_MAX_FRAMES:
+        raise ValueError(f"a rebound requires 3 to {H3_MAX_FRAMES} frames")
     if type(contact_frame) is not int or not 0 < contact_frame < frames - 1:
         raise ValueError("contact_frame must be strictly inside the clip")
     low, high = _bounds(framing)

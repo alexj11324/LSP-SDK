@@ -1,13 +1,15 @@
 """Trusted local programs. A sample holds clean, normalized latents on CPU."""
 
+import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 
 import torch
 from torch.nn import functional as F
 
-from .contracts import MODELS, Model, Program
+from .audio import read_regular_bytes, write_private_exclusive
+from .contracts import MODELS, Model, Program, is_h3
 from .ops import checked, region_mask
 
 
@@ -73,26 +75,45 @@ class Sample:
             {"grid": self.grid.contiguous()},
             metadata={"model": self.model.model_dump_json()},
         )
-        with Path(path).open("xb") as stream:
-            stream.write(data)
+        return write_private_exclusive(path, data)
 
     @classmethod
-    def load(cls, path):
-        from safetensors import safe_open
+    def load(cls, path, *, expected_digest: str | None = None):
+        from safetensors import SafetensorError
+        from safetensors.torch import load
 
-        with safe_open(path, framework="pt", device="cpu") as source:
-            model = Model.model_validate_json(
-                (source.metadata() or {}).get("model", "")
-            )
-            if model not in MODELS.values() or source.keys() != ["grid"]:
-                raise ValueError("unsupported sample format or model")
-            shape = source.get_slice("grid").get_shape()
-            scale = 8 if model == MODELS["wan"] else 16
-            if len(shape) != 5 or tuple(shape) != model.grid_shape(
-                (shape[4] * scale, shape[3] * scale)
-            ):
-                raise ValueError("incompatible sample grid")
-            return cls(model, source.get_tensor("grid"))
+        raw = read_regular_bytes(path)
+        if expected_digest is not None and (
+            not isinstance(expected_digest, str)
+            or hashlib.sha256(raw).hexdigest() != expected_digest
+        ):
+            raise ValueError("untrusted sample digest")
+        if len(raw) < 8:
+            raise ValueError("unsupported sample format or model")
+        header_len = int.from_bytes(raw[:8], "little")
+        if 8 + header_len > len(raw):
+            raise ValueError("unsupported sample format or model")
+        try:
+            header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+            tensors = load(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError, SafetensorError) as exc:
+            raise ValueError("unsupported sample format or model") from exc
+        metadata = header.get("__metadata__") if isinstance(header, dict) else None
+        model = Model.model_validate_json(
+            (metadata or {}).get("model", "") if isinstance(metadata, dict) else ""
+        )
+        if (model not in MODELS.values() and not is_h3(model)) or set(
+            tensors.keys()
+        ) != {"grid"}:
+            raise ValueError("unsupported sample format or model")
+        grid = tensors["grid"]
+        shape = tuple(grid.shape)
+        scale = 8 if model == MODELS["wan"] else 16
+        if len(shape) != 5 or shape != model.grid_shape(
+            (shape[4] * scale, shape[3] * scale)
+        ):
+            raise ValueError("incompatible sample grid")
+        return cls(model, grid)
 
     def guide(self, release, *, seed, clean=False):
         """Hold a cell while sigma > release. Zero keeps it through the final step.
@@ -115,7 +136,7 @@ class Sample:
             raise ValueError("expected a THW release map in [0, 1] and a valid seed")
         levels = release.detach().clone()
         if clean:
-            if self.model != MODELS["minimax-h3"]:
+            if not is_h3(self.model):
                 raise ValueError("clean anchors require MiniMax H3")
 
             def prepare(x, noise, step, sigma, inputs, anchor_time):
@@ -252,6 +273,9 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
     if len(frames) != model.frames or any(f.size != frames[0].size for f in frames):
         raise ValueError("expected a full sample with equal-sized frames")
     model.grid_shape(frames[0].size)
+    ensure = getattr(vae, "_lsp_ensure_onloaded", None)
+    if callable(ensure):
+        ensure()
     vae.eval().requires_grad_(False)
     from torchvision.transforms.functional import pil_to_tensor
 
@@ -259,7 +283,7 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
         [pil_to_tensor(f.convert("RGB")) for f in frames], dim=1
     ).unsqueeze(0)
     pixels = pixels.to(device=vae.device, dtype=vae.dtype)
-    h3 = model == MODELS["minimax-h3"]
+    h3 = is_h3(model)
     if h3:
         mean, std = _pixel_stats(pixels)
         pixels = (pixels / 255 - mean) / std
@@ -327,6 +351,9 @@ def decode(vae, sample):
     """Decode normalized source latents without loading a denoiser."""
     from torchvision.transforms.functional import to_pil_image
 
+    ensure = getattr(vae, "_lsp_ensure_onloaded", None)
+    if callable(ensure):
+        ensure()
     z = sample.grid.to(device=vae.device, dtype=vae.dtype)
     if sample.model.frames == 1:
         z = F.pixel_shuffle(z.squeeze(2), 2).unsqueeze(2)
@@ -338,7 +365,7 @@ def decode(vae, sample):
         or not torch.isfinite(rgb).all()
     ):
         raise ValueError("invalid decoded media")
-    if sample.model == MODELS["minimax-h3"]:
+    if is_h3(sample.model):
         mean, std = _pixel_stats(rgb)
         rgb = (rgb.float() * std + mean).clamp(0, 1).mul(255).round().byte()
     else:

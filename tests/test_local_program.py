@@ -1,6 +1,7 @@
 import json
 import tempfile
 from dataclasses import replace
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
@@ -116,6 +117,19 @@ class LocalTests(TestCase):
                 self.invoke()
         finally:
             apply_edit.__code__ = original
+
+    def test_copying_an_unchanged_program_with_nested_code_keeps_the_binding(self):
+        def copy_to(name):
+            path = self.helper.with_name(name)
+            path.write_text(
+                "def run(inputs, **opts):\n    return sum(i for i in [inputs.amount])\n"
+            )
+            spec = spec_from_file_location("example", path)
+            module = module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return replace(self.local, function=module.run).manifest()
+
+        self.assertEqual(copy_to("first.py"), copy_to("second.py"))
 
     def test_no_executable_manifest_or_implicit_binding(self):
         for bad in ({"input_schema": BaseModel}, {"function": lambda x: x}):

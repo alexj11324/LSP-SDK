@@ -40,7 +40,7 @@ class KinematicsTests(unittest.TestCase):
             [1, 2],
             [0, 1, 1],
             [0, 3, 2],
-            [0, 124],
+            [0, 345],
             [0, True],
             [0, 1.5],
         ):

@@ -107,6 +107,19 @@ proposal. Return that candidate again with the same runtime, seed and source
 to reuse the request. Traces include prompts and selections. Review them before
 sharing.
 
+## Enforce the original motion goal
+
+For a source edit, supply a [goal](goals.md) in the original inputs. A
+candidate that changes or drops it is rejected before execution. After a
+render the loop encodes the result in a temporary directory and [tracks the
+output](observation.md). Pass `motion_tracker=` to choose a trusted tracker
+instead of SAM2. A missed constraint skips scoring and returns
+`trace[-1].observation` with the measured path, missed frames and signed
+target offsets. The author can revise the program on the next attempt.
+The loop cannot turn a failed motion check into a pass using a high score.
+A tracker or encoding exception stops the loop. Keep a separate record of
+any rejected media the application needs after the attempt.
+
 ## Check measured motion
 
 Measure the subject independently in the source and rendered frames, for example

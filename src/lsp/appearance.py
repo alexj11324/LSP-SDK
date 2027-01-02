@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from .contracts import H3_MAX_FRAMES
 from .ops import checked
 from .scene import _pixel_stats
 
@@ -54,8 +55,10 @@ def grade(
     incoming bias-free convolution responses, without a guarantee of RGB color.
     """
     total = len(frames)
-    if not 1 <= total <= 124 or not all(isinstance(f, Image.Image) for f in frames):
-        raise ValueError("expected 1 to 124 PIL frames")
+    if not 1 <= total <= H3_MAX_FRAMES or not all(
+        isinstance(f, Image.Image) for f in frames
+    ):
+        raise ValueError(f"expected 1 to {H3_MAX_FRAMES} PIL frames")
     w, h = frames[0].size
     if min(w, h) < 2 or any(f.size != (w, h) for f in frames):
         raise ValueError("expected matching frames at least two pixels wide and high")
@@ -98,8 +101,14 @@ def grade(
         raise ValueError("reference_mix requires a reference")
     means = _reference_means(reference, stem) if reference is not None else None
 
-    # Weight each output channel by its filter energy in the input and opponent axes.
+    mean, std = _pixel_stats(stem.weight.detach().float().cpu())
+    mean_over_std = (mean / std).reshape(3)
+
+    # Weight each output channel by its filter energy in the input and opponent axes,
+    # and precompute each tap's response to mean/std so multiplicative controls act in
+    # black-anchored linear RGB coordinates: K * (p / std) = K * u + K * (mean / std).
     scales = []
+    black_offsets = []
     for kernel in stem.weight.detach().float().cpu().unbind(2)[::-1]:
         energy = kernel.square().sum((2, 3))
         total_energy = energy.sum(1, keepdim=True).clamp_min(1e-20)
@@ -110,6 +119,14 @@ def grade(
         scales.append(
             color[:, :, None, None] * (1 + (sat - 1) * fraction[None, :, None, None])
         )
+        black_offsets.append((kernel.sum((2, 3)) @ mean_over_std).view(1, -1, 1, 1))
+
+    neutral_scale = (
+        bool((ev == 0).all())
+        and bool((light == 0).all())
+        and bool((sat == 1).all())
+        and bool((gain == 1).all())
+    )
 
     @torch.no_grad()
     def edit(features, offset, *, delay):
@@ -122,7 +139,7 @@ def grade(
         ):
             raise ValueError("expected an aligned H3 feature chunk")
         span = slice(offset, offset + count)
-        if not mask[span].any():
+        if not mask[span].any() or (means is None and neutral_scale):
             return features
         device = features.device
         alpha = mask[span, None].to(device, torch.float32)
@@ -132,15 +149,20 @@ def grade(
             mass = alpha.sum((2, 3), keepdim=True).clamp_min(1e-12)
             average = (base * alpha).sum((2, 3), keepdim=True) / mass
             response = base + (means[delay].to(device) - average) * mix[span].to(device)
-        stops = ev[span].to(device)
-        if light[span].any():
-            x, y = position[span].to(device).split(1, dim=1)
-            dx = (torch.arange(w, device=device) + 0.5 - x * w) / h
-            dy = (torch.arange(h, device=device)[:, None] + 0.5 - y * h) / h
-            stops = stops + light[span].to(device) / (
-                1 + (dx.square() + dy.square()) / radius[span].to(device).square()
-            )
-        scaled = response * scales[delay][span].to(device) * stops.exp2()
+        if neutral_scale:
+            scaled = response
+        else:
+            stops = ev[span].to(device)
+            if light[span].any():
+                x, y = position[span].to(device).split(1, dim=1)
+                dx = (torch.arange(w, device=device) + 0.5 - x * w) / h
+                dy = (torch.arange(h, device=device)[:, None] + 0.5 - y * h) / h
+                stops = stops + light[span].to(device) / (
+                    1 + (dx.square() + dy.square()) / radius[span].to(device).square()
+                )
+            zero = black_offsets[delay].to(device)
+            factor = scales[delay][span].to(device) * stops.exp2()
+            scaled = response * factor + zero * (factor - 1.0)
         out = torch.lerp(base, scaled, alpha).to(features.dtype)
         return checked(features, out.transpose(0, 1).unsqueeze(0))
 

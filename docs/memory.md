@@ -135,3 +135,47 @@ assert len(sequence) == 328
 ```
 
 Use each actual [continuation program](h3.md#continue-a-shot) and its 124 decoded frames at 24 fps. Each program cuts the **preceding shot** at `after_frames` (default 124) and drops the repeated prefix of the new shot. Supported overlaps are 5, 22, 39, 56, 73 and 90 decoded frames. A cut cannot move back into a prefix already discarded at an earlier join. Use equal-size images and each result's `frames` rather than its accumulated `sequence`. The function joins frame references in memory. It does not run the model, verify frame timestamps, infer continuity from pixels or blend seams.
+
+## Transfer a sparse latent delta across runs
+
+Use `extract_delta` and `apply_delta` to capture a localized edit between two
+matching samples (`before` and `after`) and apply it onto another shot—either
+in place or at a shifted temporal offset—without editing RGB pixels.
+
+```python
+from lsp.memory import LatentDelta, apply_delta, extract_delta
+
+delta = extract_delta(
+    before_sample,
+    after_sample,
+    mask=local_mask,
+    frames=(10, 14),
+    threshold=0.01,
+    note="wrist boundary fix",
+)
+digest = delta.save("wrist-fix.safetensors")
+
+restored = LatentDelta.load("wrist-fix.safetensors", expected_digest=digest)
+updated, report = apply_delta(
+    target_sample,
+    restored,
+    target_frame=20,
+    strength=1.0,
+    protect=locked_mask,
+)
+assert report["outside_changed_cells"] == 0
+```
+
+`extract_delta` computes `after.grid - before.grid`, restricts it to optional
+`mask` (boolean latent THW or H3 pixel THW) and `frames=(start, stop)`, and
+zeroes entries with `abs(delta) <= threshold`. `LatentDelta` records
+`changed_cells`, `total_cells`, `changed_fraction`, `max_abs_delta`, and
+`source_frames`.
+
+`LatentDelta.save(path)` writes a single `.safetensors` file with embedded JSON
+metadata atomically (`O_EXCL`, mode `0o600`, no pickle) and returns its SHA-256
+digest. `LatentDelta.load(path, expected_digest=...)` rejects symlinks, digest
+mismatches, and metadata/tensor tampering. `apply_delta` scales by `strength`,
+enforces model/shape/finiteness checks, zeroes updates on `protect`, and reports
+exact `changed_cells`, `outside_changed_cells` (always `0`), and
+`protected_blocked_cells`.
