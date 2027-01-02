@@ -79,8 +79,16 @@ def _soft_mask(value, shape, *, allow_leaked=False):
         matte = torch.as_tensor(value.matte, device="cpu", dtype=torch.float32)
         if not torch.isfinite(matte).all():
             raise ValueError("subject matte contains non-finite values")
+        if (
+            value.first < 0
+            or value.stop > shape[0]
+            or matte.shape != (value.stop - value.first, *shape[1:])
+        ):
+            raise ValueError("subject matte shape does not match scene frames")
         region = torch.zeros(shape, dtype=torch.float32)
-        region[value.first : value.stop] = matte.clamp(0.0, 1.0)
+        # Suppress SAM2 sigmoid background tails (< 0.5) strictly to 0.0 while
+        # preserving a smooth continuous foreground boundary ramp on [0.5, 1.0].
+        region[value.first : value.stop] = ((matte - 0.5) * 2.0).clamp(0.0, 1.0)
         return region
     field = torch.as_tensor(value, device="cpu").detach()
     if field.shape != shape or field.is_complex():
@@ -740,7 +748,7 @@ class _Layers:
                 else _soft_mask(mask, shape, allow_leaked=allow_leaked_mask)
             )
             soft_selection = torch.where(source_protected, 0.0, soft_selection)
-            if mask is not None or bool((soft_selection < 1.0).any()):
+            if bool((soft_selection < 1.0).any()):
                 params.setdefault("feather", 2.0)
             params.setdefault("highlight_rolloff", True)
             self.color = appearance.grade(

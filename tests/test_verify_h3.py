@@ -1002,7 +1002,36 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         goal = verify_h3._along_track_goal(path)
         goal.require_path(path, frames=n, size=(1344, 768))
 
-        # 2. U-turn arc whose endpoints are close (< 0.05 apart) still builds a valid goal.
+        # 2. Perspective-receding curved highway (strongly front-loaded deceleration):
+        #    arc-length-consistent tau = s_norm + max_lead * sin(pi * s_norm) guarantees
+        #    zero lagging frames AND a clean forward overtaking lead along the exact curve!
+        u_lin = np.linspace(0.0, 1.0, n)
+        recede_progress = 1.0 - (1.0 - u_lin) ** 2.5
+        recede_angles = math.pi * (1.0 - recede_progress)
+        recede_xy = np.stack(
+            [
+                cx + radius * np.cos(recede_angles),
+                cy - radius * np.sin(recede_angles),
+            ],
+            axis=1,
+        )
+        recede_path = verify_h3._along_track_path(recede_xy)
+        recede_pts = np.asarray([(x, y) for _, x, y in recede_path], dtype=np.float64)
+        recede_radii = np.linalg.norm(recede_pts - np.array([cx, cy]), axis=1)
+        self.assertLess(float(np.abs(recede_radii - radius).max()), 1e-3)
+        # Angle decreases along forward travel: target angle MUST never lag behind observed angle,
+        # and stays strictly ahead on every interior frame!
+        recede_out_angles = np.arctan2(cy - recede_pts[:, 1], recede_pts[:, 0] - cx)
+        self.assertTrue((recede_out_angles <= recede_angles + 1e-12).all())
+        self.assertTrue((recede_out_angles[1:-1] < recede_angles[1:-1]).all())
+        self.assertGreater(float((recede_angles - recede_out_angles).max()), 0.5)
+        self.assertTrue((np.diff(recede_out_angles) < 0).all())
+        recede_sep_px = np.linalg.norm(
+            (recede_pts - recede_xy) * np.array([1344.0, 768.0]), axis=1
+        )
+        self.assertGreater(float(recede_sep_px.max()), 150.0)
+
+        # 3. U-turn arc whose endpoints are close (< 0.05 apart) still builds a valid goal.
         # Shift into a horseshoe that leaves and returns near x=0.50, y=0.70.
         t_u = np.linspace(0.0, 1.0, 48)
         u_xy = np.stack(
@@ -1016,7 +1045,7 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         u_goal = verify_h3._along_track_goal(u_path)
         u_goal.require_path(u_path, frames=48, size=(1344, 768))
 
-        # 3. Fail-closed validation on invalid inputs.
+        # 4. Fail-closed validation on invalid inputs.
         stationary = np.tile(np.array([[0.5, 0.5]]), (24, 1))
         with self.assertRaisesRegex(ValueError, "too little travel"):
             verify_h3._along_track_path(stationary)
@@ -1149,6 +1178,37 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         rep_noop, _, _ = run_case(lambda _planned: orig_xy.copy())
         self.assertFalse(rep_noop["checks_met"])
         self.assertLess(rep_noop["max_original_separation_px"], 5.0)
+
+        # 5. Insufficient planned along-track separation fails fast PRE-GPU inside _plan_motion
+        #    (e.g. total_arc=0.08 passes >= 0.05, but 0.22 * 0.08 * 384 = 6.7 px < 12.0 px min)!
+        short_matte = np.zeros((n, h, w), dtype=np.float32)
+        for i in range(n):
+            cx = round((0.46 + 0.08 * i / (n - 1)) * w)
+            cy = h // 2
+            short_matte[i, cy - 8 : cy + 8, cx - 8 : cx + 8] = 1.0
+        tmp_short = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        short_folder = tmp_short / "object"
+        short_folder.mkdir()
+        short_scene = verify_h3.Scene(
+            frames, subjects={"lead": short_matte}, device="cpu"
+        )
+        with self.assertRaisesRegex(ValueError, "planned along-track separation"):
+            verify_h3._motion_check(
+                short_scene,
+                short_scene.find("lead"),
+                short_folder,
+                lambda: (_ for _ in ()).throw(
+                    AssertionError("must not load runtime on insufficient travel")
+                ),
+                lambda: (_ for _ in ()).throw(
+                    AssertionError("must not load VAE on insufficient travel")
+                ),
+                rebound=False,
+                path_mode="along-track",
+                contact=None,
+                steps=16,
+                prompt="clean highway",
+            )
 
     def test_appearance_check_rejects_halo_ring_and_255_clipping_and_passes_clean_grade(
         self,
@@ -1325,25 +1385,14 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
                     "--output",
                     str(out_dir),
                     "--only",
-                    "scene",
-                    "camera",
-                    "object",
-                    "appearance",
+                    *verify_h3.MODULES,
                     "--preview-only",
                 ],
                 tracker=fake_tracker,
             )
 
-        self.assertEqual(
-            summary,
-            {
-                "scene": "preview",
-                "camera": "preview",
-                "object": "preview",
-                "appearance": "preview",
-            },
-        )
-        for mod in ("scene", "camera", "object", "appearance"):
+        self.assertEqual(summary, {mod: "preview" for mod in verify_h3.MODULES})
+        for mod in verify_h3.MODULES:
             mod_dir = out_dir / mod
             check = json.loads((mod_dir / "check.json").read_text())
             self.assertEqual(check["status"], "preview")
@@ -1354,6 +1403,9 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         self.assertEqual(obj_plan["path_mode"], "along-track")
         self.assertEqual(len(obj_plan["target"]), n)
         self.assertEqual(len(obj_plan["goal"]["targets"]), 5)
+        mot_plan = json.loads((out_dir / "motion" / "plan.json").read_text())
+        self.assertEqual(mot_plan["path_mode"], "rebound")
+        self.assertEqual(len(mot_plan["target"]), n)
         self.assertTrue((out_dir / "camera" / "plan.json").is_file())
 
 

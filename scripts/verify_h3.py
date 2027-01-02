@@ -388,6 +388,10 @@ def _scene_check(scene, folder: Path) -> dict:
     }
 
 
+def _min_along_track_sep_px(size: tuple[int, int]) -> float:
+    return max(12.0, 40.0 * (size[0] / 1344.0))
+
+
 def _along_track_path(xy: np.ndarray, *, max_lead: float = 0.22):
     """Build a curved-lane time-lead path lying strictly on the observed polyline."""
     arr = np.asarray(xy, dtype=np.float64)
@@ -415,7 +419,7 @@ def _along_track_path(xy: np.ndarray, *, max_lead: float = 0.22):
     s_norm[-1] = 1.0
     n = arr.shape[0]
     u = np.linspace(0.0, 1.0, n)
-    tau = u + float(max_lead) * np.sin(np.pi * u)
+    tau = s_norm + float(max_lead) * np.sin(np.pi * s_norm)
     tau[0] = 0.0
     tau[-1] = 1.0
     xs = np.interp(tau, s_norm, arr[:, 0])
@@ -659,6 +663,14 @@ def _plan_motion(
         targets = tuple(sorted({0, n // 4, n // 2, (3 * n) // 4, tick, n - 1}))
     elif path_mode == "along-track":
         path = _along_track_path(xy)
+        planned_xy = np.asarray([(x, y) for _, x, y in path], dtype=np.float64)
+        planned_sep_px = float(np.linalg.norm((planned_xy - xy) * size, axis=1).max())
+        min_sep_px = _min_along_track_sep_px(size)
+        if planned_sep_px < min_sep_px:
+            raise ValueError(
+                f"planned along-track separation {planned_sep_px:.1f} px is below "
+                f"minimum {min_sep_px:.1f} px for {size[0]}x{size[1]}"
+            )
         goal = _along_track_goal(path)
         targets = (0, n // 4, n // 2, (3 * n) // 4, n - 1)
     else:
@@ -798,8 +810,9 @@ def _motion_check(
                 report["max_original_separation_px"] >= 0.25 * size[0]
             )
         else:
-            min_sep_px = max(12.0, 40.0 * (size[0] / 1344.0))
-            report["checks_met"] &= report["max_original_separation_px"] >= min_sep_px
+            report["checks_met"] &= report[
+                "max_original_separation_px"
+            ] >= _min_along_track_sep_px(size)
     else:
         report["checks_met"] = False
     return report

@@ -17,9 +17,9 @@ _REC709_LUMA = (0.2126, 0.7152, 0.0722)
 
 def _gaussian_kernel_1d(sigma: float) -> torch.Tensor:
     radius = max(1, math.ceil(3.0 * sigma))
-    coords = torch.arange(-radius, radius + 1, dtype=torch.float32)
-    kernel = torch.exp(-0.5 * (coords / sigma).square())
-    return kernel / kernel.sum()
+    coords = torch.arange(-radius, radius + 1, dtype=torch.float64)
+    kernel = torch.exp(-0.5 * (coords / float(sigma)).square())
+    return (kernel / kernel.sum()).to(dtype=torch.float32)
 
 
 def _gaussian_blur_2d(alpha: torch.Tensor, kernel_1d: torch.Tensor) -> torch.Tensor:
@@ -34,11 +34,11 @@ def _gaussian_blur_2d(alpha: torch.Tensor, kernel_1d: torch.Tensor) -> torch.Ten
 
 def _inward_feather(alpha: torch.Tensor, kernel_1d: torch.Tensor) -> torch.Tensor:
     """Smoothly taper alpha strictly inward from mask edges with zero outward bleed."""
-    blurred = _gaussian_blur_2d(alpha, kernel_1d)
-    taper = (2.0 * blurred - 1.0).clamp(0.0, 1.0) * alpha
-    fallback = torch.minimum(alpha, blurred)
-    use_fallback = taper.amax(dim=(2, 3), keepdim=True) < 0.25
-    return torch.where(use_fallback, fallback, taper)
+    a_max = alpha.amax(dim=(2, 3), keepdim=True).clamp_min(1e-12)
+    b = _gaussian_blur_2d(alpha / a_max, kernel_1d).clamp(0.0, 1.0)
+    b_max = b.amax(dim=(2, 3), keepdim=True)
+    exponent = 1.0 + 2.0 * (b_max - 0.5).clamp(0.0, 0.5)
+    return alpha * b.pow(exponent)
 
 
 def _reference_means(image, stem):
@@ -136,7 +136,9 @@ def grade(
     ):
         raise ValueError("feather must be a finite number in [0, 64]")
     feather_sigma = float(feather)
-    feather_kernel = _gaussian_kernel_1d(feather_sigma) if feather_sigma > 0.0 else None
+    feather_kernel = (
+        _gaussian_kernel_1d(feather_sigma) if feather_sigma >= 1e-6 else None
+    )
     if type(highlight_rolloff) is not bool:
         raise ValueError("highlight_rolloff must be a boolean")
     means = _reference_means(reference, stem) if reference is not None else None
@@ -179,7 +181,11 @@ def grade(
         kernels_flat.append(k_flat.float())
         kernels_pinv.append(k_pinv.float())
         k_pinv_rgb_avg = k_pinv.reshape(3, 9, c_out).mean(dim=1)
-        luma_projs.append(((luma * std_vec) @ k_pinv_rgb_avg).float())
+        if c_out >= 27 and torch.allclose(k_pinv_rgb_avg @ k_sum, eye3, atol=1e-4):
+            rgb_proj = k_pinv_rgb_avg
+        else:
+            rgb_proj = torch.linalg.pinv(k_sum, rcond=1e-6)
+        luma_projs.append(((luma * std_vec) @ rgb_proj).float())
         color_offsets.append((norm_b @ k_sum.T).float().view(total, c_out, 1, 1))
         black_offsets.append((k_sum @ mean_over_std).float().view(1, c_out, 1, 1))
 

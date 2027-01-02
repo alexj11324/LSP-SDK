@@ -1,3 +1,4 @@
+import itertools
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -386,6 +387,147 @@ class AppearanceTests(TestCase):
         # Tiny mask center on frame 1 is still visibly graded (not wiped to 0).
         self.assertGreater(
             float(diff_f[0, 1, 15, 15]), 0.05 * float(diff_h[0, 1, 15, 15])
+        )
+
+        # Strictly monotonic peak across box sizes 1..10 (zero threshold cliff at 4x4 -> 5x5!).
+        peaks = []
+        for side in range(1, 11):
+            box = torch.zeros(1, 1, 32, 32)
+            s0 = 16 - side // 2
+            box[0, 0, s0 : s0 + side, s0 : s0 + side] = 1.0
+            feathered_box = _inward_feather(box, kernel)
+            self.assertTrue((feathered_box[box == 0] == 0.0).all())
+            self.assertTrue((feathered_box <= box).all())
+            peaks.append(float(feathered_box.max()))
+        for prev, curr in itertools.pairwise(peaks):
+            self.assertGreater(curr, prev)
+
+        # Scale-invariant & strictly linear across soft opacities 0.1..1.0 (zero cliff at 0.68 -> 0.69!).
+        base_box = torch.zeros(1, 1, 32, 32)
+        base_box[0, 0, 10:22, 10:22] = 1.0
+        unit_eff = _inward_feather(base_box, kernel)
+        prev_peak = 0.0
+        for op in (0.1, 0.3, 0.5, 0.68, 0.69, 0.85, 1.0):
+            scaled_eff = _inward_feather(base_box * op, kernel)
+            torch.testing.assert_close(scaled_eff, unit_eff * op, atol=1e-6, rtol=1e-6)
+            curr_peak = float(scaled_eff.max())
+            self.assertGreater(curr_peak, prev_peak)
+            prev_peak = curr_peak
+
+        # Sub-epsilon feather=1e-50 is a finite no-op (no float32 underflow / NaN).
+        tiny_sigma_out = grade(frames, stem, mask=mask, exposure=1.0, feather=1e-50)[0](
+            features, 0
+        )
+        self.assertTrue(torch.isfinite(tiny_sigma_out).all())
+        self.assertTrue(torch.equal(tiny_sigma_out, out_h))
+
+    def test_highlight_rolloff_rank_deficient_and_low_channel_stems(self):
+        from lsp.scene import _edit_temporal_taps
+
+        torch.manual_seed(31)
+        frames = [Image.new("RGB", (15, 25), (128, 128, 128)) for _ in range(5)]
+        mask = torch.ones(5, 25, 15)
+        maroon = torch.tensor([51.0, 13.0, 13.0]) / 255.0
+        bright = torch.tensor([220.0, 220.0, 220.0]) / 255.0
+        white = torch.tensor([1.0, 1.0, 1.0])
+        rgb = torch.zeros(1, 3, 5, 25, 15)
+        rgb[:, :, :, 5:10, :] = maroon.view(1, 3, 1, 1, 1)
+        rgb[:, :, :, 10:15, :] = (
+            torch.tensor([128.0, 128.0, 128.0]).view(1, 3, 1, 1, 1) / 255.0
+        )
+        rgb[:, :, :, 15:20, :] = bright.view(1, 3, 1, 1, 1)
+        rgb[:, :, :, 20:25, :] = white.view(1, 3, 1, 1, 1)
+        mean, std = _pixel_stats(rgb)
+        mean_v = mean.reshape(3)
+        std_v = std.reshape(3)
+        norm = (rgb - mean) / std
+        padded = F.pad(norm, (1, 1, 1, 1, 0, 0), mode="reflect")
+
+        # 1. c_out=3 1x1 center-tap stem (FakeH3VAE geometry)
+        stem_1x1 = torch.nn.Conv3d(3, 3, 3, bias=False).requires_grad_(False)
+        stem_1x1.spatial_padding_mode = "reflect"
+        with torch.no_grad():
+            stem_1x1.weight.zero_()
+            stem_1x1.weight[:, :, 2, 1, 1] = torch.eye(3)
+
+        # 2. c_out=8 random 3x3 stem (< 27 channels)
+        stem_8 = torch.nn.Conv3d(3, 8, 3, bias=False).requires_grad_(False)
+        stem_8.spatial_padding_mode = "reflect"
+
+        # 3. Rank-deficient 128-ch stem (2D-inflated: only center spatial tap populated, rank 3)
+        stem_128_rd = torch.nn.Conv3d(3, 128, 3, bias=False).requires_grad_(False)
+        stem_128_rd.spatial_padding_mode = "reflect"
+        with torch.no_grad():
+            stem_128_rd.weight.zero_()
+            stem_128_rd.weight[:, :, 2, 1, 1] = torch.randn(128, 3)
+
+        for label, stem in (
+            ("1x1_c3", stem_1x1),
+            ("rand_c8", stem_8),
+            ("rank_def_c128", stem_128_rd),
+        ):
+            with self.subTest(stem=label):
+                tap0 = F.conv3d(padded, stem.weight[:, :, 2:3])
+                k_sum = stem.weight[:, :, 2].detach().double().sum((2, 3))
+                rgb_proj = torch.linalg.pinv(k_sum, rcond=1e-6).float()
+                with (
+                    patch.object(Image.Image, "convert", side_effect=AssertionError),
+                    patch.object(Image.Image, "tobytes", side_effect=AssertionError),
+                    patch("torch.nn.functional.conv3d", side_effect=AssertionError),
+                ):
+                    out0 = grade(
+                        frames, stem, mask=mask, exposure=1.0, highlight_rolloff=True
+                    )[0](tap0, 0)
+                u_bar = torch.einsum("rc,cthw->trhw", rgb_proj, out0[0])
+                rec = (u_bar * std_v.view(1, 3, 1, 1) + mean_v.view(1, 3, 1, 1))[
+                    2, :, :, 7
+                ]
+                torch.testing.assert_close(
+                    rec[:, 2], torch.zeros(3), atol=1e-4, rtol=1e-4
+                )
+                maroon_ratio = (rec[:, 7] / maroon).mean().item()
+                self.assertGreater(maroon_ratio, 1.75)
+                self.assertLess(maroon_ratio, 1.95)
+                bright_255 = (rec[:, 17] * 255.0).mean().item()
+                self.assertGreater(bright_255, 225.0)
+                self.assertLess(bright_255, 245.0)
+                torch.testing.assert_close(rec[:, 22], white, atol=1e-4, rtol=1e-4)
+
+        # 4. c_out=1 luma_stem: pure black & pure white fixed points, strong maroon lift, bright capped.
+        luma_stem = torch.nn.Conv3d(3, 1, 3, bias=False).requires_grad_(False)
+        luma_stem.spatial_padding_mode = "reflect"
+        with torch.no_grad():
+            luma_stem.weight.zero_()
+            luma_stem.weight[0, :, 2, 1, 1] = torch.tensor([1.0, 1.0, 1.0])
+        base_l = _edit_temporal_taps(
+            luma_stem, norm, lambda t, _off: t, delta_only=False
+        )
+        roll_l = _edit_temporal_taps(
+            luma_stem,
+            norm,
+            grade(frames, luma_stem, mask=mask, exposure=1.0, highlight_rolloff=True),
+            delta_only=False,
+        )
+        lin_l = _edit_temporal_taps(
+            luma_stem,
+            norm,
+            grade(frames, luma_stem, mask=mask, exposure=1.0, highlight_rolloff=False),
+            delta_only=False,
+        )
+        # Pure black (row 2) and pure white (row 22) remain fixed points on c_out=1!
+        torch.testing.assert_close(
+            roll_l[:, :, :, 2, 7], base_l[:, :, :, 2, 7], atol=1e-4, rtol=1e-4
+        )
+        torch.testing.assert_close(
+            roll_l[:, :, :, 22, 7], base_l[:, :, :, 22, 7], atol=1e-4, rtol=1e-4
+        )
+        # Dark maroon (row 7) strongly lifted (well above base), bright highlight (row 17) lifted less than linear!
+        self.assertGreater(
+            float(roll_l[0, 0, 2, 7, 7]), float(base_l[0, 0, 2, 7, 7]) + 0.5
+        )
+        self.assertGreater(float(roll_l[0, 0, 2, 17, 7]), float(base_l[0, 0, 2, 17, 7]))
+        self.assertLess(
+            float(roll_l[0, 0, 2, 17, 7]), float(lin_l[0, 0, 2, 17, 7]) - 1.0
         )
 
     def test_highlight_rolloff_128ch_reflect_stem_fixed_points_and_latent_only(self):
