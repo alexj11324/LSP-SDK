@@ -1,5 +1,8 @@
 """Synchronous clients for hosted LSP capabilities and Runpod queue endpoints."""
 
+import base64
+import hashlib
+import json
 import math
 import os
 import re
@@ -109,6 +112,7 @@ class RunPod(_API):
         *,
         first_frame: Path | None = None,
         last_frame: Path | None = None,
+        audio: bool | None = None,
     ) -> str:
         if not isinstance(payload, dict):
             raise TypeError("payload must be an object")
@@ -116,14 +120,28 @@ class RunPod(_API):
             raise ValueError(
                 "timeout_ms must be between 5000 and 604800000 milliseconds"
             )
+        if audio is not None and type(audio) is not bool:
+            raise ValueError("audio must be a boolean")
+        if "audio" in payload:
+            if type(payload["audio"]) is not bool:
+                raise ValueError("audio must be a boolean")
+            if audio is not None and audio != payload["audio"]:
+                raise ValueError("conflicting audio option")
+            effective_audio = payload["audio"]
+        else:
+            effective_audio = audio
         if first_frame is not None or last_frame is not None:
             from lsp.keyframes import attach
 
-            payload = attach(payload, first_frame, last_frame)
+            payload = attach(payload, first_frame, last_frame, audio=effective_audio)
         elif "capability" in payload:
             from lsp.keyframes import parse_request
 
-            parse_request(payload, with_frames=False)
+            parse_request(payload, with_frames=False, audio=effective_audio)
+            if effective_audio is not None and "audio" not in payload:
+                payload = {**payload, "audio": effective_audio}
+        elif effective_audio is not None and "audio" not in payload:
+            payload = {**payload, "audio": effective_audio}
         body = {"input": payload, "policy": {"executionTimeout": timeout_ms}}
         return _identifier(self._request("POST", "/run", body=body).get("id"))
 
@@ -136,6 +154,93 @@ class RunPod(_API):
             raise TypeError("Expected a JSON object in Runpod output")
         return job["output"]
 
+    def wait_verified(
+        self,
+        job_id: str,
+        payload: dict,
+        timeout: float = 300,
+        *,
+        first_frame: Path | None = None,
+        last_frame: Path | None = None,
+        audio: bool | None = None,
+    ) -> dict:
+        """Wait for this SDK's worker and verify its report against the original inputs."""
+        from lsp.contracts import is_h3
+        from lsp.keyframes import attach, decode, parse_audio, parse_request
+        from lsp.runtime import _image_digest
+
+        if not isinstance(payload, dict):
+            raise TypeError("payload must be an object")
+        if audio is not None and type(audio) is not bool:
+            raise ValueError("audio must be a boolean")
+        payload_audio = parse_audio(payload)
+        if payload_audio is not None and audio is not None and audio != payload_audio:
+            raise ValueError("conflicting audio option")
+        requested_audio = payload_audio if payload_audio is not None else audio
+        frames = {}
+        if first_frame is not None or last_frame is not None:
+            frames = attach(payload, first_frame, last_frame, audio=requested_audio)[
+                "keyframes"
+            ]
+        req = parse_request(payload, with_frames=bool(frames), audio=requested_audio)
+        expected = {
+            k: _image_digest(v)
+            for k, v in decode(req, frames, audio=requested_audio).items()
+        }
+        h3 = is_h3(req.capability.model)
+        expected_audio = h3 if requested_audio is None else requested_audio
+        job = self._wait(f"/status/{_identifier(job_id)}", timeout)
+        if job.get("id", job_id) != job_id or job.get("error"):
+            raise ValueError("Runpod returned a different job or reported an error")
+        output = job.get("output")
+        if not isinstance(output, dict) or output.keys() != {"report", "media"}:
+            raise ValueError("Expected an SDK worker result")
+        report = output["report"]
+        if not isinstance(report, dict) or report.get("error") or "status" in report:
+            raise ValueError("Missing or failed SDK report")
+        if report.get("weights_before") != report.get("weights_after"):
+            raise ValueError("Worker reported a model weight change")
+        if report.get("capability_digest") != req.capability.digest:
+            raise ValueError("Capability digest mismatch")
+        # Compare the full JSON contract, including seed and step budget. Python equates True and 1.
+        if json.dumps(report.get("request"), sort_keys=True) != json.dumps(
+            req.model_dump(mode="json"), sort_keys=True
+        ):
+            raise ValueError("Worker request mismatch")
+        if (
+            report.get("keyframes", {}) != expected
+            or report.get("pictures", []) != []
+            or report.get("references", []) != []
+        ):
+            raise ValueError("Worker reference mismatch")
+        plan = report.get("execution_plan")
+        if plan is not None:
+            if not isinstance(plan, dict) or plan.get("audio") is not expected_audio:
+                raise ValueError("Worker audio plan mismatch")
+        elif requested_audio is not None:
+            raise ValueError("Worker report missing audio plan confirmation")
+        audio_source = report.get("audio_source")
+        if audio_source is not None:
+            expected_source = "generated" if expected_audio else "silent"
+            if audio_source != expected_source:
+                raise ValueError("Worker audio source mismatch")
+        elif requested_audio is not None and h3:
+            raise ValueError("Worker report missing audio source confirmation")
+        if not expected_audio and report.get("audio") is not None:
+            raise ValueError("Worker returned unexpected audio")
+        name = "image.png" if req.capability.model.frames == 1 else "video.mp4"
+        encoded = output["media"]
+        if (
+            report.get("media") != name
+            or not isinstance(encoded, str)
+            or not 0 < len(encoded) <= 8_000_000
+        ):
+            raise ValueError("Invalid inline media")
+        media = base64.b64decode(encoded, validate=True)
+        if not media or hashlib.sha256(media).hexdigest() != report.get("sha256"):
+            raise ValueError("Media digest mismatch")
+        return output
+
     def cancel(self, job_id: str) -> dict:
         return self._request("POST", f"/cancel/{_identifier(job_id)}")
 
@@ -144,6 +249,11 @@ class RunPod(_API):
 class Job:
     id: str
     status_url: str
+
+    def __post_init__(self):
+        job_id = _identifier(self.id)
+        if self.status_url not in (f"/v1/jobs/{job_id}", f"/v1/runs/{job_id}"):
+            raise ValueError("Status path must match the job or run ID")
 
 
 def _key(value: str | None) -> str:
@@ -159,14 +269,16 @@ class _Jobs:
         self._api = api
         self._run_ids: set[str] = set()
 
-    def _path(self, job_id: str) -> str:
+    def _path(self, job_id: str | Job) -> str:
+        if isinstance(job_id, Job):
+            return job_id.status_url
         resource = "runs" if job_id in self._run_ids else "jobs"
         return f"/v1/{resource}/{_identifier(job_id)}"
 
-    def get(self, job_id: str) -> dict:
+    def get(self, job_id: str | Job) -> dict:
         return self._api._request("GET", self._path(job_id))
 
-    def wait(self, job_id: str, timeout: float = 300) -> dict:
+    def wait(self, job_id: str | Job, timeout: float = 300) -> dict:
         return self._api._wait(self._path(job_id), timeout)
 
     def cancel(self, job_id: str, *, idempotency_key: str | None = None) -> dict:
@@ -194,9 +306,14 @@ class _Capabilities:
             "POST", path, key=_key(idempotency_key), body={"inputs": inputs}
         )
         job_id = _identifier(job.get("job_id", job.get("id")))
-        if httpx.URL(job.get("status_url", "")).path == f"/v1/runs/{job_id}":
+        path = httpx.URL(job.get("status_url", f"/v1/jobs/{job_id}")).path
+        handle = Job(job_id, path)
+        # Preserve bare-ID compatibility. A persisted handle carries its own route.
+        if path == f"/v1/runs/{job_id}":
             self._api.jobs._run_ids.add(job_id)
-        return Job(job_id, self._api.jobs._path(job_id))
+        else:
+            self._api.jobs._run_ids.discard(job_id)
+        return handle
 
 
 class Client(_API):

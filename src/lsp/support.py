@@ -1,0 +1,240 @@
+"""One preflight contract for planners, local adapters and the inline worker."""
+
+import re
+from typing import get_args
+
+from .community import community_only, community_source
+from .contracts import MODELS, Inputs, Program, Request, ShotProgram, is_h3
+
+
+def capabilities(model, *, backend="local"):
+    """Describe SDK routes, not hardware availability or observed output quality."""
+    if isinstance(model, str):
+        model = MODELS.get(model)
+    h3 = is_h3(model)
+    if (model not in MODELS.values() and not h3) or backend not in ("local", "runpod"):
+        raise ValueError("unknown model or backend")
+    local = backend == "local"
+    sizes = get_args(Inputs.model_fields["resolution"].annotation)
+    return {
+        "backend": backend,
+        "model": model.model_dump(mode="json"),
+        "resolutions": list(sizes if h3 else sizes[:1]),
+        "operations": list(get_args(Program.model_fields["op"].annotation)),
+        "source_operations": list(get_args(ShotProgram.model_fields["op"].annotation))
+        if local and h3
+        else [],
+        "keyframes": ["first_frame", "last_frame"] if h3 else [],
+        "semantic_pictures": h3 and local,
+        "native_reference_images": 9 if h3 and local else 0,
+        "calibrated_views": h3 and local,
+        "resume_workflows": ["t2va-text-only"] if h3 and local else [],
+        "int8_offload": h3 and local,
+        "audio": h3,
+        "audio_hooks": h3 and local,
+        "python_hooks": local,
+        "capture": local,
+        "max_output_bytes": None if local else 6_000_000,
+    }
+
+
+def preflight(
+    request,
+    *,
+    backend="local",
+    source=False,
+    first_frame=False,
+    last_frame=False,
+    pictures=0,
+    references=0,
+    hook=False,
+    audio=None,
+    audio_hook=False,
+    clean_anchor=False,
+    capture=False,
+    int8_offload=False,
+):
+    """Check the requested input roles before loading weights or submitting a job."""
+    if not isinstance(request, Request):
+        raise TypeError("expected a validated Request")
+    # Pydantic model_copy(update=...) trusts its caller, including a changed budget.
+    request = Request.model_validate(request.model_dump())
+    cap = request.capability
+    h3 = is_h3(cap.model)
+    if audio is not None:
+        if type(audio) is not bool:
+            raise TypeError("expected boolean input flags")
+        if not h3:
+            raise ValueError("audio control is only supported on MiniMax H3")
+    else:
+        audio = h3
+    if not all(
+        type(v) is bool
+        for v in (
+            source,
+            first_frame,
+            last_frame,
+            hook,
+            audio,
+            audio_hook,
+            clean_anchor,
+            capture,
+            int8_offload,
+        )
+    ):
+        raise TypeError("expected boolean input flags")
+    if any(type(v) is not int or v < 0 for v in (pictures, references)):
+        raise ValueError("expected nonnegative integer reference counts")
+    support = capabilities(cap.model, backend=backend)
+    shot = isinstance(cap.program, ShotProgram)
+    if int8_offload and not support["int8_offload"]:
+        raise ValueError("INT8 offload requires local MiniMax H3")
+    if audio and not support["audio"]:
+        raise ValueError("audio control is only supported on MiniMax H3")
+    if audio_hook and (not audio or not support["audio_hooks"] or shot):
+        raise ValueError("audio hooks require local H3 generation with audio enabled")
+    timed = [
+        name
+        for name, present in (("first_frame", first_frame), ("last_frame", last_frame))
+        if present
+    ]
+    if timed and not support["keyframes"]:
+        raise ValueError("keyframes require MiniMax H3")
+    if references > support["native_reference_images"]:
+        raise ValueError("unsupported number of native Ref2VA references")
+    if pictures and not support["semantic_pictures"]:
+        raise ValueError("semantic pictures require local MiniMax H3")
+    if (hook and not support["python_hooks"]) or (capture and not support["capture"]):
+        raise ValueError("hooks and capture require local execution")
+    if references and (timed or pictures or shot or cap.selections or clean_anchor):
+        raise ValueError(
+            "Ref2VA does not support keyframes, pictures, shot programs, attention selections or clean anchors"
+        )
+    if clean_anchor and (not hook or not h3):
+        raise ValueError("clean anchors require a local H3 hook")
+    if shot:
+        if cap.program.op not in support["source_operations"]:
+            raise TypeError("source clips must run locally on the GPU host")
+        if not source or hook or timed:
+            raise ValueError("provide a source clip without custom hooks or keyframes")
+        if pictures and not cap.steps:
+            raise ValueError("pictures require a denoising pass")
+    elif source:
+        raise ValueError("only shot programs accept a source clip")
+    if cap.attention:
+        if timed and (cap.attention.history or 1) > 1:
+            raise ValueError(
+                "multi-frame history requires video context without stills"
+            )
+        if (cap.attention.require_first_frame or last_frame) and not first_frame:
+            raise ValueError("attention requires a first frame for this run")
+    workflow = "image" if cap.model.frames == 1 else "t2v"
+    if h3:
+        # Diffusers numbers semantic pictures first, followed by timed keyframes.
+        for role, number in re.findall(
+            r"<(Picture|Video|Audio) ([0-9]+)>", request.inputs.prompt
+        ):
+            if role != "Picture" or not 1 <= int(number) <= references + pictures + len(
+                timed
+            ):
+                raise ValueError(f"no input bound to <{role} {number}>")
+        if references:
+            workflow = "ref2va"
+        elif not cap.steps:
+            workflow = "vae"
+        else:
+            workflow = "fl2va" if timed else "t2va"
+    effective_int8 = bool(
+        (int8_offload or (h3 and backend == "local" and community_only()))
+        and workflow != "vae"
+    )
+    plan = {
+        "backend": backend,
+        "workflow": workflow,
+        "operation": cap.program.op,
+        "model": cap.model.id,
+        "revision": cap.model.revision,
+        "source": source,
+        "keyframes": timed,
+        "pictures": pictures,
+        "references": references,
+        "capture": capture,
+        "audio": audio,
+        "audio_hook": audio_hook,
+        "int8_offload": effective_int8,
+        "steps": cap.steps,
+        "max_inference_steps": request.max_inference_steps,
+        "conditional_repair": shot and cap.program.repair is not None,
+    }
+    if h3:
+        plan["weights_source"] = (
+            community_source()
+            if backend == "local" and community_only()
+            else {"repo": cap.model.id, "revision": cap.model.revision}
+        )
+    if request.inputs.goal:
+        begin, end = cap.program.motion_frames or (0, cap.model.frames)
+        plan["motion"] = request.inputs.goal.require_path(
+            request.inputs.path,
+            frames=end - begin,
+            size=request.inputs.size,
+            start=begin,
+        )
+    return plan
+
+
+def adapter_plan(
+    adapter,
+    request,
+    *,
+    source=None,
+    hook=None,
+    audio_hook=None,
+    capture=False,
+    int8_offload=False,
+):
+    model = getattr(adapter, "model", None)
+    if (
+        model is not None
+        and model != request.capability.model
+        and not (is_h3(model) and is_h3(request.capability.model))
+    ):
+        raise ValueError("adapter mismatch")
+    if hook is not None and not callable(hook):
+        raise TypeError("hook must be a trusted local callable")
+    if audio_hook is not None and not callable(audio_hook):
+        raise TypeError("audio_hook must be a trusted local callable")
+    if type(int8_offload) is not bool:
+        raise TypeError("expected boolean input flags")
+    anchor = False
+    if hook is not None:
+        from .scene import _clean_anchor
+
+        state = _clean_anchor(hook)
+        anchor = state is not None
+        program = request.capability.program
+        if anchor and (
+            state.seed != request.seed
+            or getattr(program, "stop", None) != request.capability.steps
+        ):
+            raise ValueError(
+                "clean anchors need the request seed and a window ending at the final step"
+            )
+    keys = getattr(adapter, "keyframes", {})
+    adapter_audio = getattr(adapter, "audio", None)
+    if not is_h3(request.capability.model) and adapter_audio is False:
+        adapter_audio = None
+    return preflight(
+        request,
+        source=source is not None,
+        first_frame="first_frame" in keys,
+        last_frame="last_frame" in keys,
+        pictures=len(getattr(adapter, "pictures", ())),
+        references=len(getattr(adapter, "references", ())),
+        hook=hook is not None,
+        audio=adapter_audio,
+        audio_hook=audio_hook is not None,
+        clean_anchor=anchor,
+        capture=capture,
+        int8_offload=bool(int8_offload or getattr(adapter, "int8_offload", False)),
+    )

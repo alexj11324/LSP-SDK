@@ -1,0 +1,5 @@
+{
+  "prompt": "Use the subject from <Picture 1> and the location in <Picture 2>. In one wide, continuous shot, follow the subject from the left edge across the foreground to the far right. Keep the silhouette, colors and the layout of the location consistent.",
+  "target_region": [0.0, 0.72, 1.0, 0.98],
+  "resolution": "1344x768"
+}

@@ -1,13 +1,15 @@
 """Trusted local programs. A sample holds clean, normalized latents on CPU."""
 
+import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 
 import torch
 from torch.nn import functional as F
 
-from .contracts import MODELS, Model, Program
+from .audio import read_regular_bytes, write_private_exclusive
+from .contracts import MODELS, Model, Program, is_h3
 from .ops import checked, region_mask
 
 
@@ -73,26 +75,45 @@ class Sample:
             {"grid": self.grid.contiguous()},
             metadata={"model": self.model.model_dump_json()},
         )
-        with Path(path).open("xb") as stream:
-            stream.write(data)
+        return write_private_exclusive(path, data)
 
     @classmethod
-    def load(cls, path):
-        from safetensors import safe_open
+    def load(cls, path, *, expected_digest: str | None = None):
+        from safetensors import SafetensorError
+        from safetensors.torch import load
 
-        with safe_open(path, framework="pt", device="cpu") as source:
-            model = Model.model_validate_json(
-                (source.metadata() or {}).get("model", "")
-            )
-            if model not in MODELS.values() or source.keys() != ["grid"]:
-                raise ValueError("unsupported sample format or model")
-            shape = source.get_slice("grid").get_shape()
-            scale = 8 if model == MODELS["wan"] else 16
-            if len(shape) != 5 or tuple(shape) != model.grid_shape(
-                (shape[4] * scale, shape[3] * scale)
-            ):
-                raise ValueError("incompatible sample grid")
-            return cls(model, source.get_tensor("grid"))
+        raw = read_regular_bytes(path)
+        if expected_digest is not None and (
+            not isinstance(expected_digest, str)
+            or hashlib.sha256(raw).hexdigest() != expected_digest
+        ):
+            raise ValueError("untrusted sample digest")
+        if len(raw) < 8:
+            raise ValueError("unsupported sample format or model")
+        header_len = int.from_bytes(raw[:8], "little")
+        if 8 + header_len > len(raw):
+            raise ValueError("unsupported sample format or model")
+        try:
+            header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+            tensors = load(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError, SafetensorError) as exc:
+            raise ValueError("unsupported sample format or model") from exc
+        metadata = header.get("__metadata__") if isinstance(header, dict) else None
+        model = Model.model_validate_json(
+            (metadata or {}).get("model", "") if isinstance(metadata, dict) else ""
+        )
+        if (model not in MODELS.values() and not is_h3(model)) or set(
+            tensors.keys()
+        ) != {"grid"}:
+            raise ValueError("unsupported sample format or model")
+        grid = tensors["grid"]
+        shape = tuple(grid.shape)
+        scale = 8 if model == MODELS["wan"] else 16
+        if len(shape) != 5 or shape != model.grid_shape(
+            (shape[4] * scale, shape[3] * scale)
+        ):
+            raise ValueError("incompatible sample grid")
+        return cls(model, grid)
 
     def guide(self, release, *, seed, clean=False):
         """Hold a cell while sigma > release. Zero keeps it through the final step.
@@ -115,7 +136,7 @@ class Sample:
             raise ValueError("expected a THW release map in [0, 1] and a valid seed")
         levels = release.detach().clone()
         if clean:
-            if self.model != MODELS["minimax-h3"]:
+            if not is_h3(self.model):
                 raise ValueError("clean anchors require MiniMax H3")
 
             def prepare(x, noise, step, sigma, inputs, anchor_time):
@@ -252,6 +273,9 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
     if len(frames) != model.frames or any(f.size != frames[0].size for f in frames):
         raise ValueError("expected a full sample with equal-sized frames")
     model.grid_shape(frames[0].size)
+    ensure = getattr(vae, "_lsp_ensure_onloaded", None)
+    if callable(ensure):
+        ensure()
     vae.eval().requires_grad_(False)
     from torchvision.transforms.functional import pil_to_tensor
 
@@ -259,7 +283,7 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
         [pil_to_tensor(f.convert("RGB")) for f in frames], dim=1
     ).unsqueeze(0)
     pixels = pixels.to(device=vae.device, dtype=vae.dtype)
-    h3 = model == MODELS["minimax-h3"]
+    h3 = is_h3(model)
     if h3:
         mean, std = _pixel_stats(pixels)
         pixels = (pixels / 255 - mean) / std
@@ -274,7 +298,15 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
     ):
         raise ValueError("expected a separate editor for each of three time taps")
     if h3 and edit_features is not None:
-        tiles = _h3_stem_tiles(vae, pixels, edit_features, separate_time)
+        # Pad once as H3 would, so the hooks can share the encoder's pixel storage.
+        pad = -len(frames) % vae.config.clip_length
+        if pad:
+            pixels = torch.cat(
+                (pixels, pixels[:, :, -1:].expand(-1, -1, pad, -1, -1)), 2
+            )
+        tiles = _h3_stem_tiles(
+            vae, pixels[:, :, : len(frames)], edit_features, separate_time
+        )
     elif separate_time:
         bank = _edit_temporal_taps(vae.encoder.conv_in, pixels, edit_features)
     offset = 0
@@ -319,6 +351,9 @@ def decode(vae, sample):
     """Decode normalized source latents without loading a denoiser."""
     from torchvision.transforms.functional import to_pil_image
 
+    ensure = getattr(vae, "_lsp_ensure_onloaded", None)
+    if callable(ensure):
+        ensure()
     z = sample.grid.to(device=vae.device, dtype=vae.dtype)
     if sample.model.frames == 1:
         z = F.pixel_shuffle(z.squeeze(2), 2).unsqueeze(2)
@@ -330,7 +365,7 @@ def decode(vae, sample):
         or not torch.isfinite(rgb).all()
     ):
         raise ValueError("invalid decoded media")
-    if sample.model == MODELS["minimax-h3"]:
+    if is_h3(sample.model):
         mean, std = _pixel_stats(rgb)
         rgb = (rgb.float() * std + mean).clamp(0, 1).mul(255).round().byte()
     else:
@@ -349,7 +384,7 @@ def _h3_stem_tiles(vae, pixels, edit, separate_time):
     stem = vae.encoder.conv_in
     _, _, total, h, w = pixels.shape
     ys, xs = [0], [0]
-    tile_h, tile_w = h, w
+    heights, widths = [h], [w]
     if vae.use_tiling:
         ys, heights, _ = vae._split_tiles(
             h, vae.tile_sample_min_height, vae.tile_sample_min_overlap_height
@@ -357,7 +392,6 @@ def _h3_stem_tiles(vae, pixels, edit, separate_time):
         xs, widths, _ = vae._split_tiles(
             w, vae.tile_sample_min_width, vae.tile_sample_min_overlap_width
         )
-        tile_h, tile_w = heights[0], widths[0]
     for offset in range(0, total, vae.config.clip_length):
         clip = pixels[:, :, offset : offset + vae.config.clip_length]
         count = clip.shape[2]
@@ -368,20 +402,20 @@ def _h3_stem_tiles(vae, pixels, edit, separate_time):
             raw = stem.forward(clip)
             bank = checked(raw, edit(raw.clone(), offset)) - raw
             del raw
-        if count < vae.config.clip_length:
-            bank = torch.cat(
-                [
-                    bank,
-                    bank[:, :, -1:].expand(
-                        -1, -1, vae.config.clip_length - count, -1, -1
-                    ),
-                ],
-                2,
-            )
-        for y in ys:
-            for x in xs:
-                yield bank[..., y : y + tile_h, x : x + tile_w], offset + count
+        for y, tile_h in zip(ys, heights):
+            for x, tile_w in zip(xs, widths):
+                tile = bank[..., y : y + tile_h, x : x + tile_w]
+                pad = vae.config.clip_length - count
+                if pad:
+                    tile = torch.cat(
+                        (tile, tile[:, :, -1:].expand(-1, -1, pad, -1, -1)), 2
+                    )
+                yield tile.to(pixels.device), offset + count
+                del tile
         del bank
+
+
+_STEM_CHUNK_ELEMENTS = 16 * 1024**2
 
 
 def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
@@ -393,7 +427,15 @@ def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
         or layer.groups != 1
     ):
         raise ValueError("expected a 3x3x3 causal stem")
-    result = pixels.new_zeros(pixels.shape[0], layer.out_channels, *pixels.shape[2:])
+    per_frame = (
+        pixels.shape[0] * layer.out_channels * pixels.shape[-2] * pixels.shape[-1]
+    )
+    span = min(pixels.shape[2], max(1, _STEM_CHUNK_ELEMENTS // per_frame))
+    # Native H3 deltas occupy 8.37 GiB per clip. Stage them on the host, then upload only the current tile.
+    device = "cpu" if delta_only and per_frame > _STEM_CHUNK_ELEMENTS else pixels.device
+    result = pixels.new_zeros(
+        pixels.shape[0], layer.out_channels, *pixels.shape[2:], device=device
+    )
     padding = (0, 1, 1)
     if getattr(layer, "spatial_padding_mode", None) == "reflect":
         pixels = F.pad(pixels, (1, 1, 1, 1, 0, 0), mode="reflect")
@@ -402,8 +444,6 @@ def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
         # A whole-frame displacement applied after temporal mixing creates a motion trail.
         kernel = layer.weight[:, :, 2 - delay : 3 - delay]
         project = edit[delay] if isinstance(edit, tuple) else edit
-        # Bound the working set of a 128-channel H3 stem at native resolution.
-        span = 1 if result.shape[-1] > 384 else pixels.shape[2]
         for start in range(0, pixels.shape[2] - delay, span):
             taps = F.conv3d(pixels[:, :, start : start + span], kernel, padding=padding)
             end = min(start + span + delay, pixels.shape[2])
@@ -412,7 +452,9 @@ def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):
             )
             if delta_only:
                 projected = projected - taps
-            result[:, :, start + delay : end] += projected[:, :, : end - start - delay]
+            result[:, :, start + delay : end] += projected[
+                :, :, : end - start - delay
+            ].to(result.device)
             del projected, taps
     if not delta_only and layer.bias is not None:
         result += layer.bias.view(1, -1, 1, 1, 1)

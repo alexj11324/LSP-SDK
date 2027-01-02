@@ -100,7 +100,10 @@ def temporal_attention(pipe, *, layers, start, stop, mask, bias):
 
     if hasattr(pipe, "_lsp_attention_events"):
         raise RuntimeError("attention context already active")
+    slots = {(i, layer) for i in range(start, stop) for layer in layers}
     with ExitStack() as hooks:
+        pipe._lsp_attention_slots = slots
+        hooks.callback(delattr, pipe, "_lsp_attention_slots")
         pipe._lsp_attention_events = events
         hooks.callback(delattr, pipe, "_lsp_attention_events")
         hooks.enter_context(model.register_forward_pre_hook(prepare, with_kwargs=True))
@@ -110,7 +113,5 @@ def temporal_attention(pipe, *, layers, start, stop, mask, bias):
             hooks.enter_context(attn.register_forward_pre_hook(steer))
         yield events
     passes = 2 if events and pipe.do_classifier_free_guidance else 1
-    if Counter(events) != {
-        (i, layer): passes for i in range(start, stop) for layer in layers
-    }:
+    if Counter(events) != {slot: passes for slot in slots}:
         raise RuntimeError("missing or repeated Wan attention calls")

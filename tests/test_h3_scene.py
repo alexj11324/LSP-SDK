@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import diffusers
@@ -22,6 +23,64 @@ ROOT = Path(__file__).resolve().parents[1] / "examples"
 class H3SceneTests(unittest.TestCase):
     def setUp(self):
         self.model = MODELS["minimax-h3"]
+
+    @torch.no_grad()
+    def test_staged_stem_matches_full_canvas_across_overlaps_and_short_tail(self):
+        from lsp.scene import _edit_temporal_taps, _h3_stem_tiles
+
+        stem = torch.nn.Conv3d(1, 2, 3)
+        stem.spatial_padding_mode = "reflect"
+        pixels = torch.randn(1, 1, 7, 8, 12)
+        vae = SimpleNamespace(
+            encoder=SimpleNamespace(conv_in=stem),
+            config=SimpleNamespace(clip_length=4),
+            use_tiling=True,
+            tile_sample_min_height=6,
+            tile_sample_min_width=6,
+            tile_sample_min_overlap_height=2,
+            tile_sample_min_overlap_width=2,
+            spatial_compression_ratio=1,
+        )
+        vae._split_tiles = diffusers.AutoencoderKLMiniMaxH3._split_tiles.__get__(vae)
+        spans = []
+
+        def project(x, offset):
+            spans.append(x.shape[2])
+            times = torch.arange(offset, offset + x.shape[2])
+            return x.roll(3, -1) + times[:, None, None]
+
+        expected = []
+        for start in (0, 4):
+            clip = pixels[:, :, start : start + 4]
+            delta = _edit_temporal_taps(
+                stem, clip, project, offset=start, delta_only=True
+            )
+            if start:
+                delta = torch.cat((delta, delta[:, :, -1:]), 2)
+            for y in (0, 2):
+                for x in (0, 3, 6):
+                    expected.append(
+                        (delta[..., y : y + 6, x : x + 6], start + clip.shape[2])
+                    )
+
+        spans.clear()
+        banks = []
+        allocate = torch.Tensor.new_zeros
+
+        def record(tensor, *shape, **kwargs):
+            banks.append((shape, kwargs.get("device")))
+            return allocate(tensor, *shape, **kwargs)
+
+        with (
+            patch("lsp.scene._STEM_CHUNK_ELEMENTS", 100),
+            patch.object(torch.Tensor, "new_zeros", record),
+        ):
+            actual = list(_h3_stem_tiles(vae, pixels, project, True))
+        self.assertEqual(banks, [((1, 2, t, 8, 12), "cpu") for t in (4, 3)])
+        self.assertEqual(max(spans), 1)
+        for (tile, end), (reference, stop) in zip(actual, expected, strict=True):
+            self.assertEqual(end, stop)
+            torch.testing.assert_close(tile, reference)
 
     def test_capture_file_and_model_binding(self):
         for size in [(384, 256), (1344, 768)]:

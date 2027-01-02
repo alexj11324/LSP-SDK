@@ -1,4 +1,6 @@
-# GPU functional check · 2027-01-01
+# Historical GPU checks · 2027-01-01
+
+The timings, checksums and visual observations here belong to the recorded builds. Some H3 exports used post-decode RGB edge corrections. The current SDK preserves decoder output and performs edits inside the frozen model. The older MP4s cannot certify this boundary or the visual quality of a new render. See the [engineering review](engineering-review.md) for current evidence.
 
 ## MiniMax H3 on Colab G4
 
@@ -13,13 +15,13 @@ The NVIDIA RTX PRO 6000 Blackwell Server Edition ran MiniMax H3 with Torch 2.14.
 
 The two camera runs used the same exported program with different inputs. They moved encoder features without diffusion steps. The hosted notebook recorded peak allocated CUDA memory of about 84 GB for generation from the Night Mail image and 73 GB for text-only generation. These are observations on one machine, including model loading and verification in elapsed times. They do not establish a minimum VRAM requirement.
 
-The [return program](../examples/camera-return) also ran on the G4. Two decoder-gradient updates changed only the last latent slice. The normalized pixel error over the last four frames fell from 0.00030645 to 0.00029440 before seam correction. A weak overlapping tracker still caught part of a lamp in that take. The [updated pass](../README.md#what-changed-at-the-edge-of-the-lamp) resolves competing tracks. Replaying the return and Night Mail camera paths on the G4 found 3,163 and 1,185 exposed cells respectively. These are positions proposed for repair by the preview, with no denoising in either run.
+The [return program](../examples/camera-return) also ran on the G4. Two decoder-gradient updates changed only the last latent slice. The normalized pixel error over the last four frames fell from 0.00030645 to 0.00029440 before the historical RGB seam correction. A weak overlapping tracker still caught part of a lamp in that take. The [later historical pass](../README.md#what-changed-at-the-edge-of-the-lamp) resolves competing tracks. Replaying the return and Night Mail camera paths on the G4 found 3,163 and 1,185 exposed cells respectively. These are positions proposed for repair by the preview, with no denoising in either run.
 
 A separate 24-step repair on the one-way Harbor Lights path selected 3,080 of 149,184 positions. Comparing the two captured latent grids element by element confirmed that all selected positions changed and every other position stayed equal. A visible gap in the railing near the keeper’s shoulder remained. For an application that needs straight unbroken structures, inspect the footage before accepting the edit.
 
 ## Timed sky edit on the G4
 
-An [early draft](h3.md#change-a-setting) duplicated the crane. The [revised take](assets/harbor-sky-compare.webp) used seed 834, 30 denoising steps and 24 text attention interventions. The captured clean sample matched the Harbor Lights source at all 122,926 held positions. It changed 26,258 editable positions. This check applies to the latent grid before decoding and edge correction. It does not imply identical RGB pixels. Elapsed time was 926.9 seconds and the MP4 checksum begins with `f3456d305f7a`.
+An [early draft](h3.md#change-a-setting) duplicated the crane. The [revised take](assets/harbor-sky-compare.webp) used seed 834, 30 denoising steps and 24 text attention interventions. The captured clean sample matched the Harbor Lights source at all 122,926 held positions. It changed 26,258 editable positions. This check applies to the latent grid before decoding and the RGB edge correction used in that run. It does not imply identical RGB pixels. Elapsed time was 926.9 seconds and the MP4 checksum begins with `f3456d305f7a`.
 
 ## Night Mail continuation on the G4
 
@@ -32,13 +34,13 @@ A Google Colab A100-SXM4 with 40 GiB ran the SDK CLI entry point over Qwen Image
 The CUDA host used Python 3.13.18, its preinstalled PyTorch 2.14.1+cu130 and torchvision 0.29.1+cu130, Diffusers 0.36.0, Transformers 4.57.3 and Accelerate 1.12.0. This historical run predates the H3 package pins in [pyproject.toml](../pyproject.toml). A full Docker build, RunPod queue delivery and hosted Studio calls have not been verified.
 
 - **Wan 2.1 T2V 1.3B.** Seed 42, 30 steps. Post-step updates 13 through 16 changed latents. The clip shows a red ball with little motion. An earlier, stronger 12-step program had substantial artifacts and failed to produce the intended object.
-- **Encoder edit.** The SDK re-encoded the 17-frame clip with the pinned Wan VAE, moved features and decoded the result. Red-pixel centroids were at 22%, 50% and 78% of the frame width for frames 0, 8 and 16. This example needs a visible isolated red object. Surrounding features stretch during the edit.
+- **Encoder edit.** The SDK re-encoded the 17-frame clip with the pinned Wan VAE, moved features and decoded the result. Red-pixel centroids were at 22%, 50% and 78% of the frame width for frames 0, 8 and 16. This example needs a visible isolated red object. Surrounding features stretched during that edit.
 - **Qwen-Image.** Seed 42, 12 steps with model CPU offload. Updates 4 through 7 changed latents. The result contains a mug with a ghosted copy on the left. The direct patch transfer does not reliably relocate objects.
 - **Component checks.** Wan's pretrained decoder propagated a masked gradient within the configured 0.02 update limit. A source-anchoring check preserved unmasked latent values. A separate BF16 transformer forward pass with synthetic text embeddings confirmed attention bias hooks in blocks 0 and 1. This does not establish temporal consistency or semantic quality.
 
 The image and both retained videos decoded locally at 384 × 256. Each video contained 17 frames at 8 fps. Media SHA-256 checksums matched the downloaded reports. Named model parameters hashed identically before and after each generation and the VAE edit. Download, host memory paging, offload and full parameter hashing can dominate runtime.
 
-From the repository root after installing the [GPU extra](../README.md#run-locally-on-a-gpu), run the following.
+To collect fresh evidence with the current SDK, install the [GPU extra](../README.md#run-locally-on-a-gpu) and run these commands from the repository root. Compare each export with its own report.
 
 ```sh
 lsp run examples/qwen-image --inputs examples/qwen-image/inputs.json --seed 42 --max-steps 12 --output runs/image
@@ -56,4 +58,4 @@ In the final run, the decoded ball center was at x = 84.4, 192.0 and 299.6 px on
 
 The seven public [CMU skill descriptions](https://github.com/latent-space-programming/latent-space-programming.github.io/blob/main/diagrams.js) guide the SDK. A coding model can inspect the result, change the program and rerun it. The example is the resulting program and contains no embedded LLM. Scene swaps, aligned span reuse, camera compensation and parallax have separate CPU tests. The G4 clip does not require those operations.
 
-The implementation is independent. We consulted the MIT-licensed [lsp-lab operators](https://github.com/FranprzDev/lsp-lab/blob/86cba57122a1efc53dbd21bc0cbf752314877a5d/lsp_ops.py) and [whitebox video pipeline](https://github.com/chenelex5-gif/whitebox-latent-space-programming/blob/0af952aa0b608b840af54dda4d2f9466074827e5/scripts/run_r1_h3_v2v_3d_recamera.py) for mask semantics, temporal alignment and edge handling. The later H3 work adapts selected Whitebox routines as described in [the camera guide](h3.md#references).
+The implementation is independent. Earlier builds consulted the MIT-licensed [lsp-lab operators](https://github.com/FranprzDev/lsp-lab/blob/86cba57122a1efc53dbd21bc0cbf752314877a5d/lsp_ops.py) and earlier public video pipelines for mask semantics and temporal alignment. Post-decode RGB edge correction has been removed from the current model-only workflow; see [the H3 guide](h3.md#references) and [the engineering review](engineering-review.md).

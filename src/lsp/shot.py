@@ -1,7 +1,10 @@
-"""Replayable H3 camera and setting changes on an explicit local source."""
+"""Replayable H3 shot edits on an explicit local source."""
 
+import errno
 import hashlib
 import json
+import os
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -12,18 +15,63 @@ import numpy as np
 import torch
 from PIL import Image
 
+from .audio import _local, join_audio, read_audio, read_regular_bytes
 from .camera import background_taps, encoder_camera, reframe, subject_mask
-from .contracts import MODELS, Program
+from .contracts import (
+    H3_MAX_FRAMES,
+    MODELS,
+    Program,
+    h3_model,
+    is_h3,
+    is_valid_h3_frames,
+)
 from .ops import center
 from .runtime import Result, weights
 from .scene import Sample, decode, encode
-from .seams import heal_edges
 from .vision import DEPTH_REVISION, SAM2_REVISION, analyze, resolve_overlap, track_group
 
 
 def _sha256(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+    target = Path(path)
+    if target.is_symlink():
+        raise ValueError("expected an existing regular file")
+    try:
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("expected an existing regular file") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("expected an existing regular file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_source_audio(directory, *, frames, fps=24):
+    if not frames or directory is None:
+        return None, None
+    path = Path(directory)
+    media = path / "video.mp4" if path.is_dir() else path
+    if not media.is_file():
+        return None, None
+    return read_audio(media, frames=frames, fps=fps)
+
+
+def _record_repair_skipped(result, reason, selections):
+    result.metrics["repair_skipped"] = reason
+    result.metrics["attention_events"] = []
+    result.metrics["attention_executed"] = False
+    if selections:
+        result.metrics["attention_skipped"] = {
+            "reason": "repair_skipped",
+            "selections": len(selections),
+            "detail": "no editable repair cells; denoising and attention selections did not run",
+        }
 
 
 def source_digests(path):
@@ -33,29 +81,54 @@ def source_digests(path):
     return {
         "source_sha256": _sha256(path / "video.mp4"),
         "source_sample_sha256": _sha256(path / "sample.safetensors"),
+        "source_report_sha256": _sha256(path / "run.json"),
     }
 
 
-def read_clip(directory, size=None):
-    """Read a single 124-frame shot. Refuse incompatible assets before GPU loading."""
+def read_clip(directory, size=None, *, provenance=False, frames=None):
+    """Read a valid native H3 shot (124..345 frames, 17*n+5). Refuse incompatible assets before GPU loading."""
+    if frames is not None and not is_valid_h3_frames(frames):
+        raise ValueError("expected a valid MiniMax H3 frame count (124..345, 17*n+5)")
     path = Path(directory)
     source = None
-    model = MODELS["minimax-h3"]
-    digests = source_digests(path)
+    expected_frames = frames
     if path.is_dir():
-        report = json.loads((path / "run.json").read_text())
-        for name, field in (
-            ("video.mp4", "sha256"),
-            ("sample.safetensors", "sample_sha256"),
-        ):
-            if digests["source_" + field] != report.get(field):
-                raise ValueError(f"mismatched source {name}")
-        source = Sample.load(path / "sample.safetensors")
-        if source.model != model:
+        raw = read_regular_bytes(path / "run.json")
+        report = json.loads(raw)
+        if provenance:
+            report["source_report_sha256"] = hashlib.sha256(raw).hexdigest()
+        if report.get("sample_stage") or report.get("rgb_seam_width"):
+            raise ValueError(
+                "legacy RGB-composited capture cannot be reused as a model-internal edit"
+            )
+        video_path = path / "video.mp4"
+        if _sha256(video_path) != report.get("sha256"):
+            raise ValueError("mismatched source video.mp4")
+        sample_digest = report.get("sample_sha256")
+        if not isinstance(sample_digest, str):
+            raise ValueError("mismatched source sample.safetensors")
+        try:
+            source = Sample.load(
+                path / "sample.safetensors", expected_digest=sample_digest
+            )
+        except ValueError as exc:
+            if "digest" in str(exc):
+                raise ValueError("mismatched source sample.safetensors") from exc
+            raise
+        if not is_h3(source.model):
             raise ValueError("expected a captured MiniMax H3 video")
-        path = path / "video.mp4"
+        if frames is not None and source.model.frames != frames:
+            raise ValueError(
+                f"expected {frames} frames, source capture has {source.model.frames}"
+            )
+        expected_frames = source.model.frames
+        path = video_path
     else:
-        report = {"sha256": digests["source_sha256"], "sample_sha256": None}
+        report = {"sha256": _sha256(path), "sample_sha256": None}
+    local_path = _local(path)
+    probe_limit = (
+        expected_frames if expected_frames is not None else H3_MAX_FRAMES
+    ) + 1
     # Inspect decoded timestamps, not packet order or the container's average
     # frame rate. One extra frame is enough to reject an oversized source.
     command = [
@@ -64,12 +137,18 @@ def read_clip(directory, size=None):
         "-loglevel",
         "error",
         "-xerror",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "mov",
+        "-enable_drefs",
+        "0",
         "-i",
-        str(path.resolve()),
+        str(local_path),
         "-map",
         "0:v:0",
         "-frames:v",
-        str(model.frames + 1),
+        str(probe_limit),
         "-fps_mode",
         "passthrough",
     ]
@@ -90,14 +169,25 @@ def read_clip(directory, size=None):
         (line.split(": ")[1] for line in info if line.startswith("#dimensions 0: ")), ""
     )
     canvas = tuple(map(int, dimensions.split("x")))
+    pts = [int(line.split(",")[2]) for line in info if not line.startswith("#")]
+    valid_count = (
+        len(pts) == expected_frames
+        if expected_frames is not None
+        else is_valid_h3_frames(len(pts))
+    )
+    if not valid_count or any(
+        abs(t - pts[0] - i * 1000) > 24 for i, t in enumerate(pts)
+    ):
+        want = (
+            f"{expected_frames}"
+            if expected_frames is not None
+            else "valid H3 (124..345, 17*n+5)"
+        )
+        raise ValueError(f"expected {want} frames at constant 24 fps")
+    model = h3_model(frames=len(pts))
     model.grid_shape(canvas)
     if (source and source.size != canvas) or (size and size != canvas):
         raise ValueError("source resolution does not match the requested H3 canvas")
-    pts = [int(line.split(",")[2]) for line in info if not line.startswith("#")]
-    if len(pts) != model.frames or any(
-        abs(t - pts[0] - i * 1000) > 24 for i, t in enumerate(pts)
-    ):
-        raise ValueError("expected 124 frames at constant 24 fps")
     rgb = command + ["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
     with subprocess.Popen(rgb, stdout=subprocess.PIPE) as process:
         length = canvas[0] * canvas[1] * 3
@@ -111,6 +201,10 @@ def read_clip(directory, size=None):
 
 def load_vae():
     """Load only the pinned, frozen H3 video autoencoder on CUDA."""
+    from .community import community_only, load_community_vae
+
+    if community_only():
+        return load_community_vae()
     from diffusers import AutoencoderKLMiniMaxH3
     from huggingface_hub import snapshot_download
 
@@ -126,6 +220,18 @@ def load_vae():
         .requires_grad_(False)
         .to("cuda")
     )
+
+
+def _acquire_vae(runtime=None):
+    """Reuse an already-loaded pipeline VAE on a warm runtime, or load a standalone VAE."""
+    pipe = getattr(getattr(runtime, "adapter", None), "pipe", None)
+    existing = getattr(pipe, "vae", None)
+    if existing is not None:
+        ensure = getattr(existing, "_lsp_ensure_onloaded", None)
+        if callable(ensure):
+            ensure()
+        return existing, True
+    return load_vae(), False
 
 
 def _setting(runtime, req, source, foreground):
@@ -164,7 +270,17 @@ def _guided(runtime, req, source, release):
     loop = Program(op="renoise", start=0, stop=cap.steps, strength=1.0)
     inner = cap.model_copy(update={"program": loop})
     inputs = req.inputs.model_copy(
-        update={"protect": (), "rigid_layers": (), "regions": (), "path": ()}
+        update={
+            "protect": (),
+            "rigid_layers": (),
+            "regions": (),
+            "path": (),
+            "angles": (),
+            "scales": (),
+            "camera_offsets": (),
+            "goal": None,
+            "framing": "strict",
+        }
     )
     result = runtime.execute(
         req.model_copy(update={"capability": inner, "inputs": inputs}),
@@ -184,7 +300,7 @@ def _guided(runtime, req, source, release):
         "editable": int((~locked).sum()),
         "total": locked.numel(),
         "locked_unchanged": True,
-        "stage": "after denoising, before optional return refinement and seam correction",
+        "stage": "after denoising, before optional latent refinement",
     }
     result.release = release
     return result
@@ -259,19 +375,140 @@ def _boxes(tracks, size):
     return [(i, *(np.asarray(coords) * (*size, *size))) for i, *coords in tracks]
 
 
-def _heal(frames, edited, foreground):
-    for i in range(0, len(frames), 4):
-        span = slice(i, i + 4)
-        ref, work = (
-            torch.from_numpy(np.asarray(batch)).permute(0, 3, 1, 2).cuda().float() / 255
-            for batch in (frames[span], edited[span])
+def _object_layer(
+    inputs, matte, background, protected, mode, *, warp=None, destination_protected=None
+):
+    """Compile the same motion for a portable shot or a caller-supplied track."""
+    from .object_motion import motion_support, object_transport
+
+    def expand(values):
+        if not values:
+            return None
+        if len(values) == 1:
+            return values * len(matte)
+        return values
+
+    options = {
+        "mode": mode,
+        "angles": expand(inputs.angles),
+        "scales": expand(inputs.scales),
+        "framing": inputs.framing,
+        "warp": warp,
+    }
+    taps, target, source = object_transport(
+        inputs,
+        matte,
+        background,
+        protected=protected,
+        margin=2,
+        destination_protected=destination_protected,
+        **options,
+    )
+    support = motion_support(matte, target, protected, **options)
+    path = () if mode == "remove" else inputs.path or source
+    record = {
+        "source": source,
+        "target": [(t, *center(path, t)) for t, *_ in source] if path else [],
+        "mode": mode,
+        "framing": inputs.framing,
+        "angles": inputs.angles,
+        "scales": inputs.scales,
+        "deformation": warp is not None,
+    }
+    if mode != "remove":
+        # Only this first-frame box initializes tracking. Never feed the route to it.
+        y, x = torch.where(target[0] >= 0.5)
+        h, w = target.shape[-2:]
+        record["output_seed"] = (
+            [
+                int(x.min()) / w,
+                int(y.min()) / h,
+                (int(x.max()) + 1) / w,
+                (int(y.max()) + 1) / h,
+            ]
+            if len(x)
+            else None
         )
-        pixels = heal_edges(ref, work, torch.from_numpy(foreground[span]).cuda())
-        pixels = (pixels.permute(0, 2, 3, 1) * 255).round().byte().cpu().numpy()
-        edited[span] = [Image.fromarray(f) for f in pixels]
+    if inputs.goal and mode != "remove":
+        record["goal"] = inputs.goal.model_dump(mode="json")
+    return taps, target, support, record
 
 
-def _extend(runtime, request, source, frames):
+def _move_object(runtime, request, frames):
+    """Transform tracked subjects while preserving unselected regions."""
+    from .object_motion import (
+        clean_track,
+        motion_release,
+        within_window,
+    )
+
+    cap, inputs = request.capability, request.inputs
+    start, stop = cap.program.motion_frames or (0, len(frames))
+    active = frames[start:stop]
+    box = (0, *inputs.target_region)
+    matte = clean_track(track_group(active, _boxes([box], inputs.size)))
+    protected = None
+    if inputs.protect:
+        protected = track_group(frames[:stop], _boxes(inputs.protect, inputs.size))[
+            start:
+        ]
+    vae, _ = _acquire_vae(runtime)
+    components = SimpleNamespace(components={"vae": vae})
+    before = weights(components)
+    background = background_taps(
+        active,
+        matte if protected is None else np.maximum(matte, protected),
+        vae.encoder.conv_in,
+        offsets=inputs.camera_offsets or None,
+    )
+    mode = cap.program.mode or "move"
+    taps, target, support, motion = _object_layer(
+        inputs, matte, background, protected, mode
+    )
+    if not support.any():
+        raise ValueError("object is already on the requested path")
+    if mode == "copy":
+        # Hold both instances during local resampling.
+        keep = np.where(target.numpy() > 0, 0, matte)
+        protected = keep if protected is None else np.maximum(protected, keep)
+    draft = encode(
+        vae,
+        cap.model,
+        frames,
+        edit_features=within_window(taps, start, stop),
+        separate_time=True,
+    )
+    del taps, background
+    repair = cap.program.repair
+    release = None
+    if repair is not None:
+        release = motion_release(support, target, protected, start, len(frames), repair)
+    guided = release is not None and bool(release.any())
+    if not guided:
+        if getattr(getattr(runtime, "adapter", None), "pictures", ()):
+            raise ValueError("picture references require active denoising cells")
+        result = Result(decode(vae, draft), {}, cap.model.revision, draft)
+        if repair is not None:
+            _record_repair_skipped(
+                result, "no unprotected motion cells", cap.selections
+            )
+    after = weights(components)
+    if before != after:
+        raise RuntimeError("VAE weights changed")
+    del vae, components
+    if guided:
+        result = _guided(runtime, request, draft, release)
+    result.metrics.update(
+        edit="H3 encoder.conv_in object transport",
+        aligned_background=bool(inputs.camera_offsets),
+        segmentation=SAM2_REVISION,
+        encoder={"weights_before": before, "weights_after": after},
+        motion={"frames": [start, stop], **motion},
+    )
+    return result
+
+
+def _extend(runtime, request, source, frames, *, source_audio=(None, None)):
     """Condition the next shot on a complete causal window of the previous one."""
     program = request.capability.program
     end = program.after_frames or len(frames)
@@ -281,7 +518,7 @@ def _extend(runtime, request, source, frames):
     audit = {}
     if source is None or start % 17:
         # Re-encode only when the chosen cut and the original temporal grid disagree.
-        vae = load_vae()
+        vae, _ = _acquire_vae(runtime)
         components = SimpleNamespace(components={"vae": vae})
         before = weights(components)
         clip = frames[start:end] + [frames[end - 1]] * (len(frames) - program.overlap)
@@ -296,7 +533,25 @@ def _extend(runtime, request, source, frames):
     release = torch.ones(grid.shape[2:])
     release[:count] = 0
     result = _guided(runtime, request, Sample(source.model, grid), release)
-    result.sequence = frames[:end] + result.frames[program.overlap :]
+    muted = getattr(getattr(runtime, "adapter", None), "audio", True) is False
+    if muted:
+        result._use_source_audio((None, None))
+        result._join(frames[:end] + result.frames[program.overlap :])
+    else:
+        seq_audio, seq_rate = join_audio(
+            source_audio,
+            (result.audio, result.sample_rate),
+            cut=end,
+            overlap=program.overlap,
+            fps=24,
+        )
+        result._join(
+            frames[:end] + result.frames[program.overlap :],
+            audio=seq_audio,
+            sample_rate=seq_rate,
+        )
+        if result.audio is None:
+            result.metrics["audio_source"] = "silent"
     result.metrics.update(
         edit="clean temporal continuation",
         context_frames=program.overlap,
@@ -312,16 +567,34 @@ def edit(runtime, request, directory, *, capture):
     cap, inputs = request.capability, request.inputs
     continuing = cap.program.op == "continue"
     setting = cap.program.op == "change-setting"
-    offsets = None if setting or continuing else _offsets(request)
-    source, frames, report = read_clip(directory, inputs.size)
+    moving = cap.program.op == "move-object"
+    offsets = None if setting or continuing or moving else _offsets(request)
+    source, frames, report = read_clip(
+        directory, inputs.size, provenance=True, frames=cap.model.frames
+    )
+    muted = getattr(getattr(runtime, "adapter", None), "audio", True) is False
+    source_audio = (
+        (None, None)
+        if muted
+        else _read_source_audio(directory, frames=len(frames), fps=24)
+    )
     if continuing:
-        result = _extend(runtime, request, source, frames)
+        result = _extend(runtime, request, source, frames, source_audio=source_audio)
+    elif moving:
+        result = _move_object(runtime, request, frames)
     else:
         result = _tracked(runtime, request, source, frames, offsets, capture)
+    if not continuing:
+        if muted:
+            result._use_source_audio((None, None))
+        elif source_audio[0] is not None:
+            result._use_source_audio(source_audio)
+        elif result.audio is None:
+            result.metrics["audio_source"] = "silent"
     result.metrics.update(
         request=request.model_dump(mode="json"),
         capability_digest=cap.digest,
-        custom_hook=False,
+        custom_hook=bool(result.metrics.get("external_attention")),
         source_sha256=report["sha256"],
         source_sample_sha256=report["sample_sha256"],
         fps=24,
@@ -329,9 +602,12 @@ def edit(runtime, request, directory, *, capture):
         seconds=time.monotonic() - start,
         device=torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
     )
+    if report.get("source_report_sha256"):
+        result.metrics["source_report_sha256"] = report["source_report_sha256"]
     if not capture:
         result.sample = None
         result.release = None
+        result.audio_latents = None
     return result
 
 
@@ -345,7 +621,7 @@ def _tracked(runtime, request, source, frames, offsets, capture):
     audit = {}
     repair = False
     if not setting or source is None:
-        vae = load_vae()
+        vae, _ = _acquire_vae(runtime)
         components = SimpleNamespace(components={"vae": vae})
         before = weights(components)
         if source is None and cap.program.op != "reframe":
@@ -356,11 +632,17 @@ def _tracked(runtime, request, source, frames, offsets, capture):
             )
             repair = release is not None and bool(release.any())
             if not repair:
+                if getattr(getattr(runtime, "adapter", None), "pictures", ()):
+                    raise ValueError(
+                        "picture references require active denoising cells"
+                    )
                 result = Result([], camera, cap.model.revision, source)
                 if release is not None:
-                    result.metrics["repair_skipped"] = "no exposed unprotected cells"
+                    _record_repair_skipped(
+                        result, "no exposed unprotected cells", cap.selections
+                    )
                 if not cap.program.refine_return:
-                    result.frames = decode(vae, source)
+                    result._decoded(decode(vae, source))
         after = weights(components)
         if before != after:
             raise RuntimeError("VAE weights changed")
@@ -383,22 +665,25 @@ def _tracked(runtime, request, source, frames, offsets, capture):
 
         if repair:
             pipe = runtime.adapter.load()
-            pipe.transformer.to("cpu")
-            pipe.text_encoder.to("cpu")
-            vae = pipe.vae.to("cuda")
+            ensure = getattr(pipe.vae, "_lsp_ensure_onloaded", None)
+            if getattr(pipe, "_lsp_offload_plan", None) is not None or callable(ensure):
+                if callable(ensure):
+                    ensure()
+                vae = pipe.vae
+            else:
+                pipe.transformer.to("cpu")
+                pipe.text_encoder.to("cpu")
+                vae = pipe.vae.to("cuda")
         components = SimpleNamespace(components={"vae": vae})
         before = weights(components)
         result.sample, info = refine_return(vae, result.sample, frames)
-        result.frames = decode(vae, result.sample)
+        result._decoded(decode(vae, result.sample))
         if before != weights(components):
             raise RuntimeError("VAE weights changed during return refinement")
         result.metrics["return_refinement"] = info
-    _heal(frames, result.frames, foreground)
     result.metrics.update(
         segmentation=SAM2_REVISION,
         depth=DEPTH_REVISION,
-        rgb_seam_width=16,
-        sample_stage="before RGB seam correction",
     )
     if capture:
         result.guides = tuple(

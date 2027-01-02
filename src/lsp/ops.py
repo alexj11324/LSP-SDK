@@ -30,6 +30,121 @@ def blend(x, other, mask, strength):
     return checked(x, torch.where(mask, torch.lerp(x, other, strength), x))
 
 
+def align_drift(
+    new,
+    draft,
+    *,
+    mask=None,
+    mode="mean_std",
+    strength=1.0,
+    per_frame=False,
+    eps=1e-6,
+):
+    """Align low-frequency per-channel latent mean/std drift to draft without touching pixels.
+
+    Statistics are measured over `mask` (anchor/protected or selected cells) when supplied,
+    or globally across all cells otherwise, then applied smoothly across the BCTHW grid.
+    """
+    if not isinstance(draft, torch.Tensor) or draft.ndim != 5:
+        raise ValueError("expected 5D BCTHW latent tensors")
+    checked(draft, draft)
+    checked(draft, new)
+    if mode not in ("mean_std", "mean"):
+        raise ValueError("align_drift mode must be 'mean_std' or 'mean'")
+    if type(per_frame) is not bool:
+        raise TypeError("per_frame must be a boolean")
+    if (
+        type(strength) not in (int, float)
+        or not math.isfinite(strength)
+        or not 0 <= strength <= 1
+    ):
+        raise ValueError("strength must be a finite number in [0, 1]")
+    if type(eps) not in (int, float) or not math.isfinite(eps) or eps <= 0:
+        raise ValueError("eps must be a positive finite number")
+
+    b, _, t, h, w = new.shape
+    if mask is not None:
+        if (
+            not isinstance(mask, torch.Tensor)
+            or mask.dtype != torch.bool
+            or mask.device != new.device
+        ):
+            raise ValueError(
+                "align_drift mask must be a bool tensor on the same device"
+            )
+        if mask.shape == (t, h, w):
+            mask_5d = mask[None, None].expand(b, 1, t, h, w)
+        elif mask.shape == (1, 1, t, h, w):
+            mask_5d = mask.expand(b, 1, t, h, w)
+        elif mask.shape == (b, 1, t, h, w):
+            mask_5d = mask
+        else:
+            raise ValueError("align_drift mask shape does not match BCTHW grid")
+        if not mask_5d.any():
+            raise ValueError("align_drift mask must select at least one cell")
+        if per_frame and not mask_5d.any(dim=(3, 4)).all():
+            raise ValueError(
+                "per_frame align_drift requires at least one masked cell per frame"
+            )
+    else:
+        mask_5d = None
+
+    if strength == 0:
+        return checked(new, new.clone())
+
+    new_f = new.float()
+    draft_f = draft.float()
+    reduce_dims = (3, 4) if per_frame else (2, 3, 4)
+
+    if mask_5d is None:
+        new_mean = new_f.mean(dim=reduce_dims, keepdim=True)
+        draft_mean = draft_f.mean(dim=reduce_dims, keepdim=True)
+        if mode == "mean_std":
+            new_var = (new_f - new_mean).square().mean(dim=reduce_dims, keepdim=True)
+            draft_var = (
+                (draft_f - draft_mean).square().mean(dim=reduce_dims, keepdim=True)
+            )
+            new_std = new_var.sqrt()
+            draft_std = draft_var.sqrt()
+            valid = (new_std >= eps) & (draft_std >= eps)
+            scale = torch.where(
+                valid,
+                draft_std / new_std.clamp_min(eps),
+                torch.ones_like(new_std),
+            )
+            aligned = (new_f - new_mean) * scale + draft_mean
+        else:
+            aligned = new_f - new_mean + draft_mean
+    else:
+        weights = mask_5d.float()
+        count = weights.sum(dim=reduce_dims, keepdim=True)
+        if not (count > 0).all():
+            raise ValueError("align_drift mask must select at least one cell")
+        new_mean = (new_f * weights).sum(dim=reduce_dims, keepdim=True) / count
+        draft_mean = (draft_f * weights).sum(dim=reduce_dims, keepdim=True) / count
+        if mode == "mean_std":
+            new_var = ((new_f - new_mean).square() * weights).sum(
+                dim=reduce_dims, keepdim=True
+            ) / count
+            draft_var = ((draft_f - draft_mean).square() * weights).sum(
+                dim=reduce_dims, keepdim=True
+            ) / count
+            new_std = new_var.sqrt()
+            draft_std = draft_var.sqrt()
+            valid = (new_std >= eps) & (draft_std >= eps)
+            scale = torch.where(
+                valid,
+                draft_std / new_std.clamp_min(eps),
+                torch.ones_like(new_std),
+            )
+            aligned = (new_f - new_mean) * scale + draft_mean
+        else:
+            aligned = new_f - new_mean + draft_mean
+
+    updated = torch.lerp(new_f, aligned, float(strength)).to(new.dtype)
+    return checked(new, updated)
+
+
 def center(path, t):
     for (a, x, y), (b, u, v) in itertools.pairwise(path):
         if a <= t <= b:
@@ -44,8 +159,8 @@ def frame_end(index):
 
 
 def time_at(index, frames):
-    if frames == 37:  # H3's 124-frame clip
-        return frame_end(index) / 123
+    if 37 <= frames <= 102 and (frames - 2) % 5 == 0:
+        return frame_end(index) / frame_end(frames - 1)
     return index / max(frames - 1, 1)
 
 

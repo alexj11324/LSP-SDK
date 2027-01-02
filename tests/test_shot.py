@@ -248,6 +248,35 @@ class ShotTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "protected"):
             _guided(BadSampler(), req, src, result.release)
 
+    def test_external_attention_is_not_an_automatically_replayable_edit(self):
+        from lsp.shot import edit
+
+        cap, inputs = shot("reframe")
+        req = Request.model_validate_json(
+            json.dumps(
+                {
+                    "capability": cap.model_dump(mode="json"),
+                    "inputs": inputs,
+                    "seed": 2,
+                    "max_inference_steps": 0,
+                }
+            )
+        )
+        raw = {
+            "sha256": "a" * 64,
+            "sample_sha256": "b" * 64,
+            "source_report_sha256": "c" * 64,
+        }
+        result = Result([], {"external_attention": True}, cap.model.revision)
+        with (
+            patch("lsp.shot.read_clip", return_value=(None, [], raw)),
+            patch("lsp.shot._tracked", return_value=result),
+        ):
+            actual = edit(None, req, "ephemeral", capture=False)
+        self.assertTrue(actual.metrics["custom_hook"])
+        self.assertEqual(actual.metrics["source_report_sha256"], "c" * 64)
+        self.assertNotIn("sample_stage", actual.metrics)
+
     def test_edit_and_replay_use_stored_identity_without_loading_a_path_from_json(self):
         cap, inputs = shot("reframe")
         with tempfile.TemporaryDirectory() as d:
@@ -314,3 +343,484 @@ class ShotTests(unittest.TestCase):
             self.assertEqual(edit.call_args.args[2], "take")
             self.assertTrue(edit.call_args.kwargs["capture"])
             self.assertEqual(len(out.trace), 2)
+
+    def test_shot_audio_preservation_mute_and_continuation_join(self):
+        from lsp.shot import edit
+
+        h3 = MODELS["minimax-h3"]
+        source_pcm = torch.full((2, 32000), 0.3, dtype=torch.float32)
+        gen_pcm = torch.full((2, round(124 * 32000 / 24)), -0.2, dtype=torch.float32)
+        gen_latents = torch.zeros(2, 32, 207, dtype=torch.float32)
+        frames = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+        raw = {"sha256": "a" * 64, "sample_sha256": None}
+
+        # Non-continuation shot (change-setting) preserves source audio by default, mutes on audio=False.
+        cap, inputs = shot("change-setting")
+        req = Request.model_validate_json(
+            json.dumps(
+                {
+                    "capability": cap.model_dump(mode="json"),
+                    "inputs": inputs,
+                    "seed": 42,
+                    "max_inference_steps": cap.steps,
+                }
+            )
+        )
+        rt_audio = Runtime.local(h3.id, h3.revision, audio=True)
+        rt_muted = Runtime.local(h3.id, h3.revision, audio=False)
+        for runtime, expected_source, expect_audio in (
+            (rt_audio, "source", True),
+            (rt_muted, "silent", False),
+        ):
+            stub = Result(
+                frames,
+                {"audio_source": "generated"},
+                h3.revision,
+                audio=gen_pcm.clone(),
+                sample_rate=32000,
+                audio_latents=gen_latents.clone(),
+            )
+            with (
+                patch("lsp.shot.read_clip", return_value=(None, frames, raw)),
+                patch("lsp.shot._read_source_audio", return_value=(source_pcm, 32000)),
+                patch("lsp.shot._tracked", return_value=stub),
+            ):
+                out = edit(runtime, req, "clip.mp4", capture=False)
+            self.assertEqual(out.metrics["audio_source"], expected_source)
+            self.assertIsNone(out.audio_latents)
+            if expect_audio:
+                self.assertTrue(torch.equal(out.audio, source_pcm))
+                self.assertEqual(out.sample_rate, 32000)
+            else:
+                self.assertIsNone(out.audio)
+
+        # Continuation op splices source + generated tail via join_audio, and mutes when audio=False.
+        cont_cap, cont_inputs = shot("continue-shot")
+        cont_req = Request.model_validate_json(
+            json.dumps(
+                {
+                    "capability": cont_cap.model_dump(mode="json"),
+                    "inputs": cont_inputs,
+                    "seed": 42,
+                    "max_inference_steps": cont_cap.steps,
+                }
+            )
+        )
+        sample = Sample(h3, torch.zeros(cont_req.latent_shape))
+        long_source = torch.full((2, round(124 * 32000 / 24)), 0.5, dtype=torch.float32)
+
+        def fake_guided(runtime, inner_req, src, release):
+            has_audio = getattr(runtime.adapter, "audio", True)
+            return Result(
+                frames,
+                {"audio_source": "generated" if has_audio else "silent"},
+                h3.revision,
+                sample,
+                audio=gen_pcm.clone() if has_audio else None,
+                sample_rate=32000 if has_audio else None,
+                audio_latents=gen_latents.clone() if has_audio else None,
+            )
+
+        with (
+            patch("lsp.shot.read_clip", return_value=(sample, frames, raw)),
+            patch("lsp.shot._read_source_audio", return_value=(long_source, 32000)),
+            patch("lsp.shot._guided", side_effect=fake_guided),
+        ):
+            cont_on = edit(rt_audio, cont_req, "clip.mp4", capture=False)
+            self.assertIsNone(cont_on.audio_latents)
+            self.assertTrue(torch.equal(cont_on.audio, gen_pcm))
+            self.assertIsNotNone(cont_on.sequence_audio)
+            self.assertEqual(cont_on.sequence_sample_rate, 32000)
+            cut = cont_cap.program.after_frames or 124
+            overlap = cont_cap.program.overlap
+            expected_len = round(cut * 32000 / 24) + (
+                gen_pcm.shape[1] - round(overlap * 32000 / 24)
+            )
+            self.assertEqual(cont_on.sequence_audio.shape, (2, expected_len))
+            self.assertAlmostEqual(cont_on.sequence_audio[0, 0].item(), 0.5, places=5)
+            self.assertAlmostEqual(cont_on.sequence_audio[0, -1].item(), -0.2, places=5)
+
+            cont_off = edit(rt_muted, cont_req, "clip.mp4", capture=False)
+            self.assertIsNone(cont_off.audio)
+            self.assertIsNone(cont_off.sequence_audio)
+            self.assertEqual(cont_off.metrics["audio_source"], "silent")
+
+    def test_empty_repair_records_attention_notice_and_rejects_pictures_in_tracked(
+        self,
+    ):
+        import numpy as np
+
+        from lsp.shot import _move_object, _tracked
+
+        h3 = MODELS["minimax-h3"]
+        vae = torch.nn.Module()
+        vae.encoder = torch.nn.Module()
+        vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
+        frames = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+        sample = Sample(h3, torch.zeros(h3.grid_shape((384, 256))))
+        cue = {
+            "phrase": "red",
+            "frames": (0, 24),
+            "mask_xyxy": (0, 0, 4, 4),
+            "start": 0,
+            "stop": 2,
+            "layers": (0,),
+            "bias": 1.5,
+        }
+
+        # _tracked with empty repair release: with & without cues, plus picture rejection before decode.
+        reframe_cap, reframe_inputs = shot("reframe")
+        reframe_inputs = reframe_inputs | {
+            "resolution": "384x256",
+            "prompt": "a red boat",
+        }
+        for with_cue in (False, True):
+            cap_dict = reframe_cap.model_dump() | {
+                "steps": 4,
+                "program": {"op": "reframe", "repair": 0.5},
+            }
+            if with_cue:
+                cap_dict["cues"] = (cue,)
+            cap = Capability.model_validate(cap_dict)
+            req = Request.model_validate_json(
+                json.dumps(
+                    {
+                        "capability": cap.model_dump(mode="json"),
+                        "inputs": reframe_inputs,
+                        "seed": 1,
+                        "max_inference_steps": 4,
+                    }
+                )
+            )
+            rt = Runtime.local(h3.id, h3.revision)
+            fg = np.zeros((124, 256, 384), dtype=np.float32)
+            depth = np.ones_like(fg)
+            zero_release = torch.zeros(37, 16, 24)
+            with (
+                patch("lsp.shot.analyze", return_value=(fg, depth)),
+                patch("lsp.shot.load_vae", return_value=vae),
+                patch(
+                    "lsp.shot._camera",
+                    return_value=(sample, {"edit": "cam"}, zero_release),
+                ),
+                patch("lsp.shot.decode", return_value=frames),
+            ):
+                res = _tracked(rt, req, sample, frames, torch.zeros(124, 2), False)
+            self.assertEqual(res.metrics["attention_events"], [])
+            self.assertIs(res.metrics["attention_executed"], False)
+            if with_cue:
+                self.assertEqual(
+                    res.metrics["attention_skipped"],
+                    {
+                        "reason": "repair_skipped",
+                        "selections": 1,
+                        "detail": "no editable repair cells; denoising and attention selections did not run",
+                    },
+                )
+            else:
+                self.assertNotIn("attention_skipped", res.metrics)
+
+        # Picture references must be rejected in _tracked before decode when repair is skipped.
+        rt_pic = Runtime.local(
+            h3.id, h3.revision, pictures=[Image.new("RGB", (64, 64), "red")]
+        )
+        with (
+            patch("lsp.shot.analyze", return_value=(fg, depth)),
+            patch("lsp.shot.load_vae", return_value=vae),
+            patch(
+                "lsp.shot._camera",
+                return_value=(sample, {"edit": "cam"}, zero_release),
+            ),
+            patch("lsp.shot.decode") as dec,
+            self.assertRaisesRegex(ValueError, "picture references"),
+        ):
+            _tracked(rt_pic, req, sample, frames, torch.zeros(124, 2), False)
+        dec.assert_not_called()
+
+        # _move_object with empty repair release records attention notice & attention_skipped.
+        move_cap, move_inputs = shot("move-object")
+        move_inputs = move_inputs | {
+            "resolution": "384x256",
+            "prompt": "a red ball",
+            "goal": None,
+            "path": [[0, 0.2, 0.2], [1, 0.6, 0.2]],
+        }
+        for with_cue in (False, True):
+            cap_dict = move_cap.model_dump() | {
+                "steps": 4,
+                "program": {"op": "move-object", "repair": 0.5},
+            }
+            if with_cue:
+                cap_dict["cues"] = (cue,)
+            cap = Capability.model_validate(cap_dict)
+            req = Request.model_validate_json(
+                json.dumps(
+                    {
+                        "capability": cap.model_dump(mode="json"),
+                        "inputs": move_inputs,
+                        "seed": 1,
+                        "max_inference_steps": 4,
+                    }
+                )
+            )
+            rt = Runtime.local(h3.id, h3.revision)
+            mask = np.zeros((124, 256, 384), dtype=np.float32)
+            mask[:, 40:50, 40:50] = 1
+            support = torch.zeros((124, 256, 384), dtype=torch.bool)
+            support[0, 40, 40] = True
+            with (
+                patch("lsp.shot.track_group", return_value=mask),
+                patch("lsp.shot.load_vae", return_value=vae),
+                patch("lsp.shot.background_taps", return_value=None),
+                patch(
+                    "lsp.shot._object_layer",
+                    return_value=(
+                        (lambda x, o: x,) * 3,
+                        torch.zeros_like(support).float(),
+                        support,
+                        {},
+                    ),
+                ),
+                patch("lsp.shot.encode", return_value=sample),
+                patch("lsp.object_motion.motion_release", return_value=zero_release),
+                patch("lsp.shot.decode", return_value=frames),
+            ):
+                res = _move_object(rt, req, frames)
+            self.assertEqual(res.metrics["attention_events"], [])
+            self.assertIs(res.metrics["attention_executed"], False)
+            if with_cue:
+                self.assertEqual(
+                    res.metrics["attention_skipped"],
+                    {
+                        "reason": "repair_skipped",
+                        "selections": 1,
+                        "detail": "no editable repair cells; denoising and attention selections did not run",
+                    },
+                )
+            else:
+                self.assertNotIn("attention_skipped", res.metrics)
+
+    def test_cli_replay_enforces_weights_source_int8_and_audio_bindings(self):
+        import os
+
+        from lsp.community import community_source
+
+        cap, inputs = shot("minimax-h3")
+        h3 = cap.model
+        upstream = {"repo": h3.id, "revision": h3.revision}
+        req_dict = {
+            "capability": cap.model_dump(mode="json"),
+            "inputs": inputs,
+            "seed": 42,
+            "max_inference_steps": cap.steps,
+        }
+        base_report = {
+            "request": req_dict,
+            "custom_hook": False,
+            "capability_digest": cap.digest,
+            "weights_source": upstream,
+            "int8_offload": False,
+            "execution_plan": {
+                "audio": True,
+                "int8_offload": False,
+                "weights_source": upstream,
+            },
+            "audio_source": "generated",
+        }
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            recipe = root / "run.json"
+
+            def run_replay(report, extra_flags=(), env=None):
+                recipe.write_text(json.dumps(report))
+                cmd = [
+                    "lsp",
+                    "replay",
+                    str(recipe),
+                    "--max-steps",
+                    str(cap.steps),
+                    "--output",
+                    str(root / f"out-{len(list(root.iterdir()))}"),
+                    *extra_flags,
+                ]
+                ctx_env = patch.dict(os.environ, env or {}, clear=False)
+                with (
+                    ctx_env,
+                    patch("sys.argv", cmd),
+                    patch.object(Runtime, "execute", autospec=True) as execute,
+                    patch("sys.stderr"),
+                    patch("builtins.print"),
+                ):
+                    main()
+                    return execute
+
+            # Exact match succeeds.
+            ex = run_replay(base_report)
+            ex.assert_called_once()
+            self.assertTrue(ex.call_args.args[0].adapter.audio)
+            self.assertFalse(ex.call_args.args[0].adapter.int8_offload)
+
+            # Audio mismatch rejected before execute.
+            with self.assertRaises(SystemExit):
+                run_replay(base_report, extra_flags=("--no-audio",))
+            muted_report = {
+                **base_report,
+                "execution_plan": {**base_report["execution_plan"], "audio": False},
+                "audio_source": "silent",
+            }
+            with self.assertRaises(SystemExit):
+                run_replay(muted_report)
+            ex_muted = run_replay(muted_report, extra_flags=("--no-audio",))
+            self.assertFalse(ex_muted.call_args.args[0].adapter.audio)
+
+            # INT8 mismatch rejected before execute.
+            with self.assertRaises(SystemExit):
+                run_replay(base_report, extra_flags=("--int8-offload",))
+            int8_report = {
+                **base_report,
+                "int8_offload": True,
+                "execution_plan": {
+                    **base_report["execution_plan"],
+                    "int8_offload": True,
+                },
+            }
+            with self.assertRaises(SystemExit):
+                run_replay(int8_report)
+            ex_int8 = run_replay(int8_report, extra_flags=("--int8-offload",))
+            self.assertTrue(ex_int8.call_args.args[0].adapter.int8_offload)
+
+            # Weights source mismatch rejected before execute (upstream vs community & bad revision).
+            with self.assertRaises(SystemExit):
+                run_replay(base_report, env={"LSP_H3_COMMUNITY_ONLY": "1"})
+            comm_report = {
+                **base_report,
+                "weights_source": community_source(),
+                "int8_offload": True,
+                "execution_plan": {
+                    **base_report["execution_plan"],
+                    "weights_source": community_source(),
+                    "int8_offload": True,
+                },
+            }
+            with self.assertRaises(SystemExit):
+                run_replay(comm_report, env={"LSP_H3_COMMUNITY_ONLY": "0"})
+            ex_comm = run_replay(comm_report, env={"LSP_H3_COMMUNITY_ONLY": "1"})
+            ex_comm.assert_called_once()
+
+            # Contradictory audio metadata rejected.
+            bad_audio = {
+                **muted_report,
+                "audio_source": "generated",
+            }
+            with self.assertRaises(SystemExit):
+                run_replay(bad_audio, extra_flags=("--no-audio",))
+
+    def test_cli_registry_run_wires_no_audio_and_int8_without_image_flags(self):
+        from lsp.registry import Registry
+
+        cap, inputs = shot("minimax-h3")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            reg_dir = root / "reg"
+            digest = Registry(reg_dir).export(cap)
+            inp = root / "inputs.json"
+            inp.write_text(json.dumps(inputs))
+            cmd = [
+                "lsp",
+                "registry",
+                "run",
+                cap.id,
+                cap.version,
+                "--directory",
+                str(reg_dir),
+                "--sha256",
+                digest,
+                "--inputs",
+                str(inp),
+                "--max-steps",
+                str(cap.steps),
+                "--output",
+                str(root / "out"),
+                "--no-audio",
+                "--int8-offload",
+            ]
+            with (
+                patch("sys.argv", cmd),
+                patch.object(Registry, "run") as run,
+                patch("builtins.print"),
+            ):
+                main()
+            rt = run.call_args.kwargs["runtime"]
+            self.assertIsNotNone(rt)
+            self.assertFalse(rt.adapter.audio)
+            self.assertTrue(rt.adapter.int8_offload)
+
+    def test_execute_records_weights_source_and_effective_int8_for_vae_and_denoised(
+        self,
+    ):
+        import os
+
+        from lsp.community import community_source
+
+        reframe_cap, reframe_inputs = shot("reframe")
+        h3 = reframe_cap.model
+        frames = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+
+        # VAE-only shot under community_only records community weights_source and int8_offload=False.
+        rt_vae = Runtime.local(h3.id, h3.revision, int8_offload=True)
+        vae_stub = Result(frames, {}, h3.revision)
+        with (
+            patch.dict(os.environ, {"LSP_H3_COMMUNITY_ONLY": "1"}),
+            patch("lsp.shot.edit", return_value=vae_stub),
+        ):
+            res_vae = rt_vae.run(
+                reframe_cap,
+                inputs=reframe_inputs,
+                seed=1,
+                budget={"max_inference_steps": 0},
+                source="clip.mp4",
+            )
+        self.assertEqual(res_vae.metrics["weights_source"], community_source())
+        self.assertIs(res_vae.metrics["int8_offload"], False)
+
+        # Denoised shot (events non-empty) under community_only records int8_offload=True even when adapter.int8_offload=False.
+        setting_cap, setting_inputs = shot("change-setting")
+        rt_comm = Runtime.local(h3.id, h3.revision, int8_offload=False)
+        denoised_stub = Result(
+            frames, {"events": [{"step": 0, "sigma": 0.5, "delta": 1.0}]}, h3.revision
+        )
+        with (
+            patch.dict(os.environ, {"LSP_H3_COMMUNITY_ONLY": "1"}),
+            patch("lsp.shot.edit", return_value=denoised_stub),
+        ):
+            res_comm = rt_comm.run(
+                setting_cap,
+                inputs=setting_inputs,
+                seed=1,
+                budget={"max_inference_steps": setting_cap.steps},
+                source="clip.mp4",
+            )
+        self.assertEqual(res_comm.metrics["weights_source"], community_source())
+        self.assertIs(res_comm.metrics["int8_offload"], True)
+
+        # Denoised shot with upstream weights and explicit int8_offload=True records upstream + int8_offload=True.
+        rt_int8 = Runtime.local(h3.id, h3.revision, int8_offload=True)
+        denoised_stub2 = Result(
+            frames, {"events": [{"step": 0, "sigma": 0.5, "delta": 1.0}]}, h3.revision
+        )
+        with (
+            patch.dict(os.environ, {"LSP_H3_COMMUNITY_ONLY": "0"}),
+            patch("lsp.shot.edit", return_value=denoised_stub2),
+        ):
+            res_int8 = rt_int8.run(
+                setting_cap,
+                inputs=setting_inputs,
+                seed=1,
+                budget={"max_inference_steps": setting_cap.steps},
+                source="clip.mp4",
+            )
+        self.assertEqual(
+            res_int8.metrics["weights_source"],
+            {"repo": h3.id, "revision": h3.revision},
+        )
+        self.assertIs(res_int8.metrics["int8_offload"], True)

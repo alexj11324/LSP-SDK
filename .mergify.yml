@@ -1,0 +1,33 @@
+merge_protections_settings:
+  auto_merge_conditions:
+    - label = ready-to-merge
+
+merge_protections:
+  - name: Require CI checks on code changes
+    description: All lint, offline unit tests, and minimal install checks must pass before merging into main
+    if:
+      - base = main
+      - files ~= ^(src|tests|scripts|examples|pyproject\.toml|\.github/workflows)/
+    success_conditions:
+      - check-success = Lint & Format
+      - check-success = Offline Unit Suite
+      - check-success = Minimal Client & Contracts Install
+
+  - name: Require clean PR state and security scan
+    description: PR must be non-draft, conflict-free, without change requests, and pass security scanning
+    if:
+      - base = main
+    success_conditions:
+      - -conflict
+      - -draft
+      - "#changes-requested-reviews-by = 0"
+      - check-success = GitGuardian Security Checks
+
+queue_rules:
+  - name: default
+    merge_method: squash
+    batch_size: 1
+    queue_conditions:
+      - base = main
+      - -draft
+      - -conflict
