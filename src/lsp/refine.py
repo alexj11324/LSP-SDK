@@ -8,11 +8,9 @@ from functools import partial
 
 import torch
 from torch.nn import functional as F
-from torch.nn.functional import pixel_shuffle
 from torch.utils.checkpoint import checkpoint
 
 from .contracts import (
-    MODELS,
     Model,
     h3_model,
     h3_video_latents,
@@ -20,8 +18,15 @@ from .contracts import (
     is_valid_h3_frames,
 )
 from .offload import ensure_vae_onloaded
-from .ops import checked, frame_end, region_mask
-from .scene import Sample, _pixel_stats
+from .ops import checked, region_mask
+from .scene import (
+    Sample,
+    _parse_scaling_shift,
+    _pixel_norm_stats,
+    _pixel_shuffle_5d,
+    _pixel_stats,
+)
+from .specs import CodecSpec, get_codec, is_registered_model
 
 _is_h3_frames = is_valid_h3_frames
 _h3_video_latents = h3_video_latents
@@ -30,7 +35,85 @@ _ensure_vae_onloaded = ensure_vae_onloaded
 
 
 def _is_supported_model(model: Model) -> bool:
-    return model in (MODELS["qwen-image"], MODELS["wan"]) or is_h3(model)
+    return is_registered_model(model)
+
+
+def _build_vae_denorm(
+    vae, codec: CodecSpec, z_dim: int, device, vae_dtype, *, h3: bool
+):
+    config = getattr(vae, "config", None)
+    source = codec.vae_stats_source
+    if source == "none":
+        return lambda z: z.to(vae_dtype)
+    if source == "config_mean_std":
+        if config is None or not all(
+            hasattr(config, key) for key in ("latents_mean", "latents_std")
+        ):
+            raise ValueError("unsupported VAE configuration")
+        raw_mean = config.latents_mean
+        raw_std = config.latents_std
+        if raw_mean is None or raw_std is None:
+            raise ValueError("invalid VAE normalization")
+        try:
+            mean_1d = torch.tensor(raw_mean, device=device, dtype=vae_dtype)
+            std_1d = torch.tensor(raw_std, device=device, dtype=vae_dtype)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            raise ValueError("invalid VAE normalization") from exc
+        if (
+            mean_1d.ndim != 1
+            or std_1d.ndim != 1
+            or mean_1d.numel() != z_dim
+            or std_1d.numel() != z_dim
+            or not torch.isfinite(mean_1d).all()
+            or not torch.isfinite(std_1d).all()
+            or not (std_1d > 0).all()
+        ):
+            raise ValueError("invalid VAE normalization")
+        mean = mean_1d.view(1, z_dim, 1, 1, 1)
+        std = std_1d.view(1, z_dim, 1, 1, 1)
+        if h3:
+            return lambda z: z.to(vae_dtype) * std + mean
+        return lambda z: z.to(vae_dtype) / std.reciprocal() + mean
+    if source == "config_scaling_shift":
+        scaling, shift = _parse_scaling_shift(config)
+        return lambda z: z.to(vae_dtype) / scaling + shift
+    raise ValueError(f"unsupported vae_stats_source: {source!r}")
+
+
+def _decoded_to_pixels(
+    decoded: torch.Tensor, codec: CodecSpec, *, clamp_unit: bool
+) -> torch.Tensor:
+    if codec.pixel_norm.kind == "minus_one_to_one":
+        pixels = (decoded.float() + 1) / 2
+        return pixels.clamp(0, 1) if clamp_unit else pixels
+    p_mean, p_std = _pixel_norm_stats(decoded.float(), codec.pixel_norm)
+    return (decoded.float() * p_std + p_mean).clamp(0, 1)
+
+
+def _infer_expected_frames(model: Model, codec: CodecSpec, t_lat: int) -> int | None:
+    if t_lat <= 0:
+        return None
+    if _is_h3_model(model):
+        inferred = (
+            ((t_lat - 2) // 5) * 17 + 5 if t_lat >= 2 and (t_lat - 2) % 5 == 0 else -1
+        )
+        return inferred if is_valid_h3_frames(inferred) else None
+    if codec.video_latents(model.frames) == t_lat:
+        return model.frames
+    if not codec.variable_duration:
+        return None
+    if codec.frame_end_fn is not None:
+        end = codec.frame_end_fn(t_lat - 1)
+        if type(end) is not int or end < 0:
+            return None
+        candidate = end + 1
+    elif codec.temporal_compression == 1:
+        candidate = t_lat
+    else:
+        candidate = 1 + (t_lat - 1) * codec.temporal_compression
+    if codec.is_valid_frames(candidate) and codec.video_latents(candidate) == t_lat:
+        return candidate
+    return None
 
 
 def red_loss(pixels, mask):
@@ -98,7 +181,7 @@ def decoder_refine(runtime, loss, *, iterations=1, max_delta=0.05):
     model = runtime.adapter.model
     if not _is_supported_model(model):
         raise ValueError("unsupported model for decoder refinement")
-    image = model == MODELS["qwen-image"]
+    codec = get_codec(model)
     h3 = _is_h3_model(model)
 
     def hook(grid, step, sigma, inputs):
@@ -114,10 +197,15 @@ def decoder_refine(runtime, loss, *, iterations=1, max_delta=0.05):
         if vae.training or any(p.requires_grad for p in vae.parameters()):
             raise ValueError("decoder refinement requires a frozen VAE in eval mode")
         config = getattr(vae, "config", None)
-        z_dim = getattr(config, "latent_channels" if h3 else "z_dim", None)
+        z_dim = getattr(config, codec.vae_channels_attr, None)
         if (
             z_dim is None
-            or not all(hasattr(config, key) for key in ("latents_mean", "latents_std"))
+            or (
+                codec.vae_stats_source == "config_mean_std"
+                and not all(
+                    hasattr(config, key) for key in ("latents_mean", "latents_std")
+                )
+            )
             or getattr(vae, "dtype", None)
             not in (torch.float32, torch.bfloat16, torch.float16)
         ):
@@ -126,46 +214,41 @@ def decoder_refine(runtime, loss, *, iterations=1, max_delta=0.05):
             grid.ndim != 5
         ):
             raise ValueError("unsupported refinement latent layout")
+        expected_frames = _infer_expected_frames(model, codec, grid.shape[2])
+        if expected_frames is None:
+            raise ValueError("unsupported refinement latent layout")
         if h3:
-            t_lat = grid.shape[2]
-            inferred_frames = (
-                ((t_lat - 2) // 5) * 17 + 5
-                if t_lat >= 2 and (t_lat - 2) % 5 == 0
-                else -1
-            )
-            if not is_valid_h3_frames(inferred_frames):
-                raise ValueError("unsupported refinement latent layout")
-            expected_frames = inferred_frames
-            effective_model = h3_model(frames=inferred_frames, exact=True)
+            effective_model = h3_model(frames=expected_frames, exact=True)
             layout = grid.shape == effective_model.grid_shape(inputs.size)
         else:
-            expected_frames = model.frames
-            channels = z_dim * (4 if image else 1)
-            layout = grid.shape[:3] == (1, channels, 1 if image else 5)
+            channels = z_dim * (codec.pixel_unshuffle_factor**2)
+            layout = grid.shape[:3] == (
+                1,
+                channels,
+                codec.video_latents(expected_frames),
+            )
         if not layout:
             raise ValueError("unsupported refinement latent layout")
         checked(grid, grid)
         _ensure_vae_onloaded(vae, backward=True)
         with torch.inference_mode(False), torch.enable_grad():
-            mean, std = _latent_stats(vae, z_dim, grid.device)
+            denorm_z = _build_vae_denorm(
+                vae, codec, z_dim, grid.device, vae.dtype, h3=h3
+            )
             if h3:
                 vae = _checkpoint_h3(vae)
-                pixel_mean, pixel_std = _pixel_stats(mean)
-            mask = region_mask(grid, inputs)
+            mask = region_mask(grid, inputs, codec=codec)
             # An inference tensor cannot be used as the leaf for autograd.
             start = grid.detach().to(torch.float32, copy=True)
             candidate = start
             for _ in range(iterations):
                 leaf = candidate.detach().requires_grad_(True)
-                z = pixel_shuffle(leaf.squeeze(2), 2).unsqueeze(2) if image else leaf
-                z = z * std + mean if h3 else z.to(vae.dtype) / std.reciprocal() + mean
+                z = _pixel_shuffle_5d(leaf, codec.pixel_unshuffle_factor)
+                z = denorm_z(z)
                 decoded = vae.decode(z, return_dict=False)[0]
                 if decoded.ndim != 5 or decoded.shape[:3] != (1, 3, expected_frames):
                     raise ValueError("expected decoded RGB in BCTHW layout")
-                if h3:
-                    pixels = (decoded.float() * pixel_std + pixel_mean).clamp(0, 1)
-                else:
-                    pixels = (decoded.float() + 1) / 2
+                pixels = _decoded_to_pixels(decoded, codec, clamp_unit=False)
                 value = loss(pixels, region_mask(pixels, inputs))
                 if (
                     not isinstance(value, torch.Tensor)
@@ -647,23 +730,34 @@ def _reference_tensor(reference_frames, expected_frames):
 def _project_pixel_mask_to_latent(mask_thw, model, latent_shape):
     from .camera import subject_mask
 
+    codec = get_codec(model)
     t_z, h_z, w_z = latent_shape
     active = mask_thw > 0 if mask_thw.is_floating_point() else mask_thw.bool()
     t, h, w = active.shape
-    if _is_h3_model(model) and (t, h, w) == (model.frames, h_z * 16, w_z * 16):
+    if _is_h3_model(model) and (t, h, w) == (
+        model.frames,
+        h_z * codec.grid_spatial_stride,
+        w_z * codec.grid_spatial_stride,
+    ):
         return subject_mask(active.to(device="cpu", dtype=torch.float32))
     active_cpu = active.to(device="cpu")
     if t == t_z:
         t_mask = active_cpu
-    elif (_is_h3_frames(t) and t_z == _h3_video_latents(t)) or (t, t_z) == (17, 5):
-        ends = [frame_end(i) for i in range(t_z)]
-        t_mask = torch.stack(
-            [active_cpu[a + 1 : b + 1].any(0) for a, b in zip([-1] + ends, ends)]
-        )
     else:
-        t_mask = (
-            F.adaptive_max_pool3d(active_cpu[None, None].float(), (t_z, h, w))[0, 0] > 0
-        )
+        windows = None
+        try:
+            cand = codec.latent_windows(t)
+            if len(cand) == t_z:
+                windows = cand
+        except ValueError:
+            windows = None
+        if windows is not None:
+            t_mask = torch.stack([active_cpu[span].any(0) for span in windows])
+        else:
+            t_mask = (
+                F.adaptive_max_pool3d(active_cpu[None, None].float(), (t_z, h, w))[0, 0]
+                > 0
+            )
     if (h, w) == (h_z, w_z):
         return t_mask
     if h % h_z == 0 and w % w_z == 0:
@@ -725,10 +819,10 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
 
     _ensure_vae_onloaded(vae, backward=True)
     model = sample.model
-    image = model == MODELS["qwen-image"]
+    codec = get_codec(model)
     h3 = _is_h3_model(model)
     config = getattr(vae, "config", None)
-    z_dim = getattr(config, "latent_channels" if h3 else "z_dim", None)
+    z_dim = getattr(config, codec.vae_channels_attr, None)
     vae_params = tuple(vae.parameters())
     vae_dtype = getattr(vae, "dtype", None)
     if vae_dtype is None:
@@ -736,27 +830,14 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
     vae_device = getattr(vae, "device", None)
     if not isinstance(vae_device, torch.device):
         vae_device = vae_params[0].device if vae_params else sample.grid.device
-    if (
-        z_dim is None
-        or not all(hasattr(config, key) for key in ("latents_mean", "latents_std"))
-        or vae_dtype not in (torch.float32, torch.bfloat16, torch.float16)
-    ):
+    if z_dim is None or vae_dtype not in (torch.float32, torch.bfloat16, torch.float16):
         raise ValueError("unsupported VAE configuration")
 
-    stats = torch.tensor(
-        [config.latents_mean, config.latents_std],
-        device=vae_device,
-        dtype=vae_dtype,
-    )
-    if (
-        stats.shape != (2, z_dim)
-        or not torch.isfinite(stats).all()
-        or not (stats[1] > 0).all()
-    ):
-        raise ValueError("invalid VAE normalization")
-    mean, std = stats.view(2, 1, z_dim, 1, 1, 1)
+    denorm_z = _build_vae_denorm(vae, codec, z_dim, vae_device, vae_dtype, h3=h3)
     if h3:
-        pixel_mean, pixel_std = _pixel_stats(mean.float())
+        pixel_mean, pixel_std = _pixel_norm_stats(
+            torch.empty((), device=vae_device, dtype=torch.float32), codec.pixel_norm
+        )
 
     if h3 and callable(getattr(vae, "_decode_clip", None)) and hasattr(vae, "decoder"):
         decode_vae = _checkpoint_h3(vae)
@@ -862,12 +943,8 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
         return mask_5d_cpu[:, :, start:stop].to(device=vae_device, dtype=torch.float32)
 
     def _decode_pixels(z_f32):
-        z_in = pixel_shuffle(z_f32.squeeze(2), 2).unsqueeze(2) if image else z_f32
-        z_in = (
-            z_in.to(vae_dtype) * std + mean
-            if h3
-            else z_in.to(vae_dtype) / std.reciprocal() + mean
-        )
+        z_in = _pixel_shuffle_5d(z_f32, codec.pixel_unshuffle_factor)
+        z_in = denorm_z(z_in)
         if use_external_checkpoint and torch.is_grad_enabled() and z_in.requires_grad:
             decoded = checkpoint(
                 lambda t: decode_vae.decode(t, return_dict=False)[0],
@@ -878,9 +955,7 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
             decoded = decode_vae.decode(z_in, return_dict=False)[0]
         if decoded.shape != reference_cpu.shape or not torch.isfinite(decoded).all():
             raise ValueError("invalid decoded RGB frames during refinement")
-        if h3:
-            return (decoded.float() * pixel_std + pixel_mean).clamp(0, 1)
-        return ((decoded.float() + 1) / 2).clamp(0, 1)
+        return _decoded_to_pixels(decoded, codec, clamp_unit=True)
 
     def _stage_denominators(mask_5d_cpu, *, need_motion: bool, need_edge: bool):
         t_len, h_len, w_len = ref_thw
@@ -999,7 +1074,7 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
                 lead = 1 if has_boundary_motion else 0
                 with torch.set_grad_enabled(needs_grad):
                     leaf = z_f32[:, :, tokens].detach().requires_grad_(needs_grad)
-                    z_in = leaf.to(vae_dtype) * std + mean
+                    z_in = denorm_z(leaf)
                     decoded = decode_vae.decode(z_in, return_dict=False)[0]
                     if (
                         decoded.shape

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -9,9 +10,10 @@ import torch
 from torch.nn import functional as F
 
 from .audio import read_regular_bytes, write_private_exclusive
-from .contracts import MODELS, Model, Program, is_h3
+from .contracts import Model, Program, is_h3
 from .offload import ensure_vae_onloaded
 from .ops import checked, region_mask
+from .specs import CodecSpec, PixelNormSpec, get_codec, is_registered_model
 
 
 @dataclass
@@ -65,8 +67,7 @@ class Sample:
 
     @property
     def size(self):
-        scale = 8 if self.model == MODELS["wan"] else 16
-        return (self.grid.shape[-1] * scale, self.grid.shape[-2] * scale)
+        return get_codec(self.model).size_from_grid(self.grid.shape)
 
     def save(self, path):
         """Save a portable clean grid and its exact adapter contract, without pickle."""
@@ -103,16 +104,12 @@ class Sample:
         model = Model.model_validate_json(
             (metadata or {}).get("model", "") if isinstance(metadata, dict) else ""
         )
-        if (model not in MODELS.values() and not is_h3(model)) or set(
-            tensors.keys()
-        ) != {"grid"}:
+        if not is_registered_model(model) or set(tensors.keys()) != {"grid"}:
             raise ValueError("unsupported sample format or model")
         grid = tensors["grid"]
         shape = tuple(grid.shape)
-        scale = 8 if model == MODELS["wan"] else 16
-        if len(shape) != 5 or shape != model.grid_shape(
-            (shape[4] * scale, shape[3] * scale)
-        ):
+        codec = get_codec(model)
+        if len(shape) != 5 or shape != model.grid_shape(codec.size_from_grid(shape)):
             raise ValueError("incompatible sample grid")
         return cls(model, grid)
 
@@ -177,11 +174,13 @@ class Sample:
         ):
             raise ValueError("invalid latent frame or strength")
 
+        codec = get_codec(self.model)
+
         def insert(x, step, sigma, inputs):
             if sigma != 0:
                 raise ValueError("reuse requires the final, clean step")
             src = checked(x, self.grid.to(x))
-            mask = region_mask(x, inputs)
+            mask = region_mask(x, inputs, codec=codec)
             result = x.clone()
             result[:, :, target_frame] = torch.where(
                 mask[:, :, target_frame],
@@ -229,13 +228,15 @@ class Sample:
             self.grid.shape, generator=torch.Generator().manual_seed(seed)
         )
 
+        codec = get_codec(self.model)
+
         def anchor(x, step, sigma, inputs):
             if not p.start <= step < p.stop or not 0 <= sigma <= 1:
                 raise ValueError("repair schedule mismatch")
             clean = checked(x, self.grid.to(x))
             source = torch.lerp(clean, noise.to(x), sigma)
             active = (
-                region_mask(x, inputs)
+                region_mask(x, inputs, codec=codec)
                 if mask is None
                 else mask[None, None].to(x.device, copy=True)
             )
@@ -268,11 +269,137 @@ class Sample:
         return anchor
 
 
+def _pixel_norm_stats(x: torch.Tensor, pixel_norm: PixelNormSpec) -> torch.Tensor:
+    return x.new_tensor([list(pixel_norm.mean), list(pixel_norm.std)]).view(
+        2, 1, 3, 1, 1, 1
+    )
+
+
+def _normalize_pixels(pixels: torch.Tensor, pixel_norm: PixelNormSpec) -> torch.Tensor:
+    if pixel_norm.kind == "minus_one_to_one":
+        return pixels.div_(127.5).sub_(1)
+    mean, std = _pixel_norm_stats(pixels, pixel_norm)
+    return pixels.div_(255).sub_(mean).div_(std)
+
+
+def _denormalize_pixels(rgb: torch.Tensor, pixel_norm: PixelNormSpec) -> torch.Tensor:
+    rgb = rgb.float()
+    if pixel_norm.kind == "minus_one_to_one":
+        return rgb.add_(1).div_(2).clamp_(0, 1)
+    mean, std = _pixel_norm_stats(rgb, pixel_norm)
+    rgb.mul_(std).add_(mean).clamp_(0, 1).mul_(255).round_()
+    return rgb.byte()
+
+
+def _parse_scaling_shift(config) -> tuple[float, float]:
+    if config is None:
+        raise ValueError("VAE config is required for scaling_shift normalization")
+    raw_scaling = getattr(config, "scaling_factor", None)
+    if (
+        raw_scaling is None
+        or isinstance(raw_scaling, bool)
+        or not isinstance(raw_scaling, (int, float))
+    ):
+        raise ValueError("invalid VAE scaling_factor")
+    raw_shift = getattr(config, "shift_factor", 0.0)
+    if raw_shift is None:
+        raw_shift = 0.0
+    elif isinstance(raw_shift, bool) or not isinstance(raw_shift, (int, float)):
+        raise ValueError("invalid VAE shift_factor")
+    scaling = float(raw_scaling)
+    shift = float(raw_shift)
+    if not math.isfinite(scaling) or scaling <= 0 or not math.isfinite(shift):
+        raise ValueError("invalid VAE scaling_factor or shift_factor")
+    return scaling, shift
+
+
+def _parse_mean_std(z: torch.Tensor, config) -> tuple[torch.Tensor, torch.Tensor]:
+    if config is None or not (
+        hasattr(config, "latents_mean") and hasattr(config, "latents_std")
+    ):
+        raise ValueError("VAE config must provide latents_mean and latents_std")
+    raw_mean = config.latents_mean
+    raw_std = config.latents_std
+    if raw_mean is None or raw_std is None:
+        raise ValueError("invalid VAE normalization")
+    try:
+        mean_1d = z.new_tensor(raw_mean)
+        std_1d = z.new_tensor(raw_std)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise ValueError("invalid VAE normalization") from exc
+    if (
+        mean_1d.ndim != 1
+        or std_1d.ndim != 1
+        or mean_1d.numel() != z.shape[1]
+        or std_1d.numel() != z.shape[1]
+        or not torch.isfinite(mean_1d).all()
+        or not torch.isfinite(std_1d).all()
+        or not (std_1d > 0).all()
+    ):
+        raise ValueError("invalid VAE normalization")
+    return mean_1d.view(1, z.shape[1], 1, 1, 1), std_1d.view(1, z.shape[1], 1, 1, 1)
+
+
+def _normalize_latents(z: torch.Tensor, vae, codec: CodecSpec) -> torch.Tensor:
+    config = getattr(vae, "config", None)
+    source = codec.vae_stats_source
+    if source == "none":
+        return z
+    if source == "config_mean_std":
+        mean, std = _parse_mean_std(z, config)
+        return (z - mean).div_(std)
+    if source == "config_scaling_shift":
+        scaling, shift = _parse_scaling_shift(config)
+        return (z - shift) * scaling
+    raise ValueError(f"unsupported vae_stats_source: {source!r}")
+
+
+def _denormalize_latents(z: torch.Tensor, vae, codec: CodecSpec) -> torch.Tensor:
+    config = getattr(vae, "config", None)
+    source = codec.vae_stats_source
+    if source == "none":
+        return z
+    if source == "config_mean_std":
+        mean, std = _parse_mean_std(z, config)
+        return z * std + mean
+    if source == "config_scaling_shift":
+        scaling, shift = _parse_scaling_shift(config)
+        return z / scaling + shift
+    raise ValueError(f"unsupported vae_stats_source: {source!r}")
+
+
+def _pixel_unshuffle_5d(z: torch.Tensor, factor: int) -> torch.Tensor:
+    if factor <= 1:
+        return z
+    if z.shape[2] == 1:
+        return F.pixel_unshuffle(z.squeeze(2), factor).unsqueeze(2)
+    b, c, t, h, w = z.shape
+    flat = z.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+    out = F.pixel_unshuffle(flat, factor)
+    return out.reshape(b, t, c * factor * factor, h // factor, w // factor).permute(
+        0, 2, 1, 3, 4
+    )
+
+
+def _pixel_shuffle_5d(z: torch.Tensor, factor: int) -> torch.Tensor:
+    if factor <= 1:
+        return z
+    if z.shape[2] == 1:
+        return F.pixel_shuffle(z.squeeze(2), factor).unsqueeze(2)
+    b, c, t, h, w = z.shape
+    flat = z.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+    out = F.pixel_shuffle(flat, factor)
+    return out.reshape(b, t, c // (factor * factor), h * factor, w * factor).permute(
+        0, 2, 1, 3, 4
+    )
+
+
 @torch.no_grad()
 def encode(vae, model, frames, *, edit_features=None, separate_time=False):
     """Edit early features by frame offset, optionally with one hook per causal delay."""
     if len(frames) != model.frames or any(f.size != frames[0].size for f in frames):
         raise ValueError("expected a full sample with equal-sized frames")
+    codec = get_codec(model)
     model.grid_shape(frames[0].size)
     ensure_vae_onloaded(vae)
     vae.eval().requires_grad_(False)
@@ -282,12 +409,8 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
         [pil_to_tensor(f.convert("RGB")) for f in frames], dim=1
     ).unsqueeze(0)
     pixels = pixels.to(device=vae.device, dtype=vae.dtype)
+    pixels = _normalize_pixels(pixels, codec.pixel_norm)
     h3 = is_h3(model)
-    if h3:
-        mean, std = _pixel_stats(pixels)
-        pixels.div_(255).sub_(mean).div_(std)
-    else:
-        pixels.div_(127.5).sub_(1)
     if separate_time and edit_features is None:
         raise ValueError("separate_time needs a feature editor")
     if isinstance(edit_features, tuple) and (
@@ -340,11 +463,8 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
             tiles.close()
     if edit_features is not None and offset != len(frames):
         raise RuntimeError("unsupported VAE chunking")
-    mean = z.new_tensor(vae.config.latents_mean).view(1, -1, 1, 1, 1)
-    std = z.new_tensor(vae.config.latents_std).view(1, -1, 1, 1, 1)
-    z = (z - mean).div_(std)
-    if model.frames == 1:
-        z = F.pixel_unshuffle(z.squeeze(2), 2).unsqueeze(2)
+    z = _normalize_latents(z, vae, codec)
+    z = _pixel_unshuffle_5d(z, codec.pixel_unshuffle_factor)
     return Sample(model, z)
 
 
@@ -353,26 +473,18 @@ def decode(vae, sample):
     """Decode normalized source latents without loading a denoiser."""
     from torchvision.transforms.functional import to_pil_image
 
+    codec = get_codec(sample.model)
     ensure_vae_onloaded(vae)
     z = sample.grid.to(device=vae.device, dtype=vae.dtype)
-    if sample.model.frames == 1:
-        z = F.pixel_shuffle(z.squeeze(2), 2).unsqueeze(2)
-    mean = z.new_tensor(vae.config.latents_mean).view(1, -1, 1, 1, 1)
-    std = z.new_tensor(vae.config.latents_std).view(1, -1, 1, 1, 1)
-    rgb = vae.eval().requires_grad_(False).decode(z * std + mean, return_dict=False)[0]
+    z = _pixel_shuffle_5d(z, codec.pixel_unshuffle_factor)
+    z = _denormalize_latents(z, vae, codec)
+    rgb = vae.eval().requires_grad_(False).decode(z, return_dict=False)[0]
     if (
         rgb.shape != (1, 3, sample.model.frames, *sample.size[::-1])
         or not torch.isfinite(rgb).all()
     ):
         raise ValueError("invalid decoded media")
-    if is_h3(sample.model):
-        rgb = rgb.float()
-        mean, std = _pixel_stats(rgb)
-        rgb.mul_(std).add_(mean).clamp_(0, 1).mul_(255).round_()
-        rgb = rgb.byte()
-    else:
-        rgb = rgb.float()
-        rgb.add_(1).div_(2).clamp_(0, 1)
+    rgb = _denormalize_pixels(rgb, codec.pixel_norm)
     return [to_pil_image(frame) for frame in rgb[0].cpu().unbind(1)]
 
 

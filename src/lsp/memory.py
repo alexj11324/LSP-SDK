@@ -16,23 +16,22 @@ from typing import Literal
 
 import torch
 from pydantic import Field, JsonValue, field_validator
-from torch.nn.functional import adaptive_avg_pool2d, interpolate
+from torch.nn.functional import adaptive_avg_pool2d, interpolate, max_pool2d
 
 from .audio import write_private_exclusive
 from .contracts import (
-    MODELS,
     Capability,
     Contract,
     Inputs,
     Model,
     Program,
     ShotProgram,
-    h3_video_latents,
     is_h3,
     is_valid_h3_frames,
 )
-from .ops import _regions, checked, frame_end
+from .ops import _regions, checked
 from .scene import Sample
+from .specs import get_codec, is_registered_model
 
 
 class _Slot(Contract):
@@ -55,15 +54,10 @@ class _Manifest(Contract):
 
 
 def _is_supported_model(model: Model) -> bool:
-    return model in (MODELS["qwen-image"], MODELS["wan"]) or is_h3(model)
+    return is_registered_model(model)
 
 
 def _expected_grid_shape(model: Model, size: tuple[int, int]) -> tuple[int, ...]:
-    if is_h3(model):
-        if size not in ((384, 256), (1344, 768)):
-            raise ValueError("unsupported model resolution")
-        width, height = size
-        return (1, 24, h3_video_latents(model.frames), height // 16, width // 16)
     return model.grid_shape(size)
 
 
@@ -113,9 +107,9 @@ def _load_sample_bytes(raw: bytes) -> Sample:
     if not _is_supported_model(model) or list(tensors.keys()) != ["grid"]:
         raise ValueError("unsupported sample format or model")
     grid = tensors["grid"]
-    scale = 8 if model == MODELS["wan"] else 16
+    codec = get_codec(model)
     if grid.ndim != 5 or tuple(grid.shape) != _expected_grid_shape(
-        model, (grid.shape[4] * scale, grid.shape[3] * scale)
+        model, codec.size_from_grid(grid.shape)
     ):
         raise ValueError("incompatible sample grid")
     return Sample(model, grid)
@@ -156,11 +150,15 @@ class SubjectView:
             start, stop = span
             present[start:stop] = [True] * (stop - start)
 
+        codec = get_codec(sample.model)
+        windows = codec.latent_windows(sample.model.frames)
         features = {}
-        for i, (region, _) in enumerate(_regions(sample.grid, self.selection)):
+        for i, (region, _) in enumerate(
+            _regions(sample.grid, self.selection, codec=codec)
+        ):
             # A causal latent can include hidden frames even when its endpoint is visible.
-            first = frame_end(i - 1) + 1 if i else 0
-            if not all(present[first : frame_end(i) + 1]):
+            span = windows[i]
+            if not all(present[span.start : span.stop]):
                 continue
             patch = sample.grid[region].double()
             vector = adaptive_avg_pool2d(patch, (2, 2)).flatten()
@@ -456,7 +454,8 @@ def reuse_span(
         or (frames == 1 and source.path)
     ):
         raise ValueError("invalid reuse span, strength or source path")
-    origins = [region for region, _ in _regions(sample.grid, source)]
+    codec = get_codec(sample.model)
+    origins = [region for region, _ in _regions(sample.grid, source, codec=codec)]
 
     def insert(x, step, sigma, inputs):
         if step != capability.steps - 1:
@@ -466,7 +465,7 @@ def reuse_span(
         if frames == 1 and inputs.path:
             raise ValueError("paths require a video model")
         clean = checked(x, sample.grid.to(x))
-        targets = [region for region, _ in _regions(x, inputs)]
+        targets = [region for region, _ in _regions(x, inputs, codec=codec)]
         result = x.clone()
         for i in range(length):
             patch = clean[origins[source_frame + i]]
@@ -536,14 +535,20 @@ def _latent_bool_mask(mask, sample: Sample, name: str) -> torch.Tensor:
         raise ValueError(f"expected a boolean THW {name} mask")
     if m.shape == sample.grid.shape[2:]:
         return m.to(device="cpu", copy=True)
-    if is_h3(sample.model) and m.shape == (
-        sample.model.frames,
-        *sample.size[::-1],
-    ):
-        from .camera import subject_mask
+    if m.shape == (sample.model.frames, *sample.size[::-1]):
+        if is_h3(sample.model):
+            from .camera import subject_mask
 
-        return subject_mask(m.to(device="cpu", dtype=torch.float32))
-    raise ValueError(f"{name} mask does not match sample grid or H3 pixel shape")
+            return subject_mask(m.to(device="cpu", dtype=torch.float32))
+        codec = get_codec(sample.model)
+        m_cpu = m.to(device="cpu")
+        windows = codec.latent_windows(sample.model.frames)
+        t_mask = torch.stack([m_cpu[span].any(0) for span in windows])
+        stride = codec.grid_spatial_stride
+        if stride == 1:
+            return t_mask
+        return max_pool2d(t_mask.float(), (stride, stride)) > 0
+    raise ValueError(f"{name} mask does not match sample grid or pixel shape")
 
 
 @dataclass(frozen=True)
@@ -569,8 +574,8 @@ class LatentDelta:
             or not self.delta.is_floating_point()
         ):
             raise ValueError("expected a floating BCTHW delta tensor")
-        scale = 8 if self.model == MODELS["wan"] else 16
-        size = (self.delta.shape[-1] * scale, self.delta.shape[-2] * scale)
+        codec = get_codec(self.model)
+        size = codec.size_from_grid(self.delta.shape)
         if self.delta.shape != _expected_grid_shape(self.model, size):
             raise ValueError("incompatible latent delta grid shape")
         clean = (
@@ -617,8 +622,7 @@ class LatentDelta:
 
     @property
     def size(self):
-        scale = 8 if self.model == MODELS["wan"] else 16
-        return (self.delta.shape[-1] * scale, self.delta.shape[-2] * scale)
+        return get_codec(self.model).size_from_grid(self.delta.shape)
 
     def save(self, path) -> str:
         """Save sparse latent delta + JSON metadata atomically (O_EXCL 0o600), returning SHA-256."""

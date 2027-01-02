@@ -26,9 +26,10 @@ from typing import Any, Literal
 import torch
 from pydantic import Field, model_validator
 
-from .contracts import Contract, Model, Request, is_h3
+from .contracts import Contract, Model, Request
 from .ops import checked
 from .runtime import Result
+from .specs import get_codec
 
 _SEED_MASK = (1 << 63) - 1
 
@@ -190,10 +191,18 @@ def _infer_direction_from_scheduler(scheduler: Any) -> Literal["noise", "data"]:
 
 
 def _infer_direction_from_model(model: Any) -> Literal["noise", "data"]:
-    if is_h3(model) or model == "minimax-h3":
-        return "data"
-    if model == "qwen-image":
-        return "noise"
+    if isinstance(model, (str, Model)):
+        try:
+            codec = get_codec(model)
+        except (TypeError, ValueError):
+            codec = None
+        if codec is not None:
+            if codec.velocity_direction in ("noise", "data"):
+                return codec.velocity_direction
+            raise ValueError(
+                f"cannot infer flow velocity direction from model {model!r}; "
+                "pass explicit direction='data' or 'noise'"
+            )
     if isinstance(model, Model):
         return _infer_direction_from_scheduler(model.scheduler)
     raise ValueError(
