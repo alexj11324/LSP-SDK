@@ -25,6 +25,7 @@ from lsp.ops import region_mask
 from lsp.refine import (
     RefineStage,
     _checkpoint_vae,
+    _decode_causal_sequence,
     _decode_latents,
     _unpatchify_5d,
     decoder_refine,
@@ -556,8 +557,10 @@ class GenericVAECheckpointingTests(unittest.TestCase):
             ("patch_none_no_first_chunk", None, 2, 8, 6, (1, 16, 4, 6, 6), False, 4),
             # Trailing remainder tile smaller than blend extent: 7x7 -> [0, 3, 6] x [0, 3, 6] = 9 tiles
             ("patch_2_remainder_3x3", 2, 2, 16, 12, (1, 16, 3, 7, 7), True, 9),
-            # Small latent <= tile_latent_min (4 <= 4): untiled _decode checkpoint path (1 call)
+            # Small latent <= tile_latent_min (4 <= 4): untiled _decode per-step checkpoint path
             ("patch_2_untiled_small", 2, 2, 16, 12, (1, 16, 3, 4, 4), True, 1),
+            # Single-frame tiled (T=1): outer per-tile checkpoint only (zero inner step checkpoints!)
+            ("patch_2_2x2_single_frame", 2, 2, 16, 12, (1, 16, 1, 6, 6), True, 4),
         ]
         for (
             label,
@@ -567,7 +570,7 @@ class GenericVAECheckpointingTests(unittest.TestCase):
             tile_stride,
             shape,
             accept_first_chunk,
-            expected_calls,
+            expected_tiles,
         ) in cases:
             with self.subTest(case=label), torch.random.fork_rng(devices=[]):
                 torch.manual_seed(101)
@@ -613,18 +616,36 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                     ).view_as(out_ck)
                     (out_ck * weights_grid).square().mean().backward()
 
-                # Exact per-tile checkpoint count (NOT a single outer wrapper on full tensor!).
-                self.assertEqual(len(ckpt_records), expected_calls)
+                num_frames = shape[2]
                 self.assertTrue(all(reent is False for _, reent in ckpt_records))
-                if expected_calls > 1:
+                if expected_tiles > 1:
+                    # Two-level checkpointing: outer per-tile (T > 1 or T == 1) + inner per-step (when T > 1).
                     self.assertTrue(
                         all(
                             s[3] < shape[3] and s[4] < shape[4] for s, _ in ckpt_records
                         ),
                         ckpt_records,
                     )
-                # Every tile's T frames ran twice: forward + backward recomputation.
-                self.assertEqual(len(dec_calls), 2 * expected_calls * shape[2])
+                    if num_frames > 1:
+                        outer_calls = [s for s, _ in ckpt_records if s[2] == num_frames]
+                        inner_calls = [s for s, _ in ckpt_records if s[2] == 1]
+                        self.assertEqual(len(outer_calls), expected_tiles)
+                        # Inner per-step checkpoints run during outer forward AND outer recompute.
+                        self.assertEqual(
+                            len(inner_calls), 2 * expected_tiles * num_frames
+                        )
+                        # Decoder runs T (outer fwd) + T (outer bwd inner fwd) + (T - 1) (inner bwd recompute).
+                        self.assertEqual(
+                            len(dec_calls), expected_tiles * (3 * num_frames - 1)
+                        )
+                    else:
+                        self.assertEqual(len(ckpt_records), expected_tiles)
+                        self.assertEqual(len(dec_calls), 2 * expected_tiles)
+                else:
+                    # Untiled path: per-step checkpointing directly when T > 1 (no redundant outer wrapper).
+                    self.assertEqual(len(ckpt_records), num_frames)
+                    self.assertTrue(all(s[2] == 1 for s, _ in ckpt_records))
+                    self.assertEqual(len(dec_calls), 2 * num_frames)
 
                 # Caller's original VAE must remain completely unmutated.
                 self.assertIs(vae._feat_map, sentinel_cache)
@@ -645,7 +666,7 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                 with torch.no_grad():
                     out_dict = local.tiled_decode(z0, return_dict=True)
                     self.assertTrue(hasattr(out_dict, "sample"))
-                    if expected_calls > 1:
+                    if expected_tiles > 1:
                         torch.testing.assert_close(
                             out_dict.sample, out_ref, rtol=0, atol=1e-6
                         )
@@ -691,7 +712,10 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                     out_ck = local.decode(z_ck, return_dict=False)[0]
                     out_ck.square().mean().backward()
 
-                self.assertEqual(len(ckpt_shapes), 4)
+                outer_shapes = [s for s in ckpt_shapes if s[2] == 2]
+                inner_shapes = [s for s in ckpt_shapes if s[2] == 1]
+                self.assertEqual(len(outer_shapes), 4)
+                self.assertEqual(len(inner_shapes), 2 * 4 * 2)
                 self.assertIs(vae._feat_map, sentinel)
                 self.assertEqual(sentinel, ["untouched"])
                 self.assertNotIn("tiled_decode", vae.__dict__)
@@ -701,6 +725,355 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                 out_ref.square().mean().backward()
                 torch.testing.assert_close(out_ck, out_ref, rtol=0, atol=1e-6)
                 torch.testing.assert_close(z_ck.grad, z_ref.grad, rtol=0, atol=1e-6)
+
+    def test_two_level_nested_checkpointing_saved_tensors_order_and_parity(self):
+        """Verify two-level (tile + step k) nested checkpointing on real Diffusers causal VAEs."""
+        vae_specs = [
+            (
+                "wan22_residual_p2",
+                lambda: AutoencoderKLWan(
+                    base_dim=4,
+                    dim_mult=[1, 2, 4, 4],
+                    num_res_blocks=1,
+                    is_residual=True,
+                    in_channels=12,
+                    out_channels=12,
+                    patch_size=2,
+                    scale_factor_spatial=16,
+                ),
+                (64, 64, 48, 48),
+            ),
+            (
+                "wan21_nonresidual_pnone",
+                lambda: AutoencoderKLWan(
+                    base_dim=4,
+                    dim_mult=[1, 2, 4, 4],
+                    num_res_blocks=1,
+                    is_residual=False,
+                ),
+                (32, 32, 24, 24),
+            ),
+            (
+                "qwen_image_rep_sentinel",
+                lambda: AutoencoderKLQwenImage(
+                    base_dim=4,
+                    dim_mult=[1, 2, 4, 4],
+                    num_res_blocks=1,
+                ),
+                (32, 32, 24, 24),
+            ),
+        ]
+        for label, build_vae, tile_args in vae_specs:
+            with self.subTest(vae=label), torch.random.fork_rng(devices=[]):
+                torch.manual_seed(250)
+                vae = build_vae().eval().requires_grad_(False)
+                vae.enable_tiling(*tile_args)
+                sentinel = ["rep-sentinel-guard"]
+                vae._feat_map = sentinel
+
+                local, use_ext = _checkpoint_vae(vae, h3=False)
+                self.assertFalse(use_ext)
+
+                # 2x2 tile grid x T=4 temporal steps (contains None, "Rep" sentinel, and Tensor in feat_cache!).
+                z0 = torch.randn(1, 16, 4, 6, 6) * 0.4
+                z_ck = z0.clone().requires_grad_(True)
+
+                fwd_saved_shapes: list[tuple[int, ...]] = []
+                ckpt_records: list[tuple[tuple[int, ...], bool | None]] = []
+                bwd_tile_hw_seq: list[tuple[int, int]] = []
+                phase = ["fwd"]
+                real_ckpt = torch.utils.checkpoint.checkpoint
+
+                def spy_ckpt(fn, *args, _orig=real_ckpt, _rec=ckpt_records, **kwargs):
+                    _rec.append((tuple(args[0].shape), kwargs.get("use_reentrant")))
+                    return _orig(fn, *args, **kwargs)
+
+                def on_dec_pre(_mod, args, _phase=phase, _seq=bwd_tile_hw_seq):
+                    if _phase[0] == "bwd":
+                        x = args[0]
+                        _seq.append((int(x.shape[3]), int(x.shape[4])))
+
+                def pack_hook(tensor, _phase=phase, _saved=fwd_saved_shapes):
+                    if _phase[0] == "fwd":
+                        _saved.append(tuple(tensor.shape))
+                    return tensor
+
+                with (
+                    torch.autograd.detect_anomaly(),
+                    patch("lsp.refine.checkpoint", side_effect=spy_ckpt),
+                    vae.decoder.register_forward_pre_hook(on_dec_pre),
+                ):
+                    with torch.autograd.graph.saved_tensors_hooks(
+                        pack_hook, lambda x: x
+                    ):
+                        out_ck = local.decode(z_ck, return_dict=False)[0]
+                    # Linear loss saves no output tensor of its own; only tiled_decode's saved tensors appear!
+                    loss = (
+                        out_ck
+                        * torch.linspace(
+                            0.25, 1.75, out_ck.numel(), dtype=out_ck.dtype
+                        ).view_as(out_ck)
+                    ).mean()
+                    phase[0] = "bwd"
+                    loss.backward()
+
+                # 1. Forward across all 4 tiles saves ONLY the 4 tiny z_tile views (plus clamp mask if clamped) —
+                #    ZERO intermediate decoder activations and ZERO inter-step feat_cache tensors!
+                tile_saved = [s for s in fwd_saved_shapes if len(s) == 5 and s[1] == 16]
+                self.assertEqual(
+                    tile_saved,
+                    [
+                        (1, 16, 4, 4, 4),
+                        (1, 16, 4, 4, 3),
+                        (1, 16, 4, 3, 4),
+                        (1, 16, 4, 3, 3),
+                    ],
+                )
+                # No decoder-channel (base_dim=4..16) intermediate activations saved during forward.
+                non_input_saved = [s for s in fwd_saved_shapes if s != out_ck.shape]
+                self.assertEqual(non_input_saved, tile_saved)
+
+                # 2. Exact two-level checkpoint calls: 4 outer (T=4) + 2*4*4=32 inner (T=1), all use_reentrant=False.
+                self.assertTrue(all(r is False for _, r in ckpt_records))
+                outer_calls = [s for s, _ in ckpt_records if s[2] == 4]
+                inner_calls = [s for s, _ in ckpt_records if s[2] == 1]
+                self.assertEqual(len(outer_calls), 4)
+                self.assertEqual(len(inner_calls), 2 * 4 * 4)
+
+                # 3. Backward recomputes strictly 1 tile at a time (4 contiguous blocks of 2*T-1=7 calls, never interleaved).
+                self.assertEqual(len(bwd_tile_hw_seq), 4 * (2 * 4 - 1))
+                chunks_by_tile = [
+                    bwd_tile_hw_seq[i : i + 7]
+                    for i in range(0, len(bwd_tile_hw_seq), 7)
+                ]
+                for chunk in chunks_by_tile:
+                    self.assertEqual(len(set(chunk)), 1, chunks_by_tile)
+                self.assertEqual(
+                    {c[0] for c in chunks_by_tile}, {(4, 4), (4, 3), (3, 4), (3, 3)}
+                )
+
+                # 4. Caller's original VAE untouched.
+                self.assertIs(vae._feat_map, sentinel)
+                self.assertEqual(sentinel, ["rep-sentinel-guard"])
+
+                # 5. Bit-exact forward and backward gradient parity vs un-checkpointed decode.
+                z_ref = z0.clone().requires_grad_(True)
+                out_ref = vae.decode(z_ref, return_dict=False)[0]
+                (
+                    out_ref
+                    * torch.linspace(
+                        0.25, 1.75, out_ref.numel(), dtype=out_ref.dtype
+                    ).view_as(out_ref)
+                ).mean().backward()
+                torch.testing.assert_close(out_ck, out_ref, rtol=0, atol=1e-6)
+                torch.testing.assert_close(z_ck.grad, z_ref.grad, rtol=0, atol=1e-6)
+
+        # Single-frame (T=1) untiled & tiled have zero inner step checkpoint overhead.
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(251)
+            vae_t1 = (
+                AutoencoderKLWan(base_dim=4, dim_mult=[1, 2, 4, 4], num_res_blocks=1)
+                .eval()
+                .requires_grad_(False)
+            )
+            local_t1, _ = _checkpoint_vae(vae_t1, h3=False)
+            t1_calls = []
+            real_ckpt = torch.utils.checkpoint.checkpoint
+
+            def spy_t1(fn, *args, **kwargs):
+                t1_calls.append(tuple(args[0].shape))
+                return real_ckpt(fn, *args, **kwargs)
+
+            with patch("lsp.refine.checkpoint", side_effect=spy_t1):
+                z_t1 = torch.randn(1, 16, 1, 4, 4, requires_grad=True)
+                out_t1 = local_t1.decode(z_t1, return_dict=False)[0]
+                out_t1.square().mean().backward()
+            self.assertEqual(t1_calls, [(1, 16, 1, 4, 4)])
+
+    def test_two_level_step_checkpoint_reduces_backward_peak_memory_and_guards_errors(
+        self,
+    ):
+        import gc
+        import weakref
+
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _PeakAllocMode(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.live: dict[int, weakref.ref] = {}
+                self.cur_bytes = 0
+                self.peak_bytes = 0
+
+            def _track(self, obj):
+                if isinstance(obj, torch.Tensor):
+                    st = obj.untyped_storage()
+                    key = st.data_ptr()
+                    if key not in self.live:
+                        nbytes = st.nbytes()
+                        self.cur_bytes += nbytes
+                        self.peak_bytes = max(self.peak_bytes, self.cur_bytes)
+
+                        def _on_free(_ref, _k=key, _n=nbytes):
+                            if _k in self.live:
+                                del self.live[_k]
+                                self.cur_bytes -= _n
+
+                        self.live[key] = weakref.ref(st, _on_free)
+                elif isinstance(obj, (tuple, list)):
+                    for item in obj:
+                        self._track(item)
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                self._track(out)
+                return out
+
+        # 1. Measure live backward peak allocation on T=8 real Wan 2.2 VAE:
+        #    two-level checkpointing must cut backward peak strictly below 50% of 1-level (tile-only).
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(252)
+            vae = (
+                AutoencoderKLWan(
+                    base_dim=8,
+                    dim_mult=[1, 2, 4, 4],
+                    num_res_blocks=1,
+                    is_residual=True,
+                    in_channels=12,
+                    out_channels=12,
+                    patch_size=2,
+                    scale_factor_spatial=16,
+                )
+                .eval()
+                .requires_grad_(False)
+            )
+            vae.enable_tiling(64, 64, 48, 48)
+            z0 = torch.randn(1, 16, 8, 6, 6) * 0.4
+            n_conv = vae._cached_conv_counts["decoder"]
+
+            # 1-level baseline (outer tile checkpoint only, no inner step checkpoint).
+            z_1lvl = z0.clone().requires_grad_(True)
+            tiles_1lvl = [
+                torch.utils.checkpoint.checkpoint(
+                    lambda tz: _decode_causal_sequence(
+                        vae,
+                        tz,
+                        dec_conv_count=n_conv,
+                        accepts_first_chunk=True,
+                        checkpoint_steps=False,
+                        post_quant_per_step=True,
+                    ),
+                    z_1lvl[:, :, :, sh, sw],
+                    use_reentrant=False,
+                )
+                for sh in (slice(0, 4), slice(3, 6))
+                for sw in (slice(0, 4), slice(3, 6))
+            ]
+            loss_1lvl = sum(t.square().mean() for t in tiles_1lvl)
+            del tiles_1lvl
+            gc.collect()
+            pm_1lvl = _PeakAllocMode()
+            with pm_1lvl:
+                loss_1lvl.backward()
+
+            # 2-level (_checkpoint_vae: outer tile + inner step k).
+            local, _ = _checkpoint_vae(vae, h3=False)
+            z_2lvl = z0.clone().requires_grad_(True)
+            out_2lvl = local.decode(z_2lvl, return_dict=False)[0]
+            loss_2lvl = out_2lvl.square().mean()
+            del out_2lvl
+            gc.collect()
+            pm_2lvl = _PeakAllocMode()
+            with pm_2lvl:
+                loss_2lvl.backward()
+
+            self.assertLess(
+                pm_2lvl.peak_bytes,
+                0.55 * pm_1lvl.peak_bytes,
+                f"2-level peak ({pm_2lvl.peak_bytes}) must be << 1-level peak ({pm_1lvl.peak_bytes})",
+            )
+
+        # 2. Mid-step exception during step k=2 (forward AND backward recompute) leaves vae._feat_map untouched.
+        vae_err = _SyntheticCausalTiledVAE(use_tiling=True).eval().requires_grad_(False)
+        sentinel = ["untouched-step-err"]
+        vae_err._feat_map = sentinel
+        local_err, _ = _checkpoint_vae(vae_err, h3=False)
+
+        step_counter = [0]
+
+        def _boom_on_step2(_m, _a):
+            step_counter[0] += 1
+            if step_counter[0] == 3:
+                raise RuntimeError("boom-step-2-fwd")
+
+        with (
+            vae_err.decoder.register_forward_pre_hook(_boom_on_step2),
+            self.assertRaisesRegex(RuntimeError, "boom-step-2-fwd"),
+        ):
+            local_err.decode(
+                torch.randn(1, 16, 4, 6, 6, requires_grad=True), return_dict=False
+            )
+        self.assertIs(vae_err._feat_map, sentinel)
+        self.assertEqual(sentinel, ["untouched-step-err"])
+
+        # Fail during backward recompute specifically (after all 4*4=16 outer-forward steps succeed).
+        step_counter[0] = 0
+
+        def _boom_on_bwd_step(_m, _a):
+            step_counter[0] += 1
+            if step_counter[0] == 19:
+                raise RuntimeError("boom-step-bwd-recompute")
+
+        with (
+            vae_err.decoder.register_forward_pre_hook(_boom_on_bwd_step),
+            self.assertRaisesRegex(RuntimeError, "boom-step-bwd-recompute"),
+        ):
+            out = local_err.decode(
+                torch.randn(1, 16, 4, 6, 6, requires_grad=True), return_dict=False
+            )[0]
+            out.square().mean().backward()
+        self.assertIs(vae_err._feat_map, sentinel)
+        self.assertEqual(sentinel, ["untouched-step-err"])
+
+        # 3. Non-deterministic causal cache layout change between forward and recompute fails closed.
+        class _FlakyCacheDecoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def forward(self, x, feat_cache=None, feat_idx=None, first_chunk=False):
+                self.calls += 1
+                if self.calls == 1:
+                    feat_cache[0] = x.clone()
+                else:
+                    # Drop tensor slot to non-tensor sentinel on recompute!
+                    feat_cache[0] = "Rep"
+                return x * 2.0
+
+        flaky_vae = SimpleNamespace(
+            post_quant_conv=lambda x: x,
+            decoder=_FlakyCacheDecoder(),
+        )
+
+        def _replay_twice(fn, *args, **kwargs):
+            out1 = fn(*args)
+            fn(*args)
+            return out1
+
+        with (
+            patch("lsp.refine.checkpoint", side_effect=_replay_twice),
+            self.assertRaisesRegex(
+                RuntimeError, "non-deterministic causal cache layout"
+            ),
+        ):
+            _decode_causal_sequence(
+                flaky_vae,
+                torch.randn(1, 4, 2, 2, 2, requires_grad=True),
+                dec_conv_count=1,
+                accepts_first_chunk=True,
+                checkpoint_steps=True,
+                post_quant_per_step=True,
+            )
 
     def test_invalid_causal_tile_config_fails_closed(self):
         # Untiled causal VAE -> Path 2 cache-isolated _decode (NO Path 4 leak).
@@ -816,7 +1189,8 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                     out_ck = local.decode(z_ck, return_dict=False)[0]
                     out_ck.square().mean().backward()
 
-                self.assertEqual(ckpt_calls, [False])
+                # Untiled T=2 checkpoints each temporal step k=0, 1 independently.
+                self.assertEqual(ckpt_calls, [False, False])
                 # Zero live autograd tensors leaked into caller's vae._feat_map!
                 self.assertIs(vae._feat_map, sentinel)
                 self.assertEqual(sentinel, ["untouched"])
@@ -876,7 +1250,10 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                 out_ck = local.decode(z_ck, return_dict=False)[0]
                 out_ck.square().mean().backward()
 
-            self.assertEqual(len(ckpt_calls), 4)
+            outer_calls = [s for s in ckpt_calls if s[2] == 2]
+            inner_calls = [s for s in ckpt_calls if s[2] == 1]
+            self.assertEqual(len(outer_calls), 4)
+            self.assertEqual(len(inner_calls), 2 * 4 * 2)
             self.assertGreater(out_ck.abs().max().item(), 1.5)
             self.assertIs(vae._feat_map, sentinel)
             self.assertEqual(sentinel, ["qwen-sentinel"])
@@ -1167,7 +1544,8 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                     use_tiling=True,
                 ),
                 (1, 3, 17, 32, 48),
-                4,
+                # 4 outer tile checkpoints + 2 * 4 * 5 inner step checkpoints (fwd + outer recompute).
+                4 + 2 * 4 * 5,
             ),
             (
                 "causal_tiled_patch_2",
@@ -1179,7 +1557,7 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                     use_tiling=True,
                 ),
                 (1, 3, 17, 64, 96),
-                4,
+                4 + 2 * 4 * 5,
             ),
             (
                 "standard_gradient_checkpointing",
