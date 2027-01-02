@@ -1122,6 +1122,7 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
                         "locked_unchanged": True,
                     }
                 return SimpleNamespace(
+                    frames=frames,
                     metrics=metrics,
                     save=lambda path: path / "video.mp4",
                 )
@@ -1503,63 +1504,125 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
 
         from PIL import Image
 
-        # 1. Default object prompt describes clean asphalt & directional shadow, not a phantom vehicle.
+        # 1. Default object prompt is scene-agnostic (no hardcoded vehicle/asphalt/lampposts).
         obj_prompt = verify_h3._DEFAULT_PROMPTS["object"].lower()
-        self.assertIn("asphalt", obj_prompt)
+        self.assertIn("surface", obj_prompt)
         self.assertIn("shadow", obj_prompt)
-        self.assertNotIn("hatchback", obj_prompt)
+        for forbidden in ("asphalt", "hatchback", "vehicle", "lampposts"):
+            self.assertNotIn(forbidden, obj_prompt)
 
-        # 2. Clean asphalt heal: dark car (luma=35) erased to bright road (luma=160) inside
-        #    original silhouette + cast shadow lifted +50 (70 -> 120) in outer 16px ring passes!
-        n, h, w = 24, 128, 192
+        # 1b. _dilate_mask_2d matches exact 2D square max-dilation bit-identically on random/border/empty masks.
+        import torch
+        import torch.nn.functional as F
+
+        rng = np.random.default_rng(42)
+        for rad in (0, 1, 16, 36):
+            empty = np.zeros((64, 96), dtype=bool)
+            self.assertFalse(verify_h3._dilate_mask_2d(empty, rad).any())
+            pts = np.zeros((64, 96), dtype=bool)
+            pts[0, 0] = pts[63, 95] = pts[20, 40] = True
+            pts[rng.integers(0, 64, 5), rng.integers(0, 96, 5)] = True
+            got = verify_h3._dilate_mask_2d(pts, rad)
+            if rad == 0:
+                expected = pts
+            else:
+                k = 2 * rad + 1
+                expected = (
+                    F.max_pool2d(
+                        torch.from_numpy(pts.astype(np.float32))[None, None], k, 1, rad
+                    )[0, 0]
+                    > 0.5
+                ).numpy()
+            self.assertTrue(np.array_equal(got, expected), msg=f"radius={rad}")
+
+        # 1c. Pre-validation rejects mismatched shape and non-finite frames EVEN on stationary frames!
+        tiny_m = np.ones((2, 32, 32), dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "HWC RGB"):
+            verify_h3._check_vacated_anomalies(
+                np.zeros((2, 16, 16, 3), dtype=np.uint8),
+                np.zeros((2, 32, 32, 3), dtype=np.uint8),
+                tiny_m,
+                tiny_m,
+            )
+        nan_frames = np.zeros((2, 32, 32, 3), dtype=np.float32)
+        nan_frames[0, 0, 0, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, "finite"):
+            verify_h3._check_vacated_anomalies(
+                nan_frames,
+                np.zeros((2, 32, 32, 3), dtype=np.uint8),
+                tiny_m,
+                tiny_m,
+            )
+
+        # 2. Sunlit cast-shadow lift PASSES: surrounding sunlit surface (bg_ring) at luma 160,
+        #    dark cast shadow (luma 70) in the 36px outer ring lifted cleanly to match 160
+        #    (delta=+90 > 70 and edit_luma=160 > 130, yet 160 <= bg_p90 + 40 = 200 -> 0 glare)!
+        n, h, w = 24, 192, 256
         orig_matte = np.zeros((n, h, w), dtype=np.float32)
         moved_matte = np.zeros((n, h, w), dtype=np.float32)
-        orig_matte[:, 48:72, 32:64] = 1.0
+        orig_matte[:, 64:88, 32:64] = 1.0
         # Frame 0 stationary; frames 1..23 moved far to the right.
         moved_matte[0] = orig_matte[0]
-        moved_matte[1:, 48:72, 128:160] = 1.0
+        moved_matte[1:, 64:88, 192:224] = 1.0
 
-        src_frames = np.full((n, h, w, 3), 90, dtype=np.uint8)
-        src_frames[:, 48:72, 32:64] = 35  # dark original car body
-        src_frames[:, 72:84, 32:64] = 70  # dark cast shadow outside silhouette
+        src_frames = np.full((n, h, w, 3), 160, dtype=np.uint8)  # sunlit background
+        src_frames[:, 64:88, 32:64] = 35  # dark original object body
+        src_frames[:, 88:120, 32:64] = 70  # dark cast shadow 0..32 px below body
 
         clean_edit = src_frames.copy()
-        clean_edit[1:, 48:72, 32:64] = 160  # bright sunlit asphalt inside orig body
-        clean_edit[1:, 72:84, 32:64] = 120  # cast shadow cleanly lifted (+50, <= 70)
+        clean_edit[1:, 64:88, 32:64] = 160  # sunlit surface inside orig body
+        clean_edit[1:, 88:120, 32:64] = 160  # cast shadow cleanly lifted (+90) to bg!
         # Put a bright glare on stationary frame 0 (must be skipped because frame 0 did not move).
-        clean_edit[0, 72:84, 32:64] = 245
+        clean_edit[0, 88:120, 32:64] = 250
 
         res_clean = verify_h3._check_vacated_anomalies(
             src_frames, clean_edit, orig_matte, moved_matte
         )
         self.assertTrue(res_clean["vacated_ok"], msg=res_clean)
         self.assertEqual(res_clean["vacated_glare_frames"], 0)
+        self.assertEqual(res_clean["vacated_dark_frames"], 0)
         self.assertEqual(res_clean["vacated_glare_max_delta"], 0.0)
+        self.assertEqual(res_clean["vacated_dark_max_delta"], 0.0)
+        self.assertEqual(res_clean["vacated_moved_frames"], 23)
 
-        # 3. Synthetic +120 white glare plumes in the 16px outer vacated ring on 14 frames passes,
-        #    while >= 15 frames with >= 40 bright glare pixels fails closed!
-        glare_14 = clean_edit.copy()
-        glare_14[1:15, 74:82, 36:46] = (
-            215  # 80 px, delta = 215 - 70 = +145 (> 70 & > 130)
+        # 3. True white glare plumes (edit_luma=235 > bg_p90+40=200, delta=+165) in the outer
+        #    20..34 px band of the 36px halo FAIL closed once bad frames > max_bad_frames!
+        #    For moved_frames=23: max_bad_frames = max(3, min(14, int(0.12*23))) = 3.
+        glare_3 = clean_edit.copy()
+        glare_3[1:4, 110:120, 36:46] = (
+            235  # 100 px (>= min_px=16) on 3 frames -> passes
         )
-        res_14 = verify_h3._check_vacated_anomalies(
-            src_frames, glare_14, orig_matte, moved_matte
+        res_3 = verify_h3._check_vacated_anomalies(
+            src_frames, glare_3, orig_matte, moved_matte
         )
-        self.assertTrue(res_14["vacated_ok"], msg=res_14)
-        self.assertEqual(res_14["vacated_glare_frames"], 14)
-        self.assertGreaterEqual(res_14["vacated_glare_max_delta"], 120.0)
+        self.assertTrue(res_3["vacated_ok"], msg=res_3)
+        self.assertEqual(res_3["vacated_glare_frames"], 3)
+        self.assertGreaterEqual(res_3["vacated_glare_max_delta"], 160.0)
 
-        glare_20 = clean_edit.copy()
-        glare_20[1:21, 74:82, 36:46] = 215  # 80 px on 20 moved frames
-        res_20 = verify_h3._check_vacated_anomalies(
-            src_frames, glare_20, orig_matte, moved_matte
+        glare_5 = clean_edit.copy()
+        glare_5[1:6, 110:120, 36:46] = 235  # 100 px on 5 frames (> 3) -> fails!
+        res_5 = verify_h3._check_vacated_anomalies(
+            src_frames, glare_5, orig_matte, moved_matte
         )
-        self.assertFalse(res_20["vacated_ok"], msg=res_20)
-        self.assertEqual(res_20["vacated_glare_frames"], 20)
-        self.assertGreaterEqual(res_20["vacated_glare_max_delta"], 120.0)
+        self.assertFalse(res_5["vacated_ok"], msg=res_5)
+        self.assertEqual(res_5["vacated_glare_frames"], 5)
+        self.assertGreaterEqual(res_5["vacated_glare_max_delta"], 160.0)
 
-        # 4. End-to-end _motion_check fails checks_met on synthetic vacated glare plumes
-        #    even when tracking error is 0.0 px!
+        # 3b. Spurious dark-blob hallucinations (orig=160 -> edit=15, delta=-145 < -70,
+        #     edit_luma=15 < 50 & < bg_p10 - 35 = 125) ALSO fail closed!
+        dark_5 = clean_edit.copy()
+        dark_5[1:6, 36:46, 36:46] = 15  # 100 px black box above vacated object
+        res_dark = verify_h3._check_vacated_anomalies(
+            src_frames, dark_5, orig_matte, moved_matte
+        )
+        self.assertFalse(res_dark["vacated_ok"], msg=res_dark)
+        self.assertEqual(res_dark["vacated_dark_frames"], 5)
+        self.assertGreaterEqual(res_dark["vacated_dark_max_delta"], 140.0)
+
+        # 4. End-to-end _motion_check:
+        #    (a) steps=16 fails checks_met on synthetic vacated glare plumes even at 0.0 px error,
+        #    (b) steps=16 fails closed when neither video.mp4 nor result.frames exists,
+        #    (c) steps=0 records vacated_ok=False diagnostics while keeping checks_met=True!
         h_m, w_m, n_m = 256, 384, 124
         src_m = np.full((n_m, h_m, w_m, 3), 90, dtype=np.uint8)
         matte_m = np.zeros((n_m, h_m, w_m), dtype=np.float32)
@@ -1575,74 +1638,89 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         for i in range(40, 65):
             cx = round((0.50 + 0.25 * math.cos(angles_m[i])) * w_m)
             cy = round((0.65 - 0.25 * math.sin(angles_m[i])) * h_m)
-            # Inject an 8x10 (80px) +130 white glare plume 4..12 px below the vacated matte!
+            # Inject an 8x10 (80px) +130 white glare plume 10..18 px below the vacated matte!
             glared_frames[i, cy + 10 : cy + 18, cx - 5 : cx + 5] = 220
 
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        folder = tmp / "object_glare"
-        folder.mkdir()
-        scene_g = verify_h3.Scene(src_m, subjects={"lead": matte_m}, device="cpu")
-        sha = "e" * 64
         pil_glared = [Image.fromarray(f) for f in glared_frames]
-        with (
-            patch.object(
-                scene_g,
-                "render",
-                return_value=SimpleNamespace(
-                    frames=pil_glared,
-                    metrics={
-                        "weights_before": sha,
-                        "weights_after": sha,
-                        "encoder": {"weights_before": sha, "weights_after": sha},
-                        "events": [{"step": s} for s in range(16)],
-                        "audio_source": "silent",
-                        "redraw": {
-                            "strength": 0.65,
-                            "shadow_halo": 1,
-                            "halo_strength": 0.65,
-                        },
-                        "guided_cells": {"editable": 1440, "total": 14208},
+        sha = "e" * 64
+
+        def run_motion_stub(folder_name, *, steps_arg, frames_attr):
+            tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            folder = tmp / folder_name
+            folder.mkdir()
+            scene_g = verify_h3.Scene(src_m, subjects={"lead": matte_m}, device="cpu")
+            metrics = {
+                "encoder": {"weights_before": sha, "weights_after": sha},
+                "audio_source": "silent",
+            }
+            if steps_arg > 0:
+                metrics.update(
+                    weights_before=sha,
+                    weights_after=sha,
+                    events=[{"step": s} for s in range(steps_arg)],
+                    redraw={
+                        "strength": 0.65,
+                        "shadow_halo": 1,
+                        "halo_strength": 0.65,
                     },
-                    save=lambda path: path / "video.mp4",
-                ),
-            ),
-            patch.object(
-                verify_h3,
-                "observe_motion",
-                side_effect=lambda *a, **kw: {
-                    "complete": True,
-                    "observed": [
-                        [x, y]
-                        for _, x, y in json.loads((folder / "plan.json").read_text())[
-                            "target"
-                        ]
-                    ],
-                    "plan": {"passed": True},
-                    "evaluation": {"passed": True, "reasons": [], "targets": []},
-                },
-            ),
-            patch.object(
-                verify_h3,
-                "_probe_streams",
-                return_value={"probed": True, "has_audio": False},
-            ),
-        ):
-            rep_glare = verify_h3._motion_check(
-                scene_g,
-                scene_g.find("lead"),
-                folder,
-                lambda: None,
-                lambda: None,
-                rebound=False,
-                path_mode="along-track",
-                contact=None,
-                steps=16,
-                prompt=verify_h3._DEFAULT_PROMPTS["object"],
+                    guided_cells={"editable": 1440, "total": 14208},
+                )
+            stub = SimpleNamespace(
+                metrics=metrics, save=lambda path: path / "video.mp4"
             )
+            if frames_attr is not None:
+                stub.frames = frames_attr
+            with (
+                patch.object(scene_g, "render", return_value=stub),
+                patch.object(
+                    verify_h3,
+                    "observe_motion",
+                    side_effect=lambda *a, **kw: {
+                        "complete": True,
+                        "observed": [
+                            [x, y]
+                            for _, x, y in json.loads(
+                                (folder / "plan.json").read_text()
+                            )["target"]
+                        ],
+                        "plan": {"passed": True},
+                        "evaluation": {"passed": True, "reasons": [], "targets": []},
+                    },
+                ),
+                patch.object(
+                    verify_h3,
+                    "_probe_streams",
+                    return_value={"probed": True, "has_audio": False},
+                ),
+            ):
+                return verify_h3._motion_check(
+                    scene_g,
+                    scene_g.find("lead"),
+                    folder,
+                    lambda: None,
+                    lambda: None,
+                    rebound=False,
+                    path_mode="along-track",
+                    contact=None,
+                    steps=steps_arg,
+                    prompt=verify_h3._DEFAULT_PROMPTS["object"],
+                )
+
+        rep_glare = run_motion_stub(
+            "object_glare", steps_arg=16, frames_attr=pil_glared
+        )
         self.assertFalse(rep_glare["vacated_ok"], msg=rep_glare)
         self.assertGreaterEqual(rep_glare["vacated_glare_frames"], 15)
         self.assertGreaterEqual(rep_glare["vacated_glare_max_delta"], 120.0)
         self.assertFalse(rep_glare["checks_met"])
+
+        rep_missing = run_motion_stub("object_missing", steps_arg=16, frames_attr=None)
+        self.assertFalse(rep_missing["vacated_ok"], msg=rep_missing)
+        self.assertFalse(rep_missing["checks_met"])
+
+        rep_zero = run_motion_stub("object_zero", steps_arg=0, frames_attr=pil_glared)
+        self.assertFalse(rep_zero["vacated_ok"], msg=rep_zero)
+        self.assertTrue(rep_zero["checks_met"], msg=rep_zero)
 
 
 if __name__ == "__main__":

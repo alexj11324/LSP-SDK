@@ -707,10 +707,6 @@ class Redraw:
         if self.mask is None:
             locked = layers.protected | layers.identity | layers.occupied
             patch_locked = _expand_to_patches(subject_mask(locked.float()))
-            vacated_erase = _expand_to_patches(
-                subject_mask(F.max_pool2d(layers.vacated.float(), 5, 1, 2))
-            )
-            vacated_core_patches = vacated_erase & ~patch_locked
             if self.shadow_halo > 0:
                 radius = 2 * self.shadow_halo
                 kernel = 2 * radius + 1
@@ -718,11 +714,12 @@ class Redraw:
                     vacated_core = _expand_to_patches(
                         subject_mask(layers.vacated.float())
                     )
-                    vacated_expanded = vacated_erase | _expand_to_patches(
+                    vacated_expanded = _expand_to_patches(
                         F.max_pool2d(vacated_core.float(), kernel, 1, radius).bool()
                     )
                 else:
-                    vacated_expanded = vacated_erase
+                    vacated_core = torch.zeros_like(patch_locked)
+                    vacated_expanded = vacated_core
                 active_occupied = layers.active_occupied
                 if active_occupied.any():
                     occupied_patches = _expand_to_patches(
@@ -737,11 +734,16 @@ class Redraw:
                         & ~patch_locked
                     )
                 else:
-                    occupied_halo = torch.zeros_like(vacated_erase)
+                    occupied_halo = torch.zeros_like(patch_locked)
+                vacated_core_patches = vacated_core & ~patch_locked
                 env_patches = (vacated_expanded | occupied_halo) & ~patch_locked
-                halo_only_patches = env_patches & ~vacated_erase
+                halo_only_patches = env_patches & ~vacated_core
             else:
-                halo_only_patches = torch.zeros_like(vacated_erase)
+                vacated_erase = _expand_to_patches(
+                    subject_mask(F.max_pool2d(layers.vacated.float(), 5, 1, 2))
+                )
+                vacated_core_patches = vacated_erase & ~patch_locked
+                halo_only_patches = torch.zeros_like(patch_locked)
             missing_patches = (
                 _expand_to_patches(subject_mask(layers.missing.float())) & ~patch_locked
             )

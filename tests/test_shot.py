@@ -1140,6 +1140,7 @@ class ShotTests(unittest.TestCase):
             res = _move_object(rt, req, frames)
 
         self.assertEqual(res.metrics["shadow_halo"], 1)
+        self.assertEqual(res.metrics["halo_strength"], 0.65)
         self.assertEqual(len(captured_release), 1)
         rel = captured_release[0]
         self.assertTrue(torch.equal(_align_release_to_patches(rel), rel))
@@ -1151,6 +1152,51 @@ class ShotTests(unittest.TestCase):
         self.assertTrue((rel[:, 8:10, 14:20] == 0.65).all())
         self.assertTrue((rel[:, 6:8, 14:16] == 0.65).all())
         self.assertTrue((rel[:, 6:8, 18:20] == 0.65).all())
+
+        # With repair=1.0, core vacated patch (6:8, 4:6) gets 1.0 while outer shadow/contact halos stay capped at 0.65!
+        cap_full = Capability.model_validate(
+            move_cap.model_dump()
+            | {
+                "steps": 4,
+                "program": {"op": "move-object", "repair": 1.0, "clean": True},
+            }
+        )
+        req_full = Request.model_validate_json(
+            json.dumps(
+                {
+                    "capability": cap_full.model_dump(mode="json"),
+                    "inputs": move_inputs
+                    | {
+                        "resolution": "384x256",
+                        "prompt": "sunlit street",
+                        "goal": None,
+                        "path": [[0, 272 / 384, 112 / 256], [1, 272 / 384, 112 / 256]],
+                    },
+                    "seed": 3,
+                    "max_inference_steps": 4,
+                }
+            )
+        )
+        captured_release.clear()
+        with (
+            patch("lsp.shot.track_group", return_value=matte),
+            patch("lsp.shot.load_vae", return_value=vae),
+            patch("lsp.shot.background_taps", return_value=None),
+            patch(
+                "lsp.shot._object_layer",
+                return_value=((lambda x, o: x,) * 3, target, support, {}),
+            ),
+            patch("lsp.shot.encode", return_value=sample),
+            patch("lsp.shot._guided", side_effect=fake_guided),
+        ):
+            res_full = _move_object(rt, req_full, frames)
+        self.assertEqual(res_full.metrics["shadow_halo"], 1)
+        self.assertEqual(res_full.metrics["halo_strength"], 0.65)
+        rel_full = captured_release[0]
+        self.assertTrue((rel_full[:, 6:8, 4:6] == 1.0).all())
+        self.assertTrue(torch.allclose(rel_full[:, 4:6, 2:8], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel_full[:, 8:10, 14:20], torch.tensor(0.65)))
+        self.assertFalse(rel_full[:, 6:8, 16:18].any())
 
         # Fail closed when release is all 1.0 in BOTH _guided (before runtime.execute)
         # AND _move_object (pre-GPU before encode and _guided on a full-frame remove at repair=1.0)!

@@ -977,7 +977,21 @@ class ControlTests(unittest.TestCase):
         from lsp.runtime import Result
         from lsp.scene import Sample
 
-        # 1. Invalid shadow_halo and halo_strength values fail closed on Redraw.__init__.
+        # 1. Invalid strength, shadow_halo, and halo_strength values fail closed on Redraw.__init__.
+        for bad_s in (
+            0,
+            0.0,
+            -0.1,
+            1.1,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "0.5",
+        ):
+            with self.assertRaisesRegex(ValueError, "strength"):
+                Redraw("clean road", strength=bad_s, steps=16)
         for bad_halo in (-1, 5, 99, True, False, 1.5, "1", None):
             with self.assertRaisesRegex(ValueError, "shadow_halo"):
                 Redraw("clean road", steps=16, shadow_halo=bad_halo)
@@ -988,6 +1002,7 @@ class ControlTests(unittest.TestCase):
             1.2,
             float("nan"),
             float("inf"),
+            float("-inf"),
             True,
             False,
             "0.5",
@@ -1222,7 +1237,8 @@ class ControlTests(unittest.TestCase):
         frames = np.full((5, 256, 384, 3), 120, dtype=np.uint8)
 
         # 1. Patch-seam-aligned vacated box [96:128, 64:96] (exact 2x2 patch (6:8, 4:6))
-        #    MUST expand by exactly 1 patch (32px -> (4:10, 2:8)), NEVER 2 patches (64px)!
+        #    MUST get strength=1.0 strictly on core (6:8, 4:6), halo_strength=0.65 on all 8
+        #    outer 32px halo patches (4:10, 2:8) \ (6:8, 4:6), and 0.0 beyond (NEVER 64px)!
         seam_matte = np.zeros((5, 256, 384), dtype=np.float32)
         seam_matte[:, 96:128, 64:96] = 1.0
         sc_seam = lsp.analyze(frames, subjects={"box": seam_matte}, device="cpu")
@@ -1232,7 +1248,11 @@ class ControlTests(unittest.TestCase):
             layers_seam
         )
         self.assertTrue(torch.equal(_align_release_to_patches(rel_seam), rel_seam))
-        self.assertTrue((rel_seam[:, 4:10, 2:8] == 1.0).all())
+        self.assertTrue((rel_seam[:, 6:8, 4:6] == 1.0).all())
+        self.assertTrue(torch.allclose(rel_seam[:, 4:6, 2:8], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel_seam[:, 8:10, 2:8], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel_seam[:, 6:8, 2:4], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel_seam[:, 6:8, 6:8], torch.tensor(0.65)))
         self.assertFalse(rel_seam[:, :4, :].any())
         self.assertFalse(rel_seam[:, 10:, :].any())
         self.assertFalse(rel_seam[:, :, :2].any())
