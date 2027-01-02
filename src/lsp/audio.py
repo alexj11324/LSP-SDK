@@ -97,6 +97,7 @@ def save_audio_latents(
     fps: int | None = None,
     sample_rate: int | None = None,
     latent_rate: int | None = None,
+    allow_variable_frames: bool = False,
 ) -> str:
     """Persist validated stereo/multichannel audio latents exclusively without pickle."""
     import torch
@@ -104,6 +105,8 @@ def save_audio_latents(
 
     if not isinstance(tensor, torch.Tensor):
         raise TypeError("expected a torch.Tensor for audio latents")
+    if type(allow_variable_frames) is not bool:
+        raise TypeError("allow_variable_frames must be a boolean")
 
     if model is not None:
         from .specs import get_codec
@@ -121,7 +124,11 @@ def save_audio_latents(
         audio_spec = codec.audio
         exp_channels = audio_spec.channels
         exp_latent_channels = audio_spec.latent_channels
-        exp_frames = audio_spec.audio_latents(model.frames, codec.fps)
+        exp_frames = (
+            None
+            if allow_variable_frames
+            else audio_spec.audio_latents(model.frames, codec.fps)
+        )
         schema_id = audio_spec.schema_id
         resolved_fps = codec.fps if fps is None else fps
         resolved_sr = audio_spec.sample_rate if sample_rate is None else sample_rate
@@ -177,14 +184,21 @@ def save_audio_latents(
 
 
 def load_audio_latents(
-    path, *, expected_digest: str | None = None, model=None
+    path,
+    *,
+    expected_digest: str | None = None,
+    model=None,
+    allow_variable_frames: bool = False,
 ) -> tuple:
     """Verify and load persisted audio latents without following symlinks."""
     import torch
     from safetensors import SafetensorError
     from safetensors.torch import load
 
-    from .specs import get_codec, list_registered_models
+    from .specs import find_registration, get_codec, list_registered_models
+
+    if type(allow_variable_frames) is not bool:
+        raise TypeError("allow_variable_frames must be a boolean")
 
     data = read_regular_bytes(path)
     if expected_digest is not None and (
@@ -222,23 +236,50 @@ def load_audio_latents(
                 f"audio latents require an audio-capable model (e.g. MiniMax H3), got {codec.name}"
             )
         audio_spec = codec.audio
-        if metadata.get("schema_id") != audio_spec.schema_id:
+        if schema_id != audio_spec.schema_id:
             raise ValueError("unsupported audio latents schema")
-        exp_shape = (audio_spec.channels, audio_spec.latent_channels)
-        exp_frames = audio_spec.audio_latents(model.frames, codec.fps)
+        allowed_shapes = {(audio_spec.channels, audio_spec.latent_channels)}
+        exp_frames = (
+            None
+            if allow_variable_frames
+            else audio_spec.audio_latents(model.frames, codec.fps)
+        )
     else:
-        schema_id = metadata.get("schema_id")
-        known_schemas = {AUDIO_LATENTS_SCHEMA_ID: (2, 32)}
-        for key in list_registered_models():
-            reg_audio = get_codec(key).audio
-            if reg_audio is not None:
-                known_schemas.setdefault(
-                    reg_audio.schema_id,
-                    (reg_audio.channels, reg_audio.latent_channels),
+        meta_id = metadata.get("model")
+        meta_rev = metadata.get("revision")
+        resolved_reg = (
+            find_registration(meta_id, meta_rev)
+            if isinstance(meta_id, str)
+            and isinstance(meta_rev, str)
+            and meta_id
+            and meta_rev
+            else None
+        )
+        if resolved_reg is not None:
+            if (
+                resolved_reg.codec.audio is None
+                or schema_id != resolved_reg.codec.audio.schema_id
+            ):
+                raise ValueError("unsupported audio latents schema")
+            allowed_shapes = {
+                (
+                    resolved_reg.codec.audio.channels,
+                    resolved_reg.codec.audio.latent_channels,
                 )
-        if schema_id not in known_schemas:
-            raise ValueError("unsupported audio latents schema")
-        exp_shape = known_schemas[schema_id]
+            }
+        else:
+            known_schemas: dict[str, set[tuple[int, int]]] = {
+                AUDIO_LATENTS_SCHEMA_ID: {(2, 32)}
+            }
+            for key in list_registered_models():
+                reg_audio = get_codec(key).audio
+                if reg_audio is not None:
+                    known_schemas.setdefault(reg_audio.schema_id, set()).add(
+                        (reg_audio.channels, reg_audio.latent_channels)
+                    )
+            if schema_id not in known_schemas:
+                raise ValueError("unsupported audio latents schema")
+            allowed_shapes = known_schemas[schema_id]
         exp_frames = None
 
     if set(tensors.keys()) != {"audio_latents"}:
@@ -247,12 +288,31 @@ def load_audio_latents(
     if (
         tensor.dtype != torch.float32
         or tensor.ndim != 3
-        or tensor.shape[:2] != exp_shape
+        or tuple(tensor.shape[:2]) not in allowed_shapes
         or tensor.shape[2] <= 0
     ):
         raise ValueError("invalid audio latents shape or dtype")
+    if model is None and (
+        metadata.get("channels") is not None
+        or metadata.get("latent_channels") is not None
+    ):
+        try:
+            meta_ch = (
+                int(metadata["channels"])
+                if metadata.get("channels") is not None
+                else tensor.shape[0]
+            )
+            meta_lch = (
+                int(metadata["latent_channels"])
+                if metadata.get("latent_channels") is not None
+                else tensor.shape[1]
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid audio latents channel metadata") from exc
+        if (meta_ch, meta_lch) != tuple(tensor.shape[:2]):
+            raise ValueError("invalid audio latents shape or dtype")
     if model is not None:
-        if tensor.shape[2] != exp_frames:
+        if exp_frames is not None and tensor.shape[2] != exp_frames:
             raise ValueError(
                 f"{codec.name} audio latents require {exp_frames} latent frames"
             )

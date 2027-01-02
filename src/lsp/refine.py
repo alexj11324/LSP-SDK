@@ -19,7 +19,13 @@ from .contracts import (
 )
 from .offload import ensure_vae_onloaded
 from .ops import checked, region_mask
-from .scene import Sample, _pixel_norm_stats, _pixel_shuffle_5d, _pixel_stats
+from .scene import (
+    Sample,
+    _parse_scaling_shift,
+    _pixel_norm_stats,
+    _pixel_shuffle_5d,
+    _pixel_stats,
+)
 from .specs import CodecSpec, get_codec, is_registered_model
 
 _is_h3_frames = is_valid_h3_frames
@@ -44,28 +50,32 @@ def _build_vae_denorm(
             hasattr(config, key) for key in ("latents_mean", "latents_std")
         ):
             raise ValueError("unsupported VAE configuration")
-        stats = torch.tensor(
-            [config.latents_mean, config.latents_std],
-            device=device,
-            dtype=vae_dtype,
-        )
+        raw_mean = config.latents_mean
+        raw_std = config.latents_std
+        if raw_mean is None or raw_std is None:
+            raise ValueError("invalid VAE normalization")
+        try:
+            mean_1d = torch.tensor(raw_mean, device=device, dtype=vae_dtype)
+            std_1d = torch.tensor(raw_std, device=device, dtype=vae_dtype)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            raise ValueError("invalid VAE normalization") from exc
         if (
-            stats.shape != (2, z_dim)
-            or not torch.isfinite(stats).all()
-            or not (stats[1] > 0).all()
+            mean_1d.ndim != 1
+            or std_1d.ndim != 1
+            or mean_1d.numel() != z_dim
+            or std_1d.numel() != z_dim
+            or not torch.isfinite(mean_1d).all()
+            or not torch.isfinite(std_1d).all()
+            or not (std_1d > 0).all()
         ):
             raise ValueError("invalid VAE normalization")
-        mean, std = stats.view(2, 1, z_dim, 1, 1, 1)
+        mean = mean_1d.view(1, z_dim, 1, 1, 1)
+        std = std_1d.view(1, z_dim, 1, 1, 1)
         if h3:
             return lambda z: z.to(vae_dtype) * std + mean
         return lambda z: z.to(vae_dtype) / std.reciprocal() + mean
     if source == "config_scaling_shift":
-        if config is None:
-            raise ValueError("unsupported VAE configuration")
-        scaling = float(getattr(config, "scaling_factor", 1.0))
-        shift = float(getattr(config, "shift_factor", 0.0) or 0.0)
-        if not math.isfinite(scaling) or scaling <= 0 or not math.isfinite(shift):
-            raise ValueError("invalid VAE normalization")
+        scaling, shift = _parse_scaling_shift(config)
         return lambda z: z.to(vae_dtype) / scaling + shift
     raise ValueError(f"unsupported vae_stats_source: {source!r}")
 
@@ -81,6 +91,8 @@ def _decoded_to_pixels(
 
 
 def _infer_expected_frames(model: Model, codec: CodecSpec, t_lat: int) -> int | None:
+    if t_lat <= 0:
+        return None
     if _is_h3_model(model):
         inferred = (
             ((t_lat - 2) // 5) * 17 + 5 if t_lat >= 2 and (t_lat - 2) % 5 == 0 else -1
@@ -90,7 +102,12 @@ def _infer_expected_frames(model: Model, codec: CodecSpec, t_lat: int) -> int | 
         return model.frames
     if not codec.variable_duration:
         return None
-    if codec.temporal_compression == 1:
+    if codec.frame_end_fn is not None:
+        end = codec.frame_end_fn(t_lat - 1)
+        if type(end) is not int or end < 0:
+            return None
+        candidate = end + 1
+    elif codec.temporal_compression == 1:
         candidate = t_lat
     else:
         candidate = 1 + (t_lat - 1) * codec.temporal_compression

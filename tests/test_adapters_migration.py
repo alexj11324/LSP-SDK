@@ -57,6 +57,7 @@ from lsp.memory import (
 )
 from lsp.refine import (
     RefineStage,
+    _infer_expected_frames,
     decoder_refine,
     red_loss,
     refine_region,
@@ -71,19 +72,22 @@ from lsp.regions import (
     schedule_map,
     time_ramp,
 )
-from lsp.runtime import DiffusersAdapter, _sdk_digest, weights
+from lsp.runtime import DiffusersAdapter, Result, _sdk_digest, weights
 from lsp.scene import Sample, decode, encode
 from lsp.search import LookaheadSearch, flow_preview_x0
-from lsp.sound import AudioSample, encode_audio
+from lsp.sound import AudioSample, encode_audio, reuse_audio
 from lsp.specs import (
     MINUS_ONE_TO_ONE_PIXEL_NORM,
+    AudioCodecSpec,
     DenoiserHookAdapter,
+    StepClock,
     get_adapter_factory,
     get_attention_adapter,
     get_denoiser_adapter,
     list_registered_models,
     model_with_frames,
 )
+from lsp.support import preflight
 
 HAS_H3 = find_spec("diffusers.models.transformers.transformer_minimax_h3") is not None
 
@@ -342,7 +346,12 @@ class BuiltinAdaptersAndPurityTests(unittest.TestCase):
             "diffusers",
             "transformers",
         )
-        for stmt in ("import lsp", "import lsp.specs", "import lsp.runtime"):
+        for stmt in (
+            "import lsp",
+            "import lsp.specs",
+            "import lsp.runtime",
+            "import lsp.support",
+        ):
             with self.subTest(stmt=stmt):
                 code = (
                     "import sys, json\n"
@@ -362,6 +371,40 @@ class BuiltinAdaptersAndPurityTests(unittest.TestCase):
                     text=True,
                 ).strip()
                 self.assertEqual(json.loads(out), [])
+
+        # Pure-Python preflight on non-H3 clean_anchor=True must fail closed with
+        # ValueError (never ImportError) even when torch is unavailable.
+        pure_preflight_code = (
+            "import sys\n"
+            f"blocked = set({heavy!r})\n"
+            "class _Blocker:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name.split('.')[0] in blocked:\n"
+            "            raise ImportError(f'blocked optional dep: {name}')\n"
+            "sys.meta_path.insert(0, _Blocker())\n"
+            f"sys.path.insert(0, {src_dir!r})\n"
+            "from lsp import MODELS, Capability, Inputs, Request\n"
+            "from lsp.support import preflight\n"
+            "cap = Capability(\n"
+            "    schema_id='lsp.capability/v1', id='q', version='0.1.0', sdk='0.1.0',\n"
+            "    model=MODELS['qwen-image'], steps=4,\n"
+            "    program={'op': 'renoise', 'start': 0, 'stop': 4, 'strength': 0.5},\n"
+            ")\n"
+            "req = Request(\n"
+            "    capability=cap,\n"
+            "    inputs=Inputs(prompt='a cube', target_region=(0, 0, 0.5, 0.5), resolution='384x256'),\n"
+            "    seed=1, max_inference_steps=4,\n"
+            ")\n"
+            "try:\n"
+            "    preflight(req, hook=True, clean_anchor=True)\n"
+            "except ValueError:\n"
+            "    print('VALUE_ERROR')\n"
+        )
+        out = subprocess.check_output(
+            [sys.executable, "-c", pure_preflight_code],
+            text=True,
+        ).strip()
+        self.assertEqual(out, "VALUE_ERROR")
 
     def test_sdk_digest_recursively_hashes_adapters_subpackage(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -930,6 +973,955 @@ class SyntheticCustomPluginEndToEndTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "checkpoint"),
             ):
                 pause(rt, req, Path(tmp) / "ckpt.safetensors", after_step=0)
+
+
+class _TwoPassCFGAdapter(PipelineAdapter):
+    """2-pass CFG synthetic adapter that passes detached bfloat16 casts to transformer."""
+
+    def __init__(self, model: Model, *, guidance_scale: float = 4.0):
+        super().__init__(model)
+        self.guidance_scale = guidance_scale
+        self.transformer_inputs: list[tuple[int, str, torch.Tensor]] = []
+        self.step_samples: list[tuple[int, torch.Tensor]] = []
+
+    def load(self):
+        if self.pipe is None:
+            transformer = _TinyTransformer(self.codec.latent_channels).to(
+                torch.bfloat16
+            )
+            vae = _TinyVideoVAE(
+                channels=self.codec.latent_channels,
+                stats_mode=self.codec.vae_stats_source,
+                pixel_norm=self.codec.pixel_norm,
+            )
+            scheduler = FlowMatchEulerDiscreteScheduler()
+            self.pipe = SimpleNamespace(
+                transformer=transformer,
+                vae=vae,
+                scheduler=scheduler,
+                components={"transformer": transformer, "vae": vae},
+            )
+        return self.stamp_pipeline(self.pipe)
+
+    def generate(self, request: Request, callback):
+        pipe = self.load()
+        self.transformer_inputs.clear()
+        pipe.scheduler.set_timesteps(request.capability.steps)
+        latents = torch.randn(
+            request.latent_shape,
+            dtype=torch.float32,
+            generator=torch.Generator().manual_seed(request.seed),
+        )
+        for i, t in enumerate(pipe.scheduler.timesteps):
+            cond_in = latents.to(torch.bfloat16)
+            vel_cond = pipe.transformer(hidden_states=cond_in, timestep=t)[0].float()
+            self.transformer_inputs.append((i, "cond", cond_in.detach().clone()))
+
+            uncond_in = latents.to(torch.bfloat16)
+            vel_uncond = pipe.transformer(hidden_states=uncond_in, timestep=t)[
+                0
+            ].float()
+            self.transformer_inputs.append((i, "uncond", uncond_in.detach().clone()))
+
+            guided = vel_uncond + self.guidance_scale * (vel_cond - vel_uncond)
+            latents = pipe.scheduler.step(guided, t, latents, return_dict=False)[0]
+            updates = callback(pipe, i, t, {"latents": latents}) or {}
+            if "latents" in updates:
+                latents = updates["latents"]
+        return decode(pipe.vae, Sample(request.capability.model, latents))
+
+
+class _TinyMonoAudioVAE(torch.nn.Module):
+    """Minimal frozen mono (1-channel, 16-latent-channel) audio VAE for tests."""
+
+    def __init__(self, *, channels: int = 1, latent_channels: int = 16, hop: int = 500):
+        super().__init__()
+        self.dtype = torch.float32
+        self.device = torch.device("cpu")
+        self.hop = hop
+        self.config = SimpleNamespace(
+            latent_channels=latent_channels,
+            latents_mean=[0.1 * ((i % 3) - 1) for i in range(latent_channels)],
+            latents_std=[0.5 + 0.05 * (i % 4) for i in range(latent_channels)],
+        )
+        self.enc_proj = torch.nn.Conv1d(
+            channels, latent_channels, kernel_size=hop, stride=hop
+        )
+        self.dec_proj = torch.nn.ConvTranspose1d(
+            latent_channels, channels, kernel_size=hop, stride=hop
+        )
+
+    def encode(self, waveform: torch.Tensor):
+        # waveform: [B, 1, N] -> [B, latent_channels, T]
+        z = self.enc_proj(waveform)
+        return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda z=z: z))
+
+    def decode(self, latents: torch.Tensor, return_dict: bool = False):
+        pcm = self.dec_proj(latents)
+        return (pcm,) if not return_dict else SimpleNamespace(sample=pcm)
+
+
+class _MonoAudioDenoiserAdapter(_SynthDenoiserAdapter):
+    def step_clock(self, pipe, step_index, timestep, values):
+        base = super().step_clock(pipe, step_index, timestep, values)
+        audio_sched = getattr(pipe, "audio_scheduler", None)
+        audio_sigma = (
+            float(audio_sched.sigmas[step_index + 1])
+            if audio_sched is not None
+            else base.sigma
+        )
+        return StepClock(
+            step=base.step,
+            total_steps=base.total_steps,
+            sigma=base.sigma,
+            timestep=base.timestep,
+            audio_sigma=audio_sigma,
+        )
+
+
+class _MonoAudioPipelineAdapter(PipelineAdapter):
+    """Custom PipelineAdapter subclass with mono audio support."""
+
+    def __init__(self, model: Model, *, audio: bool | None = True):
+        super().__init__(model)
+        self.audio = True if audio is None else bool(audio)
+
+    def load(self):
+        if self.pipe is None:
+            transformer = _TinyTransformer(self.codec.latent_channels)
+            vae = _TinyVideoVAE(
+                channels=self.codec.latent_channels,
+                stats_mode=self.codec.vae_stats_source,
+                pixel_norm=self.codec.pixel_norm,
+            )
+            audio_vae = _TinyMonoAudioVAE(
+                channels=self.codec.audio.channels,
+                latent_channels=self.codec.audio.latent_channels,
+                hop=self.codec.audio.hop_samples,
+            )
+            self.pipe = SimpleNamespace(
+                transformer=transformer,
+                vae=vae,
+                audio_vae=audio_vae,
+                scheduler=FlowMatchEulerDiscreteScheduler(),
+                audio_scheduler=FlowMatchEulerDiscreteScheduler(),
+                components={
+                    "transformer": transformer,
+                    "vae": vae,
+                    "audio_vae": audio_vae,
+                },
+            )
+        return self.stamp_pipeline(self.pipe)
+
+    def generate(self, request: Request, callback, *, audio_latents: bool = False):
+        pipe = self.load()
+        pipe.scheduler.set_timesteps(request.capability.steps)
+        pipe.audio_scheduler.set_timesteps(request.capability.steps)
+        gen = torch.Generator().manual_seed(request.seed)
+        latents = torch.randn(request.latent_shape, dtype=torch.float32, generator=gen)
+        audio_spec = self.codec.audio
+        slots = audio_spec.audio_latents(
+            request.capability.model.frames, self.codec.fps
+        )
+        a_latents = torch.randn(
+            (audio_spec.channels, audio_spec.latent_channels, slots),
+            dtype=torch.float32,
+            generator=gen,
+        )
+        for i, t in enumerate(pipe.scheduler.timesteps):
+            vel = pipe.transformer(hidden_states=latents, timestep=t)[0]
+            latents = pipe.scheduler.step(vel, t, latents, return_dict=False)[0]
+            a_latents = pipe.audio_scheduler.step(
+                torch.zeros_like(a_latents), t, a_latents, return_dict=False
+            )[0]
+            values = {"latents": latents}
+            if audio_latents:
+                values["audio_latents"] = a_latents
+            updates = callback(pipe, i, t, values) or {}
+            if "latents" in updates:
+                latents = updates["latents"]
+            if "audio_latents" in updates:
+                a_latents = updates["audio_latents"]
+        frames = decode(pipe.vae, Sample(request.capability.model, latents))
+        if self.audio:
+            pcm = torch.zeros(
+                audio_spec.channels,
+                slots * audio_spec.hop_samples,
+                dtype=torch.float32,
+            )
+            return frames, pcm, audio_spec.sample_rate
+        return frames
+
+
+class Round1ReviewRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+        self.enterContext(torch.random.fork_rng(devices=[]))
+        torch.manual_seed(321)
+        self._registered_keys: list[str] = []
+        self.addCleanup(self._cleanup_regs)
+
+    def _register(self, reg: ModelRegistration) -> ModelRegistration:
+        register_model(reg)
+        self._registered_keys.append(reg.key)
+        return reg
+
+    def _cleanup_regs(self):
+        for key in reversed(self._registered_keys):
+            if key in list_registered_models():
+                unregister_model(key)
+
+    def _make_request(
+        self, model: Model, *, steps: int = 4, start: int = 0, seed: int = 13
+    ) -> Request:
+        cap = Capability(
+            schema_id="lsp.capability/v1",
+            id="review-reg",
+            version="0.1.0",
+            sdk="0.1.0",
+            model=model,
+            steps=steps,
+            program={"op": "renoise", "start": start, "stop": steps, "strength": 0.5},
+        )
+        return Request(
+            capability=cap,
+            inputs=Inputs(
+                prompt="a gliding paper airplane",
+                target_region=(0.0, 0.0, 0.5, 0.5),
+                resolution="128x96",
+            ),
+            seed=seed,
+            max_inference_steps=steps,
+        )
+
+    def test_two_pass_cfg_scheduled_context_start_zero_and_nonzero_with_detached_casts(
+        self,
+    ):
+        denoiser = _SynthDenoiserAdapter()
+        reg = self._register(
+            _make_synth_4k1_registration(
+                key="synth-cfg-2pass",
+                model_id="SynthOrg/SynthCFG2Pass",
+                revision="1234567890abcdef1234567890abcdef12345678",
+                denoiser=denoiser,
+                adapter_factory=lambda m: _TwoPassCFGAdapter(m),
+            )
+        )
+        model = reg.model
+
+        for start in (0, 1):
+            with self.subTest(start=start):
+                denoiser.replaced_calls.clear()
+                req = self._make_request(model, steps=4, start=start, seed=29)
+                adapter = _TwoPassCFGAdapter(model)
+                pipe = adapter.load()
+                source = Sample(model, torch.randn(req.latent_shape) * 0.5 + 1.25)
+                g = torch.ones(req.latent_shape[2:], dtype=torch.float32)
+                g[0] = 0.0  # locked
+                g[1:3] = 0.5  # partial
+                plan = SchedulePlan(source, g, seed=req.seed, align_drift=True)
+
+                # Spy on underlying scheduler.step BEFORE scheduled_context wraps it
+                seen_samples: list[tuple[int, torch.Tensor]] = []
+                real_step = pipe.scheduler.step
+
+                def spy_step(
+                    model_output,
+                    timestep,
+                    sample,
+                    *args,
+                    _pipe=pipe,
+                    _seen=seen_samples,
+                    _real=real_step,
+                    **kwargs,
+                ):
+                    idx = _pipe.scheduler.step_index or 0
+                    _seen.append((idx, sample.detach().clone()))
+                    return _real(model_output, timestep, sample, *args, **kwargs)
+
+                pipe.scheduler.step = spy_step
+                info: dict = {}
+                with scheduled_context(pipe, req, plan, info):
+                    pipe.scheduler.set_timesteps(req.capability.steps)
+                    init_noise = torch.randn(
+                        req.latent_shape,
+                        dtype=torch.float32,
+                        generator=torch.Generator().manual_seed(req.seed),
+                    )
+                    latents = init_noise.clone()
+                    pass_inputs: list[tuple[int, str, torch.Tensor]] = []
+                    for i, t in enumerate(pipe.scheduler.timesteps):
+                        # Pass 1 (cond) & Pass 2 (uncond) both pass detached bfloat16 casts!
+                        c_in = latents.to(torch.bfloat16)
+                        v_cond = pipe.transformer(hidden_states=c_in, timestep=t)[
+                            0
+                        ].float()
+                        pass_inputs.append((i, "cond", c_in.detach().clone()))
+
+                        u_in = latents.to(torch.bfloat16)
+                        v_uncond = pipe.transformer(hidden_states=u_in, timestep=t)[
+                            0
+                        ].float()
+                        pass_inputs.append((i, "uncond", u_in.detach().clone()))
+
+                        guided = v_uncond + 4.0 * (v_cond - v_uncond)
+                        latents = pipe.scheduler.step(
+                            guided, t, latents, return_dict=False
+                        )[0]
+
+                # Expected initial_f32 at step == start using step-0 noise
+                pipe.scheduler.set_timesteps(req.capability.steps)
+                sigma_start = float(pipe.scheduler.sigmas[start])
+                cell_g = plan.cell_schedule[None, None]
+                noise_bf16_f32 = init_noise.to(torch.bfloat16).float()
+                expected_init = torch.where(
+                    cell_g == 0,
+                    source.grid.float(),
+                    torch.lerp(
+                        source.grid.float(), noise_bf16_f32, cell_g * sigma_start
+                    ),
+                )
+
+                # Pass 1 AND Pass 2 at step == start both saw the exact primed latents
+                start_passes = [t for idx, _, t in pass_inputs if idx == start]
+                self.assertEqual(len(start_passes), 2)
+                torch.testing.assert_close(
+                    start_passes[0], expected_init.to(torch.bfloat16)
+                )
+                torch.testing.assert_close(
+                    start_passes[1], expected_init.to(torch.bfloat16)
+                )
+                # Underlying scheduler.step at step == start received primed sample
+                # even though raw_latents was a detached cast!
+                start_step_sample = dict(seen_samples)[start]
+                torch.testing.assert_close(start_step_sample, expected_init)
+                # Pass 2 never clobbered info["delta"] (would be 0 if re-blended!)
+                self.assertGreater(info["delta"], 0.1)
+                self.assertEqual(info["step"], start)
+                self.assertEqual(len(info["steps"]), 4 - start)
+                # Locked cells remain bit-for-bit identical to source.grid
+                self.assertTrue(torch.equal(latents[:, :, 0], source.grid[:, :, 0]))
+                # on_latent_replaced fired exactly once per active step
+                self.assertEqual(len(denoiser.replaced_calls), 4 - start)
+
+    def test_runtime_execute_scheduled_guide_and_complete_holes_on_non_h3_plugin(self):
+        denoiser = _SynthDenoiserAdapter()
+        reg = self._register(
+            _make_synth_4k1_registration(
+                key="synth-rt-sched",
+                model_id="SynthOrg/SynthRtSched",
+                revision="234567890abcdef1234567890abcdef123456789",
+                denoiser=denoiser,
+                adapter_factory=lambda m: _TwoPassCFGAdapter(m),
+            )
+        )
+        model = reg.model
+        rt = Runtime.local(model.id, model.revision)
+
+        # 1. Runtime.execute with scheduled_guide (start=0 and start=1, 2-pass CFG)
+        for start in (0, 1):
+            with self.subTest(kind="scheduled_guide", start=start):
+                denoiser.replaced_calls.clear()
+                req = self._make_request(model, steps=4, start=start, seed=31)
+                source = Sample(model, torch.randn(req.latent_shape) * 0.4 + 0.8)
+                g = torch.ones(req.latent_shape[2:], dtype=torch.float32)
+                g[0] = 0.0
+                g[1:3] = 0.5
+                hook = scheduled_guide(source, g, seed=req.seed, align_drift=True)
+
+                plan_info = rt.plan(req, hook=hook, capture=True)
+                self.assertEqual(plan_info["workflow"], "t2v")
+
+                res = rt.execute(req, hook=hook, capture=True)
+                self.assertEqual(len(res.frames), model.frames)
+                self.assertIsNotNone(res.sample)
+                # Locked cells preserved bit-for-bit
+                self.assertTrue(
+                    torch.equal(res.sample.grid[:, :, 0], source.grid[:, :, 0])
+                )
+                # Active cells updated
+                self.assertFalse(
+                    torch.equal(res.sample.grid[:, :, 3:], source.grid[:, :, 3:])
+                )
+                # on_latent_replaced fired ONCE per active step (not double-fired!)
+                self.assertEqual(len(denoiser.replaced_calls), 4 - start)
+                self.assertEqual(
+                    res.metrics["weights_before"], res.metrics["weights_after"]
+                )
+
+        # 2. Runtime.execute with complete_holes(..., clean=True, continuous=True)
+        denoiser.replaced_calls.clear()
+        req = self._make_request(model, steps=4, start=0, seed=37)
+        source = Sample(model, torch.randn(req.latent_shape) * 0.4)
+        hole_hook = complete_holes(
+            source, (2, 4), seed=req.seed, clean=True, continuous=True
+        )
+        res_hole = rt.execute(req, hook=hole_hook, capture=True)
+        self.assertTrue(
+            torch.equal(res_hole.sample.grid[:, :, :2], source.grid[:, :, :2])
+        )
+        self.assertTrue(
+            torch.equal(res_hole.sample.grid[:, :, 4:], source.grid[:, :, 4:])
+        )
+        self.assertFalse(
+            torch.equal(res_hole.sample.grid[:, :, 2:4], source.grid[:, :, 2:4])
+        )
+        self.assertEqual(len(denoiser.replaced_calls), 4)
+
+        # 3. Raw clean=True (non-SchedulePlan) still fails closed on non-H3 models!
+        with self.assertRaisesRegex(ValueError, "MiniMax H3"):
+            source.guide(torch.ones(req.latent_shape[2:]), seed=req.seed, clean=True)
+        with self.assertRaisesRegex(ValueError, "clean anchors"):
+            preflight(req, hook=True, clean_anchor=True)
+        with self.assertRaisesRegex(ValueError, "scheduled anchors"):
+            preflight(req, hook=False, schedule_plan=True)
+
+    def test_result_save_and_diffusers_adapter_audio_fail_closed_and_custom_pipeline_audio_parity(
+        self,
+    ):
+        video_reg = self._register(
+            _make_synth_4k1_registration(
+                key="synth-vid-only",
+                model_id="SynthOrg/SynthVidOnly",
+                revision="34567890abcdef1234567890abcdef1234567890",
+                denoiser=_SynthDenoiserAdapter(),
+            )
+        )
+        video_model = video_reg.model
+        dummy_frames = [Image.new("RGB", (128, 96), "black")]
+        dummy_audio_lat = torch.zeros(2, 32, 10, dtype=torch.float32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1a. Result.save fails closed when sample is video-only
+            sample_vid = Sample(
+                video_model, torch.zeros(video_model.grid_shape((128, 96)))
+            )
+            res_vid_sample = Result(
+                dummy_frames,
+                {"fps": 24},
+                video_model.revision,
+                sample=sample_vid,
+                audio_latents=dummy_audio_lat,
+            )
+            with self.assertRaisesRegex(ValueError, "video-only"):
+                res_vid_sample.save(root / "fail_vid_sample")
+
+            # 1b. Result.save fails closed when req_model is unregistered
+            res_unreg = Result(
+                dummy_frames,
+                {
+                    "fps": 24,
+                    "request": {
+                        "capability": {
+                            "model": {
+                                "id": "Unknown/Unregistered",
+                                "revision": "deadbeef" * 5,
+                            }
+                        }
+                    },
+                },
+                "deadbeef" * 5,
+                audio_latents=dummy_audio_lat,
+            )
+            with self.assertRaisesRegex(ValueError, "unregistered"):
+                res_unreg.save(root / "fail_unreg")
+
+            # 1c. Result.save fails closed when req_model is video-only
+            res_req_vid = Result(
+                dummy_frames,
+                {
+                    "fps": 24,
+                    "request": {
+                        "capability": {
+                            "model": {
+                                "id": video_model.id,
+                                "revision": video_model.revision,
+                                "frames": video_model.frames,
+                            }
+                        }
+                    },
+                },
+                video_model.revision,
+                audio_latents=dummy_audio_lat,
+            )
+            with self.assertRaisesRegex(ValueError, "video-only"):
+                res_req_vid.save(root / "fail_req_vid")
+
+            # 1d. Result.save fails closed when model_revision is unregistered
+            res_unreg_rev = Result(
+                dummy_frames,
+                {"fps": 24},
+                "feedface" * 5,
+                audio_latents=dummy_audio_lat,
+            )
+            with self.assertRaisesRegex(ValueError, "unregistered"):
+                res_unreg_rev.save(root / "fail_unreg_rev")
+
+        # 2. DiffusersAdapter.generate(..., audio_latents=True) fails closed on non-audio models
+        wan_adapter = DiffusersAdapter(MODELS["wan"])
+        wan_cap = Capability(
+            schema_id="lsp.capability/v1",
+            id="wan-a",
+            version="0.1.0",
+            sdk="0.1.0",
+            model=MODELS["wan"],
+            steps=4,
+            program={"op": "renoise", "start": 0, "stop": 4, "strength": 0.5},
+        )
+        wan_req = Request(
+            capability=wan_cap,
+            inputs=Inputs(
+                prompt="test", target_region=(0, 0, 0.5, 0.5), resolution="384x256"
+            ),
+            seed=1,
+            max_inference_steps=4,
+        )
+        with self.assertRaisesRegex(ValueError, "audio"):
+            wan_adapter.generate(wan_req, lambda *a: {}, audio_latents=True)
+        with self.assertRaises(TypeError):
+            wan_adapter.generate(wan_req, lambda *a: {}, audio_latents=1)  # type: ignore[arg-type]
+
+        # 3. Custom PipelineAdapter subclass supports audio_hook and capture_audio
+        mono_audio = AudioCodecSpec(
+            channels=1,
+            latent_channels=16,
+            sample_rate=16000,
+            latent_rate=32,
+            hop_samples=500,
+            schema_id="lsp.audio/v1",
+        )
+        mono_codec = CodecSpec(
+            name="synth-mono-av",
+            fps=24,
+            latent_channels=16,
+            spatial_compression=8,
+            temporal_compression=4,
+            patch_size=(1, 2, 2),
+            min_frames=9,
+            max_frames=65,
+            default_frames=17,
+            variable_duration=True,
+            supported_resolutions=((128, 96),),
+            native_resolution=(128, 96),
+            pixel_norm=MINUS_ONE_TO_ONE_PIXEL_NORM,
+            vae_channels_attr="z_dim",
+            vae_stats_source="config_mean_std",
+            audio=mono_audio,
+            velocity_direction="noise",
+        )
+        mono_model = Model(
+            id="SynthOrg/SynthMonoAV",
+            revision="4567890abcdef1234567890abcdef1234567890a",
+            adapter="synth-mono-av@0.1.0",
+            layout="BCTHW",
+            frames=17,
+            scheduler="FlowMatchEulerDiscreteScheduler",
+            license="Apache-2.0",
+        )
+        self._register(
+            ModelRegistration(
+                key="synth-mono-av",
+                model=mono_model,
+                codec=mono_codec,
+                adapter_factory=lambda m, audio=None: _MonoAudioPipelineAdapter(
+                    m, audio=audio
+                ),
+                denoiser=_MonoAudioDenoiserAdapter(),
+                generator_name="SynthMonoAV",
+                min_acceptance_steps=4,
+            )
+        )
+
+        rt = Runtime.local(mono_model.id, mono_model.revision)
+        req = self._make_request(mono_model, steps=3, seed=41)
+        seen_audio_shapes: list[tuple[int, ...]] = []
+
+        def bump_audio(a_lat, step, sigma, inputs):
+            seen_audio_shapes.append(tuple(a_lat.shape))
+            return a_lat + 0.25
+
+        plan_info = rt.plan(req, audio_hook=bump_audio, capture=True)
+        self.assertEqual(plan_info["workflow"], "t2va")
+        res = rt.execute(req, audio_hook=bump_audio, capture=True)
+        expected_slots = mono_audio.audio_latents(17, 24)
+        self.assertEqual(seen_audio_shapes, [(1, 16, expected_slots)] * 3)
+        self.assertIsNotNone(res.audio_latents)
+        self.assertEqual(tuple(res.audio_latents.shape), (1, 16, expected_slots))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "mono_run"
+            res.save(dest)
+            report = json.loads((dest / "run.json").read_text())
+            loaded, meta = load_audio_latents(
+                dest / "audio_latents.safetensors",
+                expected_digest=report["audio_latents_sha256"],
+                model=mono_model,
+            )
+            self.assertTrue(torch.equal(loaded, res.audio_latents))
+            self.assertEqual(meta["channels"], "1")
+            self.assertEqual(meta["latent_channels"], "16")
+
+    def test_custom_mono_audio_codec_encode_save_load_reuse_and_tampered_metadata(self):
+        mono_audio = AudioCodecSpec(
+            channels=1,
+            latent_channels=16,
+            sample_rate=16000,
+            latent_rate=32,
+            hop_samples=500,
+            schema_id="lsp.audio/v1",  # intentionally shared with H3 (2, 32)!
+        )
+        mono_codec = CodecSpec(
+            name="synth-mono-codec",
+            fps=24,
+            latent_channels=16,
+            spatial_compression=8,
+            temporal_compression=4,
+            patch_size=(1, 2, 2),
+            min_frames=9,
+            max_frames=65,
+            default_frames=17,
+            variable_duration=True,
+            supported_resolutions=((128, 96),),
+            native_resolution=(128, 96),
+            pixel_norm=MINUS_ONE_TO_ONE_PIXEL_NORM,
+            vae_channels_attr="z_dim",
+            vae_stats_source="config_mean_std",
+            audio=mono_audio,
+            velocity_direction="noise",
+        )
+        mono_model = Model(
+            id="SynthOrg/SynthMonoCodec",
+            revision="567890abcdef1234567890abcdef1234567890ab",
+            adapter="synth-mono-codec@0.1.0",
+            layout="BCTHW",
+            frames=17,
+            scheduler="FlowMatchEulerDiscreteScheduler",
+            license="Apache-2.0",
+        )
+        self._register(
+            ModelRegistration(
+                key="synth-mono-codec",
+                model=mono_model,
+                codec=mono_codec,
+                adapter_factory=lambda m, **kw: _MonoAudioPipelineAdapter(m, **kw),
+                denoiser=_MonoAudioDenoiserAdapter(),
+            )
+        )
+
+        # 1. encode_audio accepts mono [1, N] and rejects stereo [2, N]
+        audio_vae = _TinyMonoAudioVAE(channels=1, latent_channels=16, hop=500).eval()
+        audio_vae.requires_grad_(False)
+        expected_slots = mono_audio.audio_latents(17, 24)
+        mono_pcm = torch.randn(1, expected_slots * 500)
+        encoded = encode_audio(audio_vae, mono_pcm, model=mono_model)
+        self.assertEqual(encoded.shape, (1, 16, expected_slots))
+        self.assertEqual(encoded.model, mono_model)
+        with self.assertRaisesRegex(ValueError, "1-channel"):
+            encode_audio(
+                audio_vae, torch.randn(2, expected_slots * 500), model=mono_model
+            )
+
+        # 2. Truncated mono AudioSample save/load preserves model identity
+        truncated = AudioSample(
+            torch.randn(1, 16, expected_slots - 5), model=mono_model
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trunc_path = root / "mono_trunc.safetensors"
+            digest = truncated.save(trunc_path)
+
+            # Default model=None resolves (model, revision) from metadata!
+            reloaded_auto = AudioSample.load(trunc_path, expected_digest=digest)
+            self.assertEqual(reloaded_auto.model, mono_model)
+            self.assertTrue(torch.equal(reloaded_auto.grid, truncated.grid))
+
+            # Explicit model + allow_variable_frames=True succeeds; False fails closed
+            reloaded_var = AudioSample.load(
+                trunc_path,
+                expected_digest=digest,
+                model=mono_model,
+                allow_variable_frames=True,
+            )
+            self.assertTrue(torch.equal(reloaded_var.grid, truncated.grid))
+            with self.assertRaises(ValueError):
+                AudioSample.load(
+                    trunc_path,
+                    expected_digest=digest,
+                    model=mono_model,
+                    allow_variable_frames=False,
+                )
+
+            # Multi-shape per schema_id: both H3 (2, 32) and mono (1, 16) load with model=None
+            h3_path = root / "h3_short.safetensors"
+            save_audio_latents(torch.randn(2, 32, 10), h3_path)
+            loaded_h3, _ = load_audio_latents(h3_path, model=None)
+            self.assertEqual(tuple(loaded_h3.shape), (2, 32, 10))
+            loaded_mono, _ = load_audio_latents(trunc_path, model=None)
+            self.assertEqual(tuple(loaded_mono.shape), (1, 16, expected_slots - 5))
+
+            # 3. Tampered / invalid frames metadata fails closed with ValueError
+            from safetensors.torch import save as st_save
+
+            for bad_frames in ("not-an-int", "9999"):
+                bad_path = root / f"tampered_{bad_frames}.safetensors"
+                bad_bytes = st_save(
+                    {"audio_latents": truncated.grid.contiguous()},
+                    metadata={
+                        "schema_id": "lsp.audio/v1",
+                        "model": mono_model.id,
+                        "revision": mono_model.revision,
+                        "frames": bad_frames,
+                        "channels": "1",
+                        "latent_channels": "16",
+                    },
+                )
+                bad_path.write_bytes(bad_bytes)
+                with self.assertRaisesRegex(ValueError, "frames metadata"):
+                    AudioSample.load(bad_path)
+
+        # 4. reuse_audio works on mono [1, 16, T] and rejects channel index >= 1
+        donor = AudioSample(torch.full((1, 16, expected_slots), 3.0), model=mono_model)
+        live = torch.zeros(1, 16, expected_slots)
+        hook_all = reuse_audio(donor, windows=[(2, 8)], strength=1.0, channels=None)
+        self.assertTrue(torch.equal(hook_all(live.clone(), 0, 0.5, None), live))
+        out_all = hook_all(live.clone(), 1, 0.0, None)
+        self.assertTrue(torch.equal(out_all[:, :, 2:8], donor.grid[:, :, 2:8]))
+        self.assertTrue(torch.equal(out_all[:, :, :2], live[:, :, :2]))
+        hook_ch0 = reuse_audio(donor, windows=[(2, 8)], strength=1.0, channels=(0,))
+        out_ch0 = hook_ch0(live.clone(), 1, 0.0, None)
+        self.assertTrue(torch.equal(out_ch0, out_all))
+        with self.assertRaises(ValueError):
+            reuse_audio(donor, windows=[(2, 8)], strength=1.0, channels=(1,))
+
+    def test_strict_vae_config_validation_in_scene_and_refine(self):
+        mean_reg = self._register(
+            _make_synth_4k1_registration(
+                key="synth-val-mean",
+                model_id="SynthOrg/SynthValMean",
+                revision="67890abcdef1234567890abcdef1234567890abc",
+                stats_source="config_mean_std",
+                denoiser=_SynthDenoiserAdapter(),
+            )
+        )
+        scale_reg = self._register(
+            _make_synth_4k1_registration(
+                key="synth-val-scale",
+                model_id="SynthOrg/SynthValScale",
+                revision="7890abcdef1234567890abcdef1234567890abcd",
+                stats_source="config_scaling_shift",
+                denoiser=_SynthDenoiserAdapter(),
+            )
+        )
+        frames = [Image.new("RGB", (128, 96), (100, 120, 140)) for _ in range(17)]
+        target = torch.full((1, 3, 17, 96, 128), 0.5)
+        stage = RefineStage(name="s", steps=1, lr=0.05, max_delta=0.1)
+
+        # config_scaling_shift bad configs: None, scaling_factor=None, missing, bool, <=0, shift bool
+        bad_scale_configs = [
+            None,
+            SimpleNamespace(z_dim=16, scaling_factor=None, shift_factor=0.0),
+            SimpleNamespace(z_dim=16, shift_factor=0.0),
+            SimpleNamespace(z_dim=16, scaling_factor=True, shift_factor=0.0),
+            SimpleNamespace(z_dim=16, scaling_factor=0.0, shift_factor=0.0),
+            SimpleNamespace(z_dim=16, scaling_factor=0.5, shift_factor=True),
+        ]
+        s_sample = Sample(
+            scale_reg.model, torch.zeros(scale_reg.model.grid_shape((128, 96)))
+        )
+        s_req = self._make_request(scale_reg.model, steps=2, seed=3)
+        for cfg in bad_scale_configs:
+            with self.subTest(kind="scaling_shift", cfg=cfg):
+                vae = _TinyVideoVAE(
+                    channels=16, stats_mode="config_scaling_shift"
+                ).eval()
+                vae.requires_grad_(False)
+                vae.config = cfg
+                with self.assertRaises(ValueError):
+                    encode(vae, scale_reg.model, frames)
+                with self.assertRaises(ValueError):
+                    decode(vae, s_sample)
+                with self.assertRaises(ValueError):
+                    refine_stages(vae, s_sample, target, [stage])
+                rt_bad = Runtime.local(scale_reg.model.id, scale_reg.model.revision)
+                rt_bad.adapter.pipe = SimpleNamespace(vae=vae)
+                dec_hook = decoder_refine(
+                    rt_bad, red_loss, iterations=1, max_delta=0.05
+                )
+                with self.assertRaises(ValueError):
+                    dec_hook(s_sample.grid.clone(), 0, 0.0, s_req.inputs)
+
+        # config_mean_std bad configs: None, None mean/std, length mismatch, non-positive std
+        bad_mean_configs = [
+            None,
+            SimpleNamespace(z_dim=16, latents_mean=None, latents_std=[1.0] * 16),
+            SimpleNamespace(z_dim=16, latents_mean=[0.0] * 8, latents_std=[1.0] * 16),
+            SimpleNamespace(z_dim=16, latents_mean=[0.0] * 16, latents_std=[1.0] * 8),
+            SimpleNamespace(z_dim=16, latents_mean=[0.0] * 16, latents_std=[0.0] * 16),
+        ]
+        m_sample = Sample(
+            mean_reg.model, torch.zeros(mean_reg.model.grid_shape((128, 96)))
+        )
+        m_req = self._make_request(mean_reg.model, steps=2, seed=3)
+        for cfg in bad_mean_configs:
+            with self.subTest(kind="mean_std", cfg=cfg):
+                vae = _TinyVideoVAE(channels=16, stats_mode="config_mean_std").eval()
+                vae.requires_grad_(False)
+                vae.config = cfg
+                with self.assertRaises(ValueError):
+                    encode(vae, mean_reg.model, frames)
+                with self.assertRaises(ValueError):
+                    decode(vae, m_sample)
+                with self.assertRaises(ValueError):
+                    refine_stages(vae, m_sample, target, [stage])
+                rt_bad = Runtime.local(mean_reg.model.id, mean_reg.model.revision)
+                rt_bad.adapter.pipe = SimpleNamespace(vae=vae)
+                dec_hook = decoder_refine(
+                    rt_bad, red_loss, iterations=1, max_delta=0.05
+                )
+                with self.assertRaises(ValueError):
+                    dec_hook(m_sample.grid.clone(), 0, 0.0, m_req.inputs)
+
+    def test_cross_model_schedule_plan_and_h3_patch_size_guards(self):
+        reg_a = self._register(
+            _make_synth_4k1_registration(
+                key="synth-cross-a",
+                model_id="SynthOrg/SynthCrossA",
+                revision="890abcdef1234567890abcdef1234567890abcde",
+                denoiser=_SynthDenoiserAdapter(),
+            )
+        )
+        reg_b = self._register(
+            _make_synth_4k1_registration(
+                key="synth-cross-b",
+                model_id="SynthOrg/SynthCrossB",
+                revision="90abcdef1234567890abcdef1234567890abcdef",
+                denoiser=_SynthDenoiserAdapter(),
+            )
+        )
+        req_a = self._make_request(reg_a.model, steps=3, seed=5)
+        source_b = Sample(reg_b.model, torch.zeros(req_a.latent_shape))
+        plan_b = SchedulePlan(source_b, torch.ones(req_a.latent_shape[2:]), seed=5)
+        pipe = _SynthPipelineAdapter(reg_a.model).load()
+
+        with (
+            self.assertRaisesRegex(ValueError, "SchedulePlan model"),
+            scheduled_context(pipe, req_a, plan_b, {}),
+        ):
+            pass
+
+        if HAS_H3:
+            from lsp.adapters.h3 import scheduled_context as h3_scheduled_context
+
+            h3_m = MODELS["minimax-h3"]
+            h3_req = Request(
+                capability=Capability(
+                    schema_id="lsp.capability/v1",
+                    id="h3-guard",
+                    version="0.1.0",
+                    sdk="0.1.0",
+                    model=h3_m,
+                    steps=4,
+                    program={"op": "renoise", "start": 0, "stop": 4, "strength": 0.5},
+                ),
+                inputs=Inputs(
+                    prompt="test",
+                    target_region=(0, 0, 0.5, 0.5),
+                    resolution="384x256",
+                ),
+                seed=5,
+                max_inference_steps=4,
+            )
+            h3_source = Sample(h3_m, torch.zeros(h3_req.latent_shape))
+            # Wrong model on H3 scheduled_context
+            with (
+                self.assertRaisesRegex(ValueError, "SchedulePlan model"),
+                h3_scheduled_context(SimpleNamespace(), h3_req, plan_b, {}),
+            ):
+                pass
+            # Non-(2, 2) patch_size fails closed upfront on H3 scheduled_context
+            bad_patch_plan = SchedulePlan(
+                h3_source,
+                torch.ones(h3_req.latent_shape[2:]),
+                seed=5,
+                patch_size=(1, 1),
+            )
+            with (
+                self.assertRaisesRegex(ValueError, "patch_size"),
+                h3_scheduled_context(SimpleNamespace(), h3_req, bad_patch_plan, {}),
+            ):
+                pass
+
+    def test_p2_adapter_factory_explicit_false_step_clock_multi_elem_and_frame_end_fn(
+        self,
+    ):
+        # 1. Explicit audio=False rejected when custom adapter_factory lacks audio kwarg
+        strict_reg = self._register(
+            _make_synth_4k1_registration(
+                key="synth-strict-factory",
+                model_id="SynthOrg/SynthStrictFactory",
+                revision="0abcdef1234567890abcdef1234567890abcdef1",
+                denoiser=_SynthDenoiserAdapter(),
+                adapter_factory=lambda m: _SynthPipelineAdapter(m),
+            )
+        )
+        # Omitted audio (default None) succeeds
+        rt = Runtime.local(strict_reg.model.id, strict_reg.model.revision)
+        self.assertIsInstance(rt.adapter, _SynthPipelineAdapter)
+        # Explicit audio=False fails closed because factory does not accept `audio`
+        with self.assertRaisesRegex(ValueError, "audio"):
+            Runtime.local(strict_reg.model.id, strict_reg.model.revision, audio=False)
+
+        # 2. BaseDenoiserAdapter.step_clock handles multi-element and bool timesteps
+        sched = FlowMatchEulerDiscreteScheduler()
+        sched.set_timesteps(4)
+        sched._step_index = 1
+        pipe = SimpleNamespace(scheduler=sched)
+        adapter = BaseDenoiserAdapter()
+        clk_vec = adapter.step_clock(pipe, 0, torch.tensor([900.0, 800.0]), {})
+        self.assertIsNone(clk_vec.timestep)
+        self.assertEqual(clk_vec.step, 0)
+        clk_bool = adapter.step_clock(pipe, 0, True, {})
+        self.assertIsNone(clk_bool.timestep)
+        clk_scalar = adapter.step_clock(pipe, 0, torch.tensor([750.0]), {})
+        self.assertEqual(clk_scalar.timestep, 750.0)
+
+        # 3. _infer_expected_frames respects custom codec.frame_end_fn
+        custom_codec = CodecSpec(
+            name="synth-custom-stride3",
+            fps=24,
+            latent_channels=16,
+            spatial_compression=8,
+            temporal_compression=3,
+            patch_size=(1, 2, 2),
+            min_frames=7,
+            max_frames=31,
+            default_frames=13,
+            variable_duration=True,
+            frame_validator=lambda n: n >= 7 and (n - 1) % 3 == 0,
+            video_latents_fn=lambda n: (n - 1) // 3 + 1,
+            frame_end_fn=lambda idx: 3 * idx,
+            supported_resolutions=((128, 96),),
+            native_resolution=(128, 96),
+            pixel_norm=MINUS_ONE_TO_ONE_PIXEL_NORM,
+            vae_channels_attr="z_dim",
+            vae_stats_source="config_mean_std",
+        )
+        custom_model = Model(
+            id="SynthOrg/SynthStride3",
+            revision="abcdef1234567890abcdef1234567890abcdef12",
+            adapter="synth-custom-stride3@0.1.0",
+            layout="BCTHW",
+            frames=13,
+            scheduler="FlowMatchEulerDiscreteScheduler",
+            license="Apache-2.0",
+        )
+        # Default t_lat = 5 -> 13 frames; non-default t_lat = 8 -> frame_end_fn(7)+1 = 22 frames
+        self.assertEqual(_infer_expected_frames(custom_model, custom_codec, 5), 13)
+        self.assertEqual(_infer_expected_frames(custom_model, custom_codec, 8), 22)
+        self.assertIsNone(_infer_expected_frames(custom_model, custom_codec, 0))
+        self.assertIsNone(_infer_expected_frames(custom_model, custom_codec, 99))
 
 
 if __name__ == "__main__":

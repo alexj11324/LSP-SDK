@@ -239,6 +239,10 @@ def _run_scheduled_context(pipe, request, plan, info, *, anchor=None):
         raise TypeError("info must be a mutable dict")
     if not is_h3(request.capability.model):
         raise ValueError("scheduled_context requires MiniMax-H3")
+    if plan.model is not None and plan.model != request.capability.model:
+        raise ValueError("SchedulePlan model does not match request model")
+    if plan.patch_size != (2, 2):
+        raise ValueError("MiniMax-H3 scheduled_context requires patch_size=(2, 2)")
     transformer = getattr(pipe, "transformer", None)
     if transformer is None:
         raise ValueError(

@@ -205,11 +205,12 @@ class BaseDenoiserAdapter:
         total_steps = (
             len(timesteps) if timesteps is not None else max(0, len(sigmas) - 1)
         )
-        ts_val = (
-            float(timestep.item())
-            if isinstance(timestep, torch.Tensor)
-            else (float(timestep) if timestep is not None else None)
-        )
+        if isinstance(timestep, torch.Tensor):
+            ts_val = float(timestep.item()) if timestep.numel() == 1 else None
+        elif isinstance(timestep, (int, float)) and not isinstance(timestep, bool):
+            ts_val = float(timestep)
+        else:
+            ts_val = None
         return StepClock(
             step=step_index,
             total_steps=total_steps,
@@ -471,6 +472,8 @@ def _run_generic_scheduled_context(
         raise ValueError(
             "scheduled context needs the request seed and a window ending at the final step"
         )
+    if plan.model is not None and plan.model != request.capability.model:
+        raise ValueError("SchedulePlan model does not match request model")
     shape = request.latent_shape
     if plan.source.shape != shape:
         raise ValueError(
@@ -485,32 +488,40 @@ def _run_generic_scheduled_context(
         raise RuntimeError("clean anchor or scheduled context already active")
 
     noise = None
-    src = None
+    src_f32 = None
     cell_g_5d = None
     patch_g_flat = None
     locked_cells = None
     locked_patches = None
     align_mask_5d = None
-    prev_grid = None
+    prev_grid_f32 = None
+    primed_packed_f32 = None
+    initialized_step = None
     active_step = None
 
     def _apply_step(z_model_next: torch.Tensor, step: int, next_sigma: float):
         nonlocal active_step
         if active_step != step:
             raise RuntimeError("scheduled post-step called out of sequence")
-        checked(prev_grid, z_model_next)
-        prev_f = prev_grid.float()
+        checked(z_model_next, z_model_next)
+        if (
+            z_model_next.shape != prev_grid_f32.shape
+            or z_model_next.device != prev_grid_f32.device
+        ):
+            raise ValueError("latent shape or device changed during scheduled step")
+        prev_f = prev_grid_f32
         model_f = z_model_next.float()
+        src_z = src_f32.to(dtype=z_model_next.dtype)
         z_next = (prev_f + cell_g_5d * (model_f - prev_f)).to(z_model_next.dtype)
 
         if plan.align_drift:
             if next_sigma == 0.0:
-                draft_ref = src
+                draft_ref = src_z
             else:
-                draft_mix = torch.lerp(
-                    src.float(), noise.float(), cell_g_5d * next_sigma
-                ).to(src.dtype)
-                draft_ref = torch.where(locked_cells, src, draft_mix)
+                draft_mix = torch.lerp(src_f32, noise, cell_g_5d * next_sigma).to(
+                    z_model_next.dtype
+                )
+                draft_ref = torch.where(locked_cells, src_z, draft_mix)
             probe = torch.where(locked_cells, z_model_next, z_next)
             mask = align_mask_5d
             if mask is None:
@@ -526,10 +537,11 @@ def _run_generic_scheduled_context(
                     per_frame=plan.align_per_frame,
                 )
 
-        z_next = torch.where(locked_cells, src, z_next)
+        z_next = torch.where(locked_cells, src_z, z_next)
         checked(z_model_next, z_next)
-        step_delta = float((z_next.float() - model_f).abs().mean())
-        denoiser.on_latent_replaced(pipe, step, step_delta)
+        step_delta = float((z_next.detach().float() - model_f.detach()).abs().mean())
+        if anchor is None:
+            denoiser.on_latent_replaced(pipe, step, step_delta)
         info["steps"].append(
             {
                 "step": step,
@@ -548,9 +560,9 @@ def _run_generic_scheduled_context(
         return _apply_step(grid, step, sigma)
 
     def prepare(module, args, kwargs):
-        nonlocal noise, src, cell_g_5d, patch_g_flat
+        nonlocal noise, src_f32, cell_g_5d, patch_g_flat
         nonlocal locked_cells, locked_patches, align_mask_5d
-        nonlocal prev_grid, active_step
+        nonlocal prev_grid_f32, primed_packed_f32, initialized_step, active_step
         _park_for_dit(pipe, module, args)
         i = scheduler.step_index or 0
         if "hidden_states" in kwargs:
@@ -560,14 +572,24 @@ def _run_generic_scheduled_context(
         else:
             raise ValueError("transformer call missing hidden_states")
         grid = denoiser.unpack_latents(raw_latents, request)
-        if i == 0:
-            noise = grid.clone()
+        if i == 0 and noise is None:
+            noise = grid.detach().float().clone()
         if i < program.start:
             active_step = None
             return
-        if i == program.start:
+        if active_step == i:
+            # Second pass of a 2-pass CFG step (e.g. uncond): never re-blend or
+            # overwrite info, but mirror primed initial latents into detached casts.
+            if initialized_step == i and primed_packed_f32 is not None:
+                raw_latents.copy_(
+                    primed_packed_f32.to(
+                        device=raw_latents.device, dtype=raw_latents.dtype
+                    )
+                )
+            return
+        if i == program.start and initialized_step is None:
             sigma = float(scheduler.sigmas[i])
-            src = checked(grid, plan.source.to(device=grid.device, dtype=grid.dtype))
+            src_f32 = plan.source.to(device=grid.device, dtype=torch.float32)
             cell_g_5d = plan.cell_schedule.to(device=grid.device, dtype=torch.float32)[
                 None, None
             ]
@@ -578,15 +600,13 @@ def _run_generic_scheduled_context(
             locked_patches = patch_g_flat == 0
             if plan._align_mask_3d is not None:
                 align_mask_5d = plan._align_mask_3d.to(device=grid.device)[None, None]
-            mixed = torch.lerp(src.float(), noise.float(), cell_g_5d * sigma).to(
-                grid.dtype
-            )
-            initial = torch.where(locked_cells, src, mixed)
-            checked(grid, initial)
+            mixed_f32 = torch.lerp(src_f32, noise, cell_g_5d * sigma)
+            initial_f32 = torch.where(locked_cells, src_f32, mixed_f32)
+            checked(initial_f32, initial_f32)
             info.update(
                 step=i,
                 sigma=sigma,
-                delta=float((initial.float() - grid.float()).abs().mean()),
+                delta=float((initial_f32 - grid.detach().float()).abs().mean()),
                 locked_patches=int(locked_patches.sum()),
                 partial_patches=int(((patch_g_flat > 0) & (patch_g_flat < 1)).sum()),
                 active_patches=int((patch_g_flat == 1).sum()),
@@ -594,12 +614,18 @@ def _run_generic_scheduled_context(
                 align_drift=plan.align_drift,
                 steps=[],
             )
-            packed_initial = denoiser.pack_latents(initial, request)
-            raw_latents.copy_(packed_initial)
+            primed_packed_f32 = (
+                denoiser.pack_latents(initial_f32, request).detach().clone()
+            )
+            raw_latents.copy_(
+                primed_packed_f32.to(device=raw_latents.device, dtype=raw_latents.dtype)
+            )
             if anchor is not None:
                 anchor.post = post_step
-            grid = initial
-        prev_grid = grid.clone()
+            initialized_step = i
+            prev_grid_f32 = initial_f32.detach().clone()
+        else:
+            prev_grid_f32 = grid.detach().float().clone()
         active_step = i
 
     had_instance_step = "step" in getattr(scheduler, "__dict__", {})
@@ -607,10 +633,21 @@ def _run_generic_scheduled_context(
     wrapped_scheduler = False
 
     def stepped(model_output, timestep, sample, *args, **kwargs):
-        result = orig_step(model_output, timestep, sample, *args, **kwargs)
-        if active_step is None:
-            return result
+        nonlocal primed_packed_f32
         step_now = active_step
+        effective_sample = sample
+        if (
+            step_now is not None
+            and step_now == initialized_step
+            and primed_packed_f32 is not None
+        ):
+            effective_sample = primed_packed_f32.to(
+                device=sample.device, dtype=sample.dtype
+            )
+            primed_packed_f32 = None
+        result = orig_step(model_output, timestep, effective_sample, *args, **kwargs)
+        if anchor is not None or step_now is None:
+            return result
         if scheduler.step_index != step_now + 1:
             raise RuntimeError("unexpected scheduler step index during scheduled step")
         model_next_raw = result[0] if isinstance(result, tuple) else result.prev_sample
@@ -624,9 +661,8 @@ def _run_generic_scheduled_context(
 
     pipe._lsp_schedule_active = True
     try:
-        if anchor is None:
-            scheduler.step = stepped
-            wrapped_scheduler = True
+        scheduler.step = stepped
+        wrapped_scheduler = True
         with transformer.register_forward_pre_hook(
             prepare, with_kwargs=True, prepend=True
         ):
@@ -658,6 +694,8 @@ def _run_scheduled_context(
         raise TypeError("plan must be a SchedulePlan")
     if not isinstance(info, dict):
         raise TypeError("info must be a mutable dict")
+    if plan.model is not None and plan.model != request.capability.model:
+        raise ValueError("SchedulePlan model does not match request model")
     active_denoiser = (
         denoiser
         if denoiser is not None

@@ -5,7 +5,7 @@ from typing import get_args
 
 from .community import community_only, community_source
 from .contracts import Model, Program, Request, ShotProgram, is_h3
-from .specs import get_registration
+from .specs import get_denoiser_adapter, get_registration
 
 
 def capabilities(model, *, backend="local"):
@@ -60,6 +60,7 @@ def preflight(
     audio=None,
     audio_hook=False,
     clean_anchor=False,
+    schedule_plan=False,
     capture=False,
     int8_offload=False,
 ):
@@ -83,6 +84,7 @@ def preflight(
             hook,
             audio_hook,
             clean_anchor,
+            schedule_plan,
             capture,
             int8_offload,
         )
@@ -127,12 +129,36 @@ def preflight(
         raise ValueError("semantic pictures require local MiniMax H3")
     if (hook and not support["python_hooks"]) or (capture and not support["capture"]):
         raise ValueError("hooks and capture require local execution")
-    if references and (timed or pictures or shot or cap.selections or clean_anchor):
+    if references and (
+        timed or pictures or shot or cap.selections or clean_anchor or schedule_plan
+    ):
         raise ValueError(
             "Ref2VA does not support keyframes, pictures, shot programs, attention selections or clean anchors"
         )
-    if clean_anchor and (not hook or not h3):
-        raise ValueError("clean anchors require a local H3 hook")
+    if schedule_plan and not hook:
+        raise ValueError("scheduled anchors require a local hook")
+    if schedule_plan and not h3:
+        if reg.denoiser is None and reg.denoiser_factory is None:
+            raise ValueError(
+                "scheduled anchors require a registered DenoiserHookAdapter"
+            )
+    elif clean_anchor:
+        if not hook:
+            raise ValueError("clean anchors require a local H3 hook")
+        if not h3:
+            has_clean_context = False
+            if reg.denoiser is not None:
+                has_clean_context = callable(
+                    getattr(reg.denoiser, "clean_context", None)
+                )
+            elif reg.denoiser_factory is not None:
+                try:
+                    denoiser = get_denoiser_adapter(cap.model)
+                except ImportError:
+                    denoiser = None
+                has_clean_context = callable(getattr(denoiser, "clean_context", None))
+            if not has_clean_context:
+                raise ValueError("clean anchors require a local H3 hook")
     if shot:
         if cap.program.op not in support["source_operations"]:
             raise TypeError("source clips must run locally on the GPU host")
@@ -270,11 +296,15 @@ def adapter_plan(
     if type(int8_offload) is not bool:
         raise TypeError("expected boolean input flags")
     anchor = False
+    has_schedule_plan = False
     if hook is not None:
         from .scene import _clean_anchor
 
         state = _clean_anchor(hook)
         anchor = state is not None
+        has_schedule_plan = (
+            anchor and getattr(state, "_schedule_plan", None) is not None
+        )
         program = request.capability.program
         if anchor and (
             state.seed != request.seed
@@ -301,6 +331,7 @@ def adapter_plan(
         audio=adapter_audio,
         audio_hook=audio_hook is not None,
         clean_anchor=anchor,
+        schedule_plan=has_schedule_plan,
         capture=capture,
         int8_offload=bool(int8_offload or getattr(adapter, "int8_offload", False)),
     )

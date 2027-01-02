@@ -291,30 +291,65 @@ def _denormalize_pixels(rgb: torch.Tensor, pixel_norm: PixelNormSpec) -> torch.T
     return rgb.byte()
 
 
+def _parse_scaling_shift(config) -> tuple[float, float]:
+    if config is None:
+        raise ValueError("VAE config is required for scaling_shift normalization")
+    raw_scaling = getattr(config, "scaling_factor", None)
+    if (
+        raw_scaling is None
+        or isinstance(raw_scaling, bool)
+        or not isinstance(raw_scaling, (int, float))
+    ):
+        raise ValueError("invalid VAE scaling_factor")
+    raw_shift = getattr(config, "shift_factor", 0.0)
+    if raw_shift is None:
+        raw_shift = 0.0
+    elif isinstance(raw_shift, bool) or not isinstance(raw_shift, (int, float)):
+        raise ValueError("invalid VAE shift_factor")
+    scaling = float(raw_scaling)
+    shift = float(raw_shift)
+    if not math.isfinite(scaling) or scaling <= 0 or not math.isfinite(shift):
+        raise ValueError("invalid VAE scaling_factor or shift_factor")
+    return scaling, shift
+
+
+def _parse_mean_std(z: torch.Tensor, config) -> tuple[torch.Tensor, torch.Tensor]:
+    if config is None or not (
+        hasattr(config, "latents_mean") and hasattr(config, "latents_std")
+    ):
+        raise ValueError("VAE config must provide latents_mean and latents_std")
+    raw_mean = config.latents_mean
+    raw_std = config.latents_std
+    if raw_mean is None or raw_std is None:
+        raise ValueError("invalid VAE normalization")
+    try:
+        mean_1d = z.new_tensor(raw_mean)
+        std_1d = z.new_tensor(raw_std)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise ValueError("invalid VAE normalization") from exc
+    if (
+        mean_1d.ndim != 1
+        or std_1d.ndim != 1
+        or mean_1d.numel() != z.shape[1]
+        or std_1d.numel() != z.shape[1]
+        or not torch.isfinite(mean_1d).all()
+        or not torch.isfinite(std_1d).all()
+        or not (std_1d > 0).all()
+    ):
+        raise ValueError("invalid VAE normalization")
+    return mean_1d.view(1, z.shape[1], 1, 1, 1), std_1d.view(1, z.shape[1], 1, 1, 1)
+
+
 def _normalize_latents(z: torch.Tensor, vae, codec: CodecSpec) -> torch.Tensor:
     config = getattr(vae, "config", None)
     source = codec.vae_stats_source
     if source == "none":
         return z
     if source == "config_mean_std":
-        if config is None or not (
-            hasattr(config, "latents_mean") and hasattr(config, "latents_std")
-        ):
-            raise ValueError("VAE config must provide latents_mean and latents_std")
-        mean = z.new_tensor(config.latents_mean).view(1, -1, 1, 1, 1)
-        std = z.new_tensor(config.latents_std).view(1, -1, 1, 1, 1)
-        if (
-            not torch.isfinite(mean).all()
-            or not torch.isfinite(std).all()
-            or not (std > 0).all()
-        ):
-            raise ValueError("invalid VAE normalization")
+        mean, std = _parse_mean_std(z, config)
         return (z - mean).div_(std)
     if source == "config_scaling_shift":
-        scaling = float(getattr(config, "scaling_factor", 1.0))
-        shift = float(getattr(config, "shift_factor", 0.0) or 0.0)
-        if not math.isfinite(scaling) or scaling <= 0 or not math.isfinite(shift):
-            raise ValueError("invalid VAE scaling_factor or shift_factor")
+        scaling, shift = _parse_scaling_shift(config)
         return (z - shift) * scaling
     raise ValueError(f"unsupported vae_stats_source: {source!r}")
 
@@ -325,24 +360,10 @@ def _denormalize_latents(z: torch.Tensor, vae, codec: CodecSpec) -> torch.Tensor
     if source == "none":
         return z
     if source == "config_mean_std":
-        if config is None or not (
-            hasattr(config, "latents_mean") and hasattr(config, "latents_std")
-        ):
-            raise ValueError("VAE config must provide latents_mean and latents_std")
-        mean = z.new_tensor(config.latents_mean).view(1, -1, 1, 1, 1)
-        std = z.new_tensor(config.latents_std).view(1, -1, 1, 1, 1)
-        if (
-            not torch.isfinite(mean).all()
-            or not torch.isfinite(std).all()
-            or not (std > 0).all()
-        ):
-            raise ValueError("invalid VAE normalization")
+        mean, std = _parse_mean_std(z, config)
         return z * std + mean
     if source == "config_scaling_shift":
-        scaling = float(getattr(config, "scaling_factor", 1.0))
-        shift = float(getattr(config, "shift_factor", 0.0) or 0.0)
-        if not math.isfinite(scaling) or scaling <= 0 or not math.isfinite(shift):
-            raise ValueError("invalid VAE scaling_factor or shift_factor")
+        scaling, shift = _parse_scaling_shift(config)
         return z / scaling + shift
     raise ValueError(f"unsupported vae_stats_source: {source!r}")
 

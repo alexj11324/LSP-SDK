@@ -4,6 +4,7 @@ import inspect
 import json
 import logging
 import os
+import sys
 import time
 from collections import Counter
 from contextlib import nullcontext
@@ -59,6 +60,16 @@ def _frame_digest(frames):
     return digest.hexdigest()
 
 
+_ADAPTER_OPTION_DEFAULTS = {
+    "first_frame": None,
+    "last_frame": None,
+    "pictures": None,
+    "references": None,
+    "int8_offload": False,
+    "audio": None,
+}
+
+
 def _invoke_adapter_factory(factory, model, options):
     """Invoke a registered adapter factory, forwarding only supported keyword options."""
     try:
@@ -73,11 +84,22 @@ def _invoke_adapter_factory(factory, model, options):
     for key, value in options.items():
         if key in params:
             accepted[key] = value
-        elif value is not None and value is not False:
+        elif value != _ADAPTER_OPTION_DEFAULTS.get(key):
             raise ValueError(
                 f"adapter factory for {model.id!r} does not accept option {key!r}"
             )
     return factory(model, **accepted)
+
+
+def _is_local_pipeline_adapter(adapter) -> bool:
+    if isinstance(adapter, DiffusersAdapter):
+        return True
+    base_mod = sys.modules.get("lsp.adapters.base")
+    if base_mod is not None:
+        pipeline_cls = getattr(base_mod, "PipelineAdapter", None)
+        if isinstance(pipeline_cls, type) and isinstance(adapter, pipeline_cls):
+            return True
+    return False
 
 
 def _stamp_pipe_model(pipe, model):
@@ -232,6 +254,8 @@ class DiffusersAdapter:
     def generate(self, request, callback, *, audio_latents=False):
         import torch
 
+        if type(audio_latents) is not bool:
+            raise TypeError("audio_latents must be a boolean")
         if is_h3(self.model):
             from .adapters.h3 import generate
 
@@ -243,6 +267,10 @@ class DiffusersAdapter:
                 references=self.references,
                 audio_latents=audio_latents,
                 **self.keyframes,
+            )
+        if audio_latents and not capabilities(self.model, backend="local")["audio"]:
+            raise ValueError(
+                f"audio latent control is not supported on {get_codec(self.model).name}"
             )
         if self.model.frames == 1:
             from .adapters.qwen_image import generate as generate_qwen
@@ -455,36 +483,34 @@ class Result:
                 if self.sample is not None:
                     model = self.sample.model
                     codec = get_codec(model)
+                    if codec.audio is None:
+                        raise ValueError(
+                            f"audio latents are not supported for video-only model {codec.name!r}"
+                        )
                 else:
                     req_model = (
                         self.metrics.get("request", {})
                         .get("capability", {})
                         .get("model", {})
                     )
-                    reg = None
-                    if isinstance(req_model, dict) and isinstance(
-                        req_model.get("id"), str
-                    ):
-                        reg = find_registration(
-                            req_model["id"],
-                            str(req_model.get("revision") or self.model_revision),
-                        )
-                    if reg is None:
-                        for key in list_registered_models():
-                            cand = get_registration(key)
-                            if (
-                                cand.model.revision == self.model_revision
-                                and cand.codec.audio is not None
-                            ):
-                                reg = cand
-                                break
-                    if reg is not None and reg.codec.audio is not None:
-                        codec = reg.codec
-                        req_frames = (
-                            req_model.get("frames")
-                            if isinstance(req_model, dict)
+                    if isinstance(req_model, dict) and req_model:
+                        req_id = req_model.get("id")
+                        req_rev = req_model.get("revision") or self.model_revision
+                        reg = (
+                            find_registration(req_id, str(req_rev))
+                            if isinstance(req_id, str)
                             else None
                         )
+                        if reg is None:
+                            raise ValueError(
+                                f"cannot save audio latents for unregistered model {req_id!r}"
+                            )
+                        if reg.codec.audio is None:
+                            raise ValueError(
+                                f"audio latents are not supported for video-only model {reg.codec.name!r}"
+                            )
+                        codec = reg.codec
+                        req_frames = req_model.get("frames")
                         if codec.is_valid_frames(req_frames):
                             model = model_with_frames(
                                 reg.key, frames=req_frames, exact=True
@@ -495,6 +521,30 @@ class Result:
                             )
                         else:
                             model = reg.model
+                    else:
+                        reg = None
+                        for key in list_registered_models():
+                            cand = get_registration(key)
+                            if cand.model.revision == self.model_revision:
+                                reg = cand
+                                break
+                        if reg is None:
+                            if self.model_revision:
+                                raise ValueError(
+                                    f"cannot save audio latents for unregistered model revision {self.model_revision!r}"
+                                )
+                        else:
+                            if reg.codec.audio is None:
+                                raise ValueError(
+                                    f"audio latents are not supported for video-only model {reg.codec.name!r}"
+                                )
+                            codec = reg.codec
+                            if codec.is_valid_frames(len(self.frames)):
+                                model = model_with_frames(
+                                    reg.key, frames=len(self.frames), exact=True
+                                )
+                            else:
+                                model = reg.model
                 default_fps = codec.fps if codec is not None else 24
                 default_sr = (
                     codec.audio.sample_rate
@@ -657,7 +707,7 @@ class Runtime:
 
     def plan(self, request, *, hook=None, audio_hook=None, capture=False, source=None):
         """Resolve the effective workflow without loading model weights."""
-        if audio_hook is not None and not isinstance(self.adapter, DiffusersAdapter):
+        if audio_hook is not None and not _is_local_pipeline_adapter(self.adapter):
             raise TypeError("audio hooks require a local Diffusers adapter")
         return adapter_plan(
             self.adapter,
@@ -807,9 +857,9 @@ class Runtime:
         )
         capture_audio = (
             capture
-            and isinstance(self.adapter, DiffusersAdapter)
+            and _is_local_pipeline_adapter(self.adapter)
             and has_audio
-            and getattr(self.adapter, "audio", False)
+            and getattr(self.adapter, "audio", has_audio)
             and pipe_has_audio_decode
         )
 

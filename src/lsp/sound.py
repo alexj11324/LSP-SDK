@@ -331,17 +331,25 @@ def _decode_tensor(audio_vae, z: torch.Tensor) -> torch.Tensor:
     return decoded
 
 
-def _prepare_waveform(waveform: torch.Tensor) -> torch.Tensor:
+def _prepare_waveform(
+    waveform: torch.Tensor, *, channels: int = H3_AUDIO_CHANNELS
+) -> torch.Tensor:
     if not isinstance(waveform, torch.Tensor):
         raise TypeError("waveform must be a torch.Tensor")
     if waveform.dtype != torch.float32:
         raise ValueError("waveform must have dtype float32")
-    if waveform.ndim != 2 or waveform.shape[0] not in (1, 2) or waveform.shape[1] < 1:
-        raise ValueError("waveform must be nonempty mono [1, N] or stereo [2, N]")
+    if (
+        waveform.ndim != 2
+        or waveform.shape[0] not in (1, channels)
+        or waveform.shape[1] < 1
+    ):
+        raise ValueError(
+            f"waveform must be nonempty mono [1, N] or {channels}-channel [{channels}, N]"
+        )
     if not torch.isfinite(waveform).all():
         raise ValueError("waveform contains non-finite samples")
-    if waveform.shape[0] == 1:
-        return waveform.expand(H3_AUDIO_CHANNELS, -1).contiguous()
+    if waveform.shape[0] == 1 and channels > 1:
+        return waveform.expand(channels, -1).contiguous()
     return waveform.contiguous()
 
 
@@ -366,21 +374,24 @@ def _align_waveform_samples(stereo: torch.Tensor, target_samples: int) -> torch.
     return torch.cat((stereo, tail * taper), dim=1).contiguous()
 
 
-def _parse_channels(channels) -> tuple[int, ...]:
+def _parse_channels(
+    channels, *, num_channels: int = H3_AUDIO_CHANNELS
+) -> tuple[int, ...]:
+    n_ch = _require_int(num_channels, "num_channels", minimum=1)
     if channels is None:
-        return (0, 1)
+        return tuple(range(n_ch))
     if type(channels) is int:
-        if channels not in (0, 1):
-            raise ValueError("channel index must be 0 or 1")
+        if not 0 <= channels < n_ch:
+            raise ValueError(f"channel index must be in [0, {n_ch})")
         return (channels,)
     if isinstance(channels, (list, tuple, set)):
         selected = tuple(channels)
         if (
             not selected
-            or any(type(c) is not int or c not in (0, 1) for c in selected)
+            or any(type(c) is not int or not 0 <= c < n_ch for c in selected)
             or len(set(selected)) != len(selected)
         ):
-            raise ValueError("channels must be unique indices from {0, 1}")
+            raise ValueError(f"channels must be unique indices in [0, {n_ch})")
         return tuple(sorted(selected))
     raise TypeError("channels must be None, an int, or a sequence of channel indices")
 
@@ -425,8 +436,9 @@ def audio_release(
     total: int = H3_AUDIO_LATENT_FRAMES,
     ramp: int = 0,
     channels=None,
+    num_channels: int = H3_AUDIO_CHANNELS,
 ) -> torch.Tensor:
-    """Build a ``[2, total]`` float32 release map in ``[0, 1]``.
+    """Build a ``[num_channels, total]`` float32 release map in ``[0, 1]``.
 
     ``0`` strictly locks unselected spans and channels. Positive values open target
     windows ``(start, stop)`` or ``(start, stop, level)`` with an optional boundary
@@ -434,8 +446,9 @@ def audio_release(
     """
     n_total = _require_int(total, "total", minimum=1)
     n_ramp = _require_int(ramp, "ramp", minimum=0)
-    selected_channels = _parse_channels(channels)
-    release = torch.zeros((H3_AUDIO_CHANNELS, n_total), dtype=torch.float32)
+    n_channels = _require_int(num_channels, "num_channels", minimum=1)
+    selected_channels = _parse_channels(channels, num_channels=n_channels)
+    release = torch.zeros((n_channels, n_total), dtype=torch.float32)
     for item in windows:
         if not isinstance(item, (tuple, list)) or len(item) not in (2, 3):
             raise ValueError(
@@ -538,15 +551,17 @@ class AudioSample:
         codec, audio_spec = _require_audio_codec(self.model)
         resolved_fps = codec.fps if fps is None else fps
         expected_slots = audio_spec.audio_latents(self.model.frames, codec.fps)
-        save_model = self.model if self.frames == expected_slots else None
-        return saver(
-            self.grid,
-            path,
-            model=save_model,
-            fps=resolved_fps,
-            sample_rate=self.sample_rate,
-            latent_rate=self.latent_rate,
-        )
+        save_kwargs = {
+            "model": self.model,
+            "fps": resolved_fps,
+            "sample_rate": self.sample_rate,
+            "latent_rate": self.latent_rate,
+        }
+        if _accepts_kwarg(saver, "allow_variable_frames"):
+            save_kwargs["allow_variable_frames"] = self.frames != expected_slots
+        elif self.frames != expected_slots:
+            save_kwargs["model"] = None
+        return saver(self.grid, path, **save_kwargs)
 
     @classmethod
     def load(
@@ -555,6 +570,7 @@ class AudioSample:
         *,
         expected_digest: str | None = None,
         model: Model | None = None,
+        allow_variable_frames: bool = False,
     ) -> AudioSample:
         """Load persisted audio latents via ``lsp.audio.load_audio_latents``."""
         from . import audio as audio_mod
@@ -564,7 +580,10 @@ class AudioSample:
             raise NotImplementedError(
                 "lsp.audio.load_audio_latents is not available in this build"
             )
-        tensor, meta = loader(path, expected_digest=expected_digest, model=model)
+        load_kwargs = {"expected_digest": expected_digest, "model": model}
+        if allow_variable_frames and _accepts_kwarg(loader, "allow_variable_frames"):
+            load_kwargs["allow_variable_frames"] = True
+        tensor, meta = loader(path, **load_kwargs)
         if model is not None:
             expected_model = model
         else:
@@ -589,10 +608,11 @@ class AudioSample:
                             "invalid audio latents frames metadata"
                         ) from exc
                     base_codec = get_codec(expected_model)
-                    if base_codec.is_valid_frames(meta_frames):
-                        expected_model = model_with_frames(
-                            expected_model, frames=meta_frames, exact=True
-                        )
+                    if not base_codec.is_valid_frames(meta_frames):
+                        raise ValueError("invalid audio latents frames metadata")
+                    expected_model = model_with_frames(
+                        expected_model, frames=meta_frames, exact=True
+                    )
         _, audio_spec = _require_audio_codec(expected_model)
         sample_rate = audio_spec.sample_rate
         latent_rate = audio_spec.latent_rate
@@ -725,7 +745,7 @@ def encode_audio(
     device, _dtype, mean, std = _validate_audio_vae(
         audio_vae, require_encode=True, audio_spec=audio_spec
     )
-    stereo = _prepare_waveform(waveform)
+    stereo = _prepare_waveform(waveform, channels=audio_spec.channels)
     hop = audio_spec.hop_samples
     target_slots: int | None = None
     if align_to_slots:
@@ -1120,7 +1140,13 @@ def reuse_audio(
     alpha = _require_real(
         strength, "strength", minimum=0.0, maximum=1.0, strict_min=True
     )
-    release = audio_release(windows, total=donor.frames, ramp=ramp, channels=channels)
+    release = audio_release(
+        windows,
+        total=donor.frames,
+        ramp=ramp,
+        channels=channels,
+        num_channels=donor.shape[0],
+    )
     if not (release > 0).any():
         raise ValueError("reuse_audio requires at least one nonempty window")
     weight_cpu = (release * alpha)[:, None, :].contiguous()
@@ -1328,7 +1354,7 @@ def refine_audio(
     delta_limit = _require_real(max_delta, "max_delta", minimum=0.0, strict_min=True)
     if loss_fn is not None and not callable(loss_fn):
         raise TypeError("loss_fn must be callable")
-    target_stereo = _prepare_waveform(target_waveform)
+    target_stereo = _prepare_waveform(target_waveform, channels=audio_spec.channels)
     hop = audio_spec.hop_samples
     expected_samples = sample.frames * hop
     if target_stereo.shape[1] != expected_samples:
