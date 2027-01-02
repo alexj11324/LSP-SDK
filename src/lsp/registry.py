@@ -15,16 +15,28 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field
 
 from .contracts import (
-    MODELS,
     Capability,
     Contract,
     Inputs,
     Model,
     Request,
     ShotProgram,
-    is_h3,
 )
 from .runtime import Runtime, _sdk_digest
+from .specs import get_codec, get_registration, is_registered_model
+
+
+def _same_model_family(left: object, right: object) -> bool:
+    if not isinstance(left, Model) or not isinstance(right, Model):
+        return False
+    if left == right:
+        return True
+    try:
+        reg_left = get_registration(left)
+        reg_right = get_registration(right)
+    except (TypeError, ValueError):
+        return False
+    return reg_left.key == reg_right.key and reg_left.codec.variable_duration
 
 
 class _Identity(Contract):
@@ -125,7 +137,7 @@ class LocalProgram:
             or schema.model_config.get("extra") != "forbid"
         ):
             raise ValueError("expected a strict input model forbidding extra fields")
-        if self.model not in MODELS.values() and not is_h3(self.model):
+        if not is_registered_model(self.model):
             raise ValueError("unsupported local program model")
         description = json.dumps(schema.model_json_schema(), sort_keys=True).encode()
 
@@ -326,10 +338,8 @@ class Registry:
                 or type(capture) is not bool
             ):
                 raise ValueError("invalid seed or capture")
-            if (
-                runtime is not None
-                and runtime.adapter.model != program.model
-                and not (is_h3(runtime.adapter.model) and is_h3(program.model))
+            if runtime is not None and not _same_model_family(
+                runtime.adapter.model, program.model
             ):
                 raise ValueError("local runtime model mismatch")
             validated = local.input_schema.model_validate_json(
@@ -377,8 +387,9 @@ class Registry:
         if isinstance(caps[0].program, ShotProgram) != (source is not None):
             raise ValueError("provide a source only for shot programs")
         if runtime is None:
+            codec = get_codec(program.model)
             local_kwargs = (
-                {"frames": program.model.frames} if is_h3(program.model) else {}
+                {"frames": program.model.frames} if codec.variable_duration else {}
             )
             runtime = Runtime.local(
                 program.model.id, program.model.revision, **local_kwargs
@@ -411,7 +422,9 @@ class Registry:
                     raise RuntimeError("missing intermediate shot capture")
                 prog = request.capability.program
                 count = request.capability.model.frames
-                fps = step_res.metrics.get("fps", 24)
+                fps = step_res.metrics.get(
+                    "fps", get_codec(request.capability.model).fps
+                )
                 if prog.op == "continue":
                     cut = prog.after_frames or count
                     overlap = prog.overlap

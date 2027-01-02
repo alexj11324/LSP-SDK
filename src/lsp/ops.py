@@ -182,9 +182,22 @@ def _align_release_to_patches(levels: torch.Tensor) -> torch.Tensor:
     return torch.where(cell_locked, torch.zeros_like(levels), levels)
 
 
-def time_at(index, frames, *, clock: Literal["auto", "uniform", "h3_latent"] = "auto"):
+def time_at(
+    index,
+    frames,
+    *,
+    clock: Literal["auto", "uniform", "h3_latent"] = "auto",
+    codec=None,
+):
     if clock not in ("auto", "uniform", "h3_latent"):
         raise ValueError("clock must be 'auto', 'uniform', or 'h3_latent'")
+    if codec is not None:
+        from .specs import CodecSpec
+
+        if not isinstance(codec, CodecSpec):
+            raise TypeError("codec must be a CodecSpec")
+        if clock == "auto":
+            return codec.time_at(index, frames)
     if clock == "uniform":
         return index / max(frames - 1, 1)
     if clock == "h3_latent":
@@ -196,14 +209,19 @@ def time_at(index, frames, *, clock: Literal["auto", "uniform", "h3_latent"] = "
     return index / max(frames - 1, 1)
 
 
-def _regions(x, inputs):
+def _regions(x, inputs, *, codec=None):
+    if codec is not None:
+        from .specs import CodecSpec
+
+        if not isinstance(codec, CodecSpec):
+            raise TypeError("codec must be a CodecSpec")
     _, _, frames, h, w = x.shape
     l, t, r, b = inputs.target_region
     width, height = math.ceil((r - l) * w), math.ceil((b - t) * h)
 
     for i in range(frames):
         cx, cy = (
-            center(inputs.path, time_at(i, frames))
+            center(inputs.path, time_at(i, frames, codec=codec))
             if inputs.path
             else ((l + r) / 2, (t + b) / 2)
         )
@@ -214,19 +232,19 @@ def _regions(x, inputs):
         yield dst, (..., i, slice(sy, sy + height), slice(sx, sx + width))
 
 
-def region_mask(x, inputs):
+def region_mask(x, inputs, *, codec=None):
     mask = torch.zeros((1, 1, *x.shape[2:]), device=x.device, dtype=torch.bool)
-    for dst, _ in _regions(x, inputs):
+    for dst, _ in _regions(x, inputs, codec=codec):
         mask[dst] = True
     return mask
 
 
-def intervene(x, inputs, program, sigma, generator):
+def intervene(x, inputs, program, sigma, generator, *, codec=None):
     checked(x, x)
-    mask = region_mask(x, inputs)
+    mask = region_mask(x, inputs, codec=codec)
     if program.op == "transport":
         other = x.clone()
-        for dst, src in _regions(x, inputs):
+        for dst, src in _regions(x, inputs, codec=codec):
             other[dst] = x[src]
         return blend(x, other, mask, program.strength)
     if (

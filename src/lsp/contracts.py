@@ -117,48 +117,47 @@ class Model(Contract):
     layout: str
     frames: int
     scheduler: str
-    license: Literal["Apache-2.0", "minimax-h3-community-license-agreement"] = (
+    license: Annotated[str, Field(min_length=1, max_length=128, pattern=r"\S")] = (
         "Apache-2.0"
     )
     hook: Literal["denoise.post_step"] = "denoise.post_step"
 
     def grid_shape(self, size):
-        if size != (384, 256) and not (
-            self.scheduler == "MiniMaxH3Scheduler" and size == (1344, 768)
-        ):
-            raise ValueError("unsupported model resolution")
-        if self.scheduler == "MiniMaxH3Scheduler":
-            width, height = size
-            return (1, 24, h3_video_latents(self.frames), height // 16, width // 16)
-        return (1, 64, 1, 16, 24) if self.frames == 1 else (1, 16, 5, 32, 48)
+        from .specs import get_codec
 
+        return get_codec(self).grid_shape(self.frames, size)
+
+
+_H3_PINNED_MODEL = Model(
+    id="MiniMaxAI/MiniMax-H3",
+    revision="12253298adb81e36757eabebb81d2ba1c0cc70cc",
+    adapter="minimax-h3@0.1.0",
+    layout="BCTHW",
+    frames=124,
+    scheduler="MiniMaxH3Scheduler",
+    license="minimax-h3-community-license-agreement",
+)
+_QWEN_PINNED_MODEL = Model(
+    id="Qwen/Qwen-Image",
+    revision="75e0b4be04f60ec59a75f475837eced720f823b6",
+    adapter="qwen-image@0.1.0",
+    layout="B(H/16 W/16)C",
+    frames=1,
+    scheduler="FlowMatchEulerDiscreteScheduler",
+)
+_WAN_PINNED_MODEL = Model(
+    id="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+    revision="0fad780a534b6463e45facd96134c9f345acfa5b",
+    adapter="wan@0.1.0",
+    layout="BCTHW",
+    frames=17,
+    scheduler="UniPCMultistepScheduler",
+)
 
 MODELS = {
-    "minimax-h3": Model(
-        id="MiniMaxAI/MiniMax-H3",
-        revision="12253298adb81e36757eabebb81d2ba1c0cc70cc",
-        adapter="minimax-h3@0.1.0",
-        layout="BCTHW",
-        frames=124,
-        scheduler="MiniMaxH3Scheduler",
-        license="minimax-h3-community-license-agreement",
-    ),
-    "qwen-image": Model(
-        id="Qwen/Qwen-Image",
-        revision="75e0b4be04f60ec59a75f475837eced720f823b6",
-        adapter="qwen-image@0.1.0",
-        layout="B(H/16 W/16)C",
-        frames=1,
-        scheduler="FlowMatchEulerDiscreteScheduler",
-    ),
-    "wan": Model(
-        id="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
-        revision="0fad780a534b6463e45facd96134c9f345acfa5b",
-        adapter="wan@0.1.0",
-        layout="BCTHW",
-        frames=17,
-        scheduler="UniPCMultistepScheduler",
-    ),
+    "minimax-h3": _H3_PINNED_MODEL,
+    "qwen-image": _QWEN_PINNED_MODEL,
+    "wan": _WAN_PINNED_MODEL,
 }
 
 
@@ -166,8 +165,8 @@ def is_h3(model: object) -> bool:
     """Return True iff ``model`` matches the pinned MiniMax-H3 contract with valid duration."""
     if not isinstance(model, Model):
         return False
-    base = MODELS["minimax-h3"]
-    return (
+    base = _H3_PINNED_MODEL
+    if not (
         model.id == base.id
         and model.revision == base.revision
         and model.adapter == base.adapter
@@ -176,7 +175,11 @@ def is_h3(model: object) -> bool:
         and model.license == base.license
         and model.hook == base.hook
         and is_valid_h3_frames(model.frames)
-    )
+    ):
+        return False
+    from .specs import is_registered_model
+
+    return is_registered_model(model)
 
 
 def h3_model(
@@ -186,7 +189,11 @@ def h3_model(
     exact: bool = False,
 ) -> Model:
     """Return a pinned MiniMax-H3 ``Model`` contract for the requested duration."""
-    return MODELS["minimax-h3"].model_copy(
+    from .specs import is_registered_model
+
+    if not is_registered_model(_H3_PINNED_MODEL):
+        raise ValueError("unknown model 'minimax-h3'")
+    return _H3_PINNED_MODEL.model_copy(
         update={"frames": h3_frames(seconds, frames=frames, exact=exact)}
     )
 
@@ -226,7 +233,9 @@ class Inputs(Contract):
     scales: tuple[Annotated[float, Field(gt=0)], ...] = Field(
         default=(), max_length=H3_MAX_FRAMES
     )
-    resolution: Literal["384x256", "1344x768"] = "384x256"
+    resolution: Annotated[str, Field(pattern=r"^[1-9]\d{1,3}x[1-9]\d{1,3}$")] = (
+        "384x256"
+    )
     protect: tuple[Track, ...] = Field(default=(), max_length=8)
     rigid_layers: tuple[RigidLayer, ...] = Field(default=(), max_length=4)
     regions: tuple[EditRegion, ...] = Field(default=(), max_length=16)
@@ -380,9 +389,12 @@ class Capability(Contract):
 
     @model_validator(mode="after")
     def compatible(self):
-        h3 = is_h3(self.model)
-        if self.model not in MODELS.values() and not h3:
+        from .specs import get_codec, is_registered_model
+
+        if not is_registered_model(self.model):
             raise ValueError("unsupported model, revision, license or adapter")
+        h3 = is_h3(self.model)
+        codec = get_codec(self.model)
         if isinstance(self.program, ShotProgram):
             if not h3 or (
                 self.attention is not None
@@ -438,7 +450,7 @@ class Capability(Contract):
             if (
                 isinstance(steering, H3Attention)
                 and steering.history is not None
-                and steering.history >= h3_video_latents(self.model.frames)
+                and steering.history >= codec.video_latents(self.model.frames)
             ):
                 raise ValueError("attention history exceeds model latent frames")
             if isinstance(steering, TextCue) and steering.frames[1] > self.model.frames:
@@ -567,9 +579,15 @@ class Request(Contract):
                 )
         elif self.inputs.protect or self.inputs.rigid_layers or self.inputs.regions:
             raise ValueError("subject tracks and edit regions require a shot program")
+        from .specs import get_codec
+
+        codec = get_codec(self.capability.model)
+        if self.inputs.size not in codec.supported_resolutions:
+            raise ValueError("unsupported model resolution")
+        patch_h, patch_w = codec.grid_patch_size[1], codec.grid_patch_size[2]
         for selection in self.capability.selections:
             _, _, right, bottom = selection.mask_xyxy
-            if right > width // 2 or bottom > height // 2:
+            if right > width // patch_w or bottom > height // patch_h:
                 raise ValueError("attention patch box exceeds requested resolution")
             if (
                 isinstance(selection, TextCue)
@@ -586,7 +604,7 @@ class Request(Contract):
         )
         if any(at >= max_frames for at, *_ in tracks):
             raise ValueError("track frame index exceeds model frame count")
-        if is_h3(self.capability.model) and len(self.inputs.path) > max_frames:
+        if self.capability.model.frames > 1 and len(self.inputs.path) > max_frames:
             raise ValueError("path length exceeds model frame count")
         if self.inputs.goal and len(self.inputs.goal.targets) > max_frames:
             raise ValueError("motion goal targets exceed model frame count")

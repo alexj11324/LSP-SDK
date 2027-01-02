@@ -2,6 +2,17 @@ from .contracts import MODELS, Capability, Inputs, Request, h3_frames, h3_model,
 from .goals import MotionGoal, PathTarget
 from .registry import LocalProgram, Registry, ShotSequence, ShotStep
 from .runtime import ModelAdapter, Runtime
+from .specs import (
+    AudioCodecSpec,
+    CodecSpec,
+    ModelRegistration,
+    PixelNormSpec,
+    find_registration,
+    get_codec,
+    get_model,
+    register_model,
+    unregister_model,
+)
 from .support import capabilities, preflight
 
 
@@ -33,12 +44,16 @@ def run(name, version, *, directory, expected_digest, **options):
 
 __all__ = [
     "MODELS",
+    "AudioCodecSpec",
     "Capability",
+    "CodecSpec",
     "Inputs",
     "LocalProgram",
     "ModelAdapter",
+    "ModelRegistration",
     "MotionGoal",
     "PathTarget",
+    "PixelNormSpec",
     "Registry",
     "Request",
     "Runtime",
@@ -47,10 +62,15 @@ __all__ = [
     "analyze",
     "capabilities",
     "export",
+    "find_registration",
     "from_views",
+    "get_codec",
+    "get_model",
     "h3_frames",
     "h3_model",
     "is_h3",
     "preflight",
+    "register_model",
     "run",
+    "unregister_model",
 ]
