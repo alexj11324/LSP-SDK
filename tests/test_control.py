@@ -673,3 +673,216 @@ class ControlTests(unittest.TestCase):
                 self.assertIsNone(r_muted.audio)
                 self.assertIsNone(r_muted.audio_latents)
                 self.assertEqual(r_muted.metrics["audio_source"], "silent")
+
+    def test_grade_preserves_soft_matte_defaults_hygiene_respects_protect_and_leak_guard(
+        self,
+    ):
+        from lsp.control import _soft_mask
+        from lsp.scene import _pixel_stats
+
+        frames = np.full((5, 64, 64, 3), 80, dtype=np.uint8)
+        # Realistic SAM2 sigmoid matte: non-zero background tails (1e-4..0.15) across the entire
+        # background, plus continuous foreground transition on [0.5, 1.0]: 0.625 -> 0.25, 0.75 -> 0.50, 1.0 -> 1.0.
+        rng = np.random.default_rng(17)
+        soft_matte = rng.uniform(1e-4, 0.15, size=(5, 64, 64)).astype(np.float32)
+        soft_matte[:, 16:48, 16:48] = 0.625
+        soft_matte[:, 20:44, 20:44] = 0.75
+        soft_matte[:, 24:40, 24:40] = 1.00
+
+        stem = torch.nn.Conv3d(3, 3, 3, bias=False)
+        with torch.no_grad():
+            stem.weight.zero_()
+            stem.weight[:, :, 2, 1, 1] = torch.eye(3)
+        rgb = torch.from_numpy(frames).permute(3, 0, 1, 2)[None].float()
+        mean, std = _pixel_stats(rgb)
+        features = (rgb / 255.0 - mean) / std
+
+        scene = lsp.analyze(frames, subjects={"lead": soft_matte}, device="cpu")
+        lead = scene.find("lead")
+
+        # 1. _soft_mask suppresses SAM2 sigmoid background tails (< 0.5 -> strictly 0.0),
+        #    preserves continuous [0.5, 1.0] -> [0.0, 1.0] foreground ramp, preserves raw [0, 1]
+        #    for explicit non-Subject masks, and rejects invalid shapes/values!
+        sm = _soft_mask(lead, (5, 64, 64))
+        self.assertEqual(sm.dtype, torch.float32)
+        self.assertAlmostEqual(float(sm[0, 17, 17]), 0.25)
+        self.assertAlmostEqual(float(sm[0, 21, 21]), 0.50)
+        self.assertAlmostEqual(float(sm[0, 32, 32]), 1.00)
+        bg_mask = torch.from_numpy(soft_matte < 0.5)
+        self.assertTrue((sm[bg_mask] == 0.0).all())
+        # Explicit float THW mask preserves raw [0, 1] without remapping.
+        explicit_soft = np.full((5, 64, 64), 0.25, dtype=np.float32)
+        self.assertAlmostEqual(
+            float(_soft_mask(explicit_soft, (5, 64, 64))[0, 0, 0]), 0.25
+        )
+        # Mismatched Subject frame count / spatial shape fails closed.
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            _soft_mask(lead, (4, 64, 64))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            _soft_mask(lead, (5, 32, 64))
+        for bad_mask in (
+            np.full((5, 64, 64), 1.5, dtype=np.float32),
+            np.full((5, 64, 64), -0.1, dtype=np.float32),
+            np.full((5, 64, 64), np.nan, dtype=np.float32),
+            np.zeros((4, 64, 64), dtype=np.float32),
+            torch.zeros((5, 64, 64), dtype=torch.complex64),
+        ):
+            with self.assertRaises(ValueError):
+                _soft_mask(bad_mask, (5, 64, 64))
+
+        # 2. Default masked grade enables feather=2.0 and highlight_rolloff=True;
+        #    layers.support stays strictly on foreground (ZERO SAM2 background tail poisoning!).
+        layers_default = scene.compile(stem, grade={"mask": lead, "exposure": 1.0})
+        report_default = layers_default.report()["grade"]
+        self.assertEqual(report_default["feather"], 2.0)
+        self.assertIs(report_default["highlight_rolloff"], True)
+        self.assertTrue(bool(layers_default.support[0, 17, 17]))
+        self.assertFalse(bool(layers_default.support[bg_mask].any()))
+        out_def = layers_default.taps[0](features, 0)
+        self.assertTrue(
+            torch.equal(
+                out_def[bg_mask[None, None].expand_as(features)],
+                features[bg_mask[None, None].expand_as(features)],
+            )
+        )
+
+        # 3. Small subject with SAM2 background tails + default feather=2.0 has ZERO background bleed!
+        small_matte = rng.uniform(1e-4, 0.15, size=(5, 64, 64)).astype(np.float32)
+        small_matte[:, 30:34, 30:34] = 1.0
+        small_scene = lsp.analyze(frames, subjects={"small": small_matte}, device="cpu")
+        small_layers = small_scene.compile(
+            stem, grade={"mask": small_scene.find("small"), "exposure": 1.0}
+        )
+        small_bg = torch.from_numpy(small_matte < 0.5)
+        self.assertFalse(bool(small_layers.support[small_bg].any()))
+        small_out = small_layers.taps[0](features, 0)
+        self.assertTrue(
+            torch.equal(
+                small_out[small_bg[None, None].expand_as(features)],
+                features[small_bg[None, None].expand_as(features)],
+            )
+        )
+
+        # 4. Full-frame grade (mask=None OR explicit all-ones mask, no protect) defaults
+        #    highlight_rolloff=True without extra feather.
+        for g_spec in (
+            {"exposure": 1.0},
+            {"mask": np.ones((5, 64, 64), dtype=np.float32), "exposure": 1.0},
+        ):
+            layers_full = scene.compile(stem, grade=g_spec)
+            report_full = layers_full.report()["grade"]
+            self.assertIs(report_full["highlight_rolloff"], True)
+            self.assertNotIn("feather", report_full)
+
+        # 5. Explicit overrides feather=0.0, highlight_rolloff=False prove continuous foreground
+        #    matte values (0.625->0.25, 0.75->0.50) are preserved AND SAM2 background tails have
+        #    ZERO bleed even with feather=0.0!
+        layers_soft_raw = scene.compile(
+            stem,
+            grade={
+                "mask": lead,
+                "exposure": 1.0,
+                "feather": 0.0,
+                "highlight_rolloff": False,
+            },
+        )
+        out_raw = layers_soft_raw.taps[0](features, 0)
+        delta_core = float(
+            (out_raw[0, 0, 0, 32, 32] - features[0, 0, 0, 32, 32]).item()
+        )
+        delta_half = float(
+            (out_raw[0, 0, 0, 21, 21] - features[0, 0, 0, 21, 21]).item()
+        )
+        delta_qtr = float((out_raw[0, 0, 0, 17, 17] - features[0, 0, 0, 17, 17]).item())
+        self.assertGreater(delta_core, 0.1)
+        self.assertAlmostEqual(delta_half, 0.5 * delta_core, places=4)
+        self.assertAlmostEqual(delta_qtr, 0.25 * delta_core, places=4)
+        self.assertTrue(
+            torch.equal(
+                out_raw[bg_mask[None, None].expand_as(features)],
+                features[bg_mask[None, None].expand_as(features)],
+            )
+        )
+
+        # 6. source_protected strictly vetoes graded pixels (exact 0 change even with default feather=2.0).
+        protect = np.zeros((5, 64, 64), dtype=bool)
+        protect[:, 24:40, 24:32] = True
+        layers_prot = scene.compile(
+            stem, protect=protect, grade={"mask": lead, "exposure": 1.0}
+        )
+        out_prot = layers_prot.taps[0](features, 0)
+        prot_t = torch.from_numpy(protect)[None, None].expand_as(features)
+        self.assertTrue(torch.equal(out_prot[prot_t], features[prot_t]))
+        self.assertFalse(bool(layers_prot.support[0, 32, 28]))
+        self.assertTrue(bool(layers_prot.support[0, 32, 36]))
+
+        # 7. auto_repair=True with SAM2 background sigmoid tails STILL leaves background unprotected!
+        from PIL import Image
+
+        from lsp import MODELS
+        from lsp.scene import Sample
+
+        model = MODELS["minimax-h3"]
+        clip124 = np.zeros((124, 256, 384, 3), dtype=np.uint8)
+        sam2_tail_matte = rng.uniform(1e-4, 0.15, size=(124, 256, 384)).astype(
+            np.float32
+        )
+        sam2_tail_matte[:, 100:140, 170:210] = 0.95
+        scene_ar = lsp.analyze(
+            clip124, subjects={"lead": sam2_tail_matte}, device="cpu"
+        )
+        vae_ar = torch.nn.Module()
+        vae_ar.encoder = torch.nn.Module()
+        vae_ar.encoder.conv_in = torch.nn.Conv3d(3, 3, 3, bias=False)
+        sample_ar = Sample(model, torch.zeros(model.grid_shape((384, 256))))
+        decoded_ar = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+        seen_protect = []
+
+        def spy_auto_repair(vae_arg, sample_arg, frames_arg, *, protect):
+            seen_protect.append(protect.clone())
+            return sample_arg, {"applied": False}
+
+        with (
+            patch("lsp.control.encode", return_value=sample_ar),
+            patch("lsp.control.decode", return_value=decoded_ar),
+            patch("lsp.repair.auto_repair", side_effect=spy_auto_repair),
+        ):
+            scene_ar.render(
+                grade={"mask": scene_ar.find("lead"), "exposure": 1.0},
+                auto_repair=True,
+                vae=vae_ar,
+            )
+        self.assertEqual(len(seen_protect), 1)
+        ar_bg = torch.from_numpy(sam2_tail_matte < 0.5)
+        self.assertFalse(bool(seen_protect[0][ar_bg].any()))
+        self.assertTrue(bool(seen_protect[0][:, 100:140, 170:210].all()))
+
+        # 8. Scene.render rejects leaked Subject AND invalid non-Subject grade mask BEFORE loading VAE.
+        leaked_matte = np.zeros((124, 256, 384), dtype=np.float32)
+        leaked_matte[:100, 112:144, 176:208] = 1.0
+        leaked_matte[100:, 20:236, 40:344] = 1.0
+        scene_leaked = lsp.analyze(
+            clip124,
+            subjects={"lead": (176, 112, 208, 144)},
+            tracker=lambda c, b, *, device: leaked_matte.copy(),
+            device="cpu",
+        )
+        with (
+            patch("lsp.control._render") as render_mock,
+            self.assertRaisesRegex(ValueError, "leaked tracking masks"),
+        ):
+            scene_leaked.render(
+                grade={"mask": scene_leaked.find("lead"), "exposure": 1.0}
+            )
+        render_mock.assert_not_called()
+        with (
+            patch("lsp.control._render") as render_mock,
+            self.assertRaisesRegex(ValueError, "matching THW mask"),
+        ):
+            scene_leaked.render(
+                grade={
+                    "mask": np.full((124, 256, 384), 2.0, dtype=np.float32),
+                    "exposure": 1.0,
+                }
+            )
+        render_mock.assert_not_called()

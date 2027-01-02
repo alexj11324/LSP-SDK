@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import itertools
 import json
 import math
 import subprocess
@@ -23,7 +24,8 @@ from types import SimpleNamespace
 import imageio_ffmpeg
 import numpy as np
 import torch
-from PIL import Image
+import torch.nn.functional as F
+from PIL import Image, ImageDraw
 
 import lsp
 from lsp import community, shot, vision
@@ -214,8 +216,139 @@ def _ensure_vae_cuda(vae):
     return vae
 
 
+def _write_preview_grid(
+    frames,
+    out_path: Path,
+    *,
+    matte=None,
+    original_path=None,
+    target_path=None,
+    frame_offset: int = 0,
+) -> Path:
+    """Write a 2x2 diagnostic contact sheet to disk without mutating source frames."""
+    n = len(frames)
+    if n < 1:
+        raise ValueError("preview grid requires at least one frame")
+    if matte is not None and len(matte) != n:
+        raise ValueError("preview matte length must match frame count")
+    indices = [0, n // 3, (2 * n) // 3, n - 1]
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _to_rgb_array(frame) -> np.ndarray:
+        if isinstance(frame, Image.Image):
+            return np.asarray(frame.convert("RGB"), dtype=np.uint8).copy()
+        arr = np.asarray(frame, dtype=np.uint8)
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError("expected HWC RGB frames for preview grid")
+        return arr.copy()
+
+    def _extract_xy(seq):
+        if seq is None:
+            return None
+        pts = []
+        for item in seq:
+            if item is None:
+                pts.append(None)
+            else:
+                pts.append((float(item[-2]), float(item[-1])))
+        return pts
+
+    orig_pts = _extract_xy(original_path)
+    targ_pts = _extract_xy(target_path)
+
+    sample0 = _to_rgb_array(frames[0])
+    h0, w0 = sample0.shape[:2]
+    max_tile_w = 672
+    if w0 > max_tile_w:
+        scale = max_tile_w / float(w0)
+        tw = max_tile_w
+        th = max(2, round(h0 * scale))
+    else:
+        tw, th = w0, h0
+
+    tiles = []
+    for idx in indices:
+        tile_arr = _to_rgb_array(frames[idx])
+        if (tile_arr.shape[1], tile_arr.shape[0]) != (tw, th):
+            tile_arr = np.asarray(
+                Image.fromarray(tile_arr).resize((tw, th), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            ).copy()
+        if matte is not None:
+            m = np.asarray(matte[idx]) >= 0.5
+            if (m.shape[1], m.shape[0]) != (tw, th):
+                m = (
+                    np.asarray(
+                        Image.fromarray(m.astype(np.uint8) * 255).resize(
+                            (tw, th), Image.Resampling.NEAREST
+                        )
+                    )
+                    > 127
+                )
+            if m.any():
+                cyan = np.array([0.0, 220.0, 255.0], dtype=np.float32)
+                tile_arr[m] = np.clip(
+                    0.65 * tile_arr[m].astype(np.float32) + 0.35 * cyan, 0, 255
+                ).astype(np.uint8)
+                interior = np.zeros_like(m)
+                if th >= 3 and tw >= 3:
+                    interior[1:-1, 1:-1] = (
+                        m[1:-1, 1:-1]
+                        & m[:-2, 1:-1]
+                        & m[2:, 1:-1]
+                        & m[1:-1, :-2]
+                        & m[1:-1, 2:]
+                    )
+                edge = m & ~interior
+                tile_arr[edge] = (0, 255, 255)
+        tile_img = Image.fromarray(tile_arr)
+        draw = ImageDraw.Draw(tile_img)
+
+        def _draw_track(pts, color, *, _draw=draw, _idx=idx):
+            if not pts:
+                return
+            px_pts = [(p[0] * tw, p[1] * th) if p is not None else None for p in pts]
+            for a, b in itertools.pairwise(px_pts):
+                if a is not None and b is not None:
+                    _draw.line((a, b), fill=color, width=3)
+            if _idx < len(px_pts) and px_pts[_idx] is not None:
+                cx, cy = px_pts[_idx]
+                r = 5
+                _draw.ellipse(
+                    (cx - r, cy - r, cx + r, cy + r),
+                    fill=color,
+                    outline=(0, 0, 0),
+                    width=2,
+                )
+
+        _draw_track(orig_pts, (40, 230, 80))
+        _draw_track(targ_pts, (255, 230, 40))
+
+        label = f"f{frame_offset + idx}"
+        box_w = 12 + len(label) * 7
+        draw.rectangle((4, 4, 4 + box_w, 22), fill=(0, 0, 0))
+        draw.text((8, 7), label, fill=(255, 255, 255))
+        tiles.append(tile_img)
+
+    grid = Image.new("RGB", (tw * 2, th * 2))
+    grid.paste(tiles[0], (0, 0))
+    grid.paste(tiles[1], (tw, 0))
+    grid.paste(tiles[2], (0, th))
+    grid.paste(tiles[3], (tw, th))
+    grid.save(out_path)
+    return out_path
+
+
 def _scene_check(scene, folder: Path) -> dict:
     analysis = scene.analysis
+    lead_track = analysis.tracks.get("lead")
+    preview_path = _write_preview_grid(
+        scene.frames,
+        folder / "review" / "preview.png",
+        matte=lead_track.matte if lead_track is not None else None,
+        original_path=lead_track.centers if lead_track is not None else None,
+    )
     tracks = {}
     for name, track in analysis.tracks.items():
         tracks[name] = {
@@ -242,6 +375,7 @@ def _scene_check(scene, folder: Path) -> dict:
         "checks_met": bool(
             limits[1] > limits[0] and all(t["visible"] for t in tracks.values())
         ),
+        "preview_image": preview_path.relative_to(folder).as_posix(),
         "sam2_revision": vision.SAM2_REVISION,
         "depth_revision": vision.DEPTH_REVISION,
         "relative_disparity_range": limits,
@@ -254,45 +388,64 @@ def _scene_check(scene, folder: Path) -> dict:
     }
 
 
-def _along_track_path(
-    xy: np.ndarray, *, advance_scale: float = 1.45, margin: float = 0.08
-):
-    """Build a physically grounded acceleration path staying strictly on the observed track line."""
-    n = len(xy)
-    start = xy[0]
-    end = xy[-1]
-    delta = end - start
-    if float(np.linalg.norm(delta)) < 0.05:
+def _min_along_track_sep_px(size: tuple[int, int]) -> float:
+    return max(12.0, 40.0 * (size[0] / 1344.0))
+
+
+def _along_track_path(xy: np.ndarray, *, max_lead: float = 0.22):
+    """Build a curved-lane time-lead path lying strictly on the observed polyline."""
+    arr = np.asarray(xy, dtype=np.float64)
+    if (
+        arr.ndim != 2
+        or arr.shape[1] != 2
+        or arr.shape[0] < 2
+        or not np.isfinite(arr).all()
+    ):
+        raise ValueError("expected finite (N, 2) track coordinates with N >= 2")
+    if (
+        type(max_lead) not in (int, float)
+        or not math.isfinite(max_lead)
+        or not 0.0 < max_lead <= 0.22
+    ):
+        raise ValueError("max_lead must be a finite number in (0, 0.22]")
+    seg_len = np.linalg.norm(np.diff(arr, axis=0), axis=1)
+    cum_s = np.concatenate(([0.0], np.cumsum(seg_len)))
+    total_arc = float(cum_s[-1])
+    if total_arc < 0.05:
         raise ValueError(
             "observed subject has too little travel for along-track acceleration"
         )
-    # Smoothly advance further along the same line of travel while staying inside frame margins.
-    target_end = start + delta * advance_scale
-    for axis in (0, 1):
-        lo, hi = margin, 1.0 - margin
-        if target_end[axis] < lo and delta[axis] < 0:
-            scale = (lo - start[axis]) / delta[axis]
-            target_end = start + delta * max(1.05, scale)
-        elif target_end[axis] > hi and delta[axis] > 0:
-            scale = (hi - start[axis]) / delta[axis]
-            target_end = start + delta * max(1.05, scale)
+    s_norm = cum_s / total_arc
+    s_norm[-1] = 1.0
+    n = arr.shape[0]
     u = np.linspace(0.0, 1.0, n)
-    # Ease-in acceleration along the exact observed curve tangent.
-    s = 0.7 * u + 0.3 * (u**2)
-    pts = start[None, :] + s[:, None] * (target_end - start)[None, :]
-    pts = np.clip(pts, margin, 1.0 - margin)
-    return tuple((float(u[i]), float(pts[i, 0]), float(pts[i, 1])) for i in range(n))
+    tau = s_norm + float(max_lead) * np.sin(np.pi * s_norm)
+    tau[0] = 0.0
+    tau[-1] = 1.0
+    xs = np.interp(tau, s_norm, arr[:, 0])
+    ys = np.interp(tau, s_norm, arr[:, 1])
+    return tuple((float(u[i]), float(xs[i]), float(ys[i])) for i in range(n))
 
 
 def _along_track_goal(path) -> lsp.MotionGoal:
     """Build a MotionGoal aligned with the dominant travel axis of an along-track path."""
-    dx = path[-1][1] - path[0][1]
-    dy = path[-1][2] - path[0][2]
-    if abs(dx) >= abs(dy):
-        direction = "right" if dx >= 0 else "left"
-        return lsp.MotionGoal(min_span_x=max(0.05, abs(dx) * 0.75), direction=direction)
-    direction = "down" if dy >= 0 else "up"
-    return lsp.MotionGoal(min_span_y=max(0.05, abs(dy) * 0.75), direction=direction)
+    xs = [p[1] for p in path]
+    ys = [p[2] for p in path]
+    dx = xs[-1] - xs[0]
+    dy = ys[-1] - ys[0]
+    if max(abs(dx), abs(dy)) >= 0.05:
+        if abs(dx) >= abs(dy):
+            direction = "right" if dx >= 0 else "left"
+            return lsp.MotionGoal(
+                min_span_x=max(0.05, abs(dx) * 0.75), direction=direction
+            )
+        direction = "down" if dy >= 0 else "up"
+        return lsp.MotionGoal(min_span_y=max(0.05, abs(dy) * 0.75), direction=direction)
+    span_x = max(xs) - min(xs)
+    span_y = max(ys) - min(ys)
+    if span_x >= span_y:
+        return lsp.MotionGoal(min_span_x=max(1e-3, span_x * 0.75))
+    return lsp.MotionGoal(min_span_y=max(1e-3, span_y * 0.75))
 
 
 def _check_border_outpaint(output: np.ndarray, dx: int) -> dict:
@@ -474,20 +627,14 @@ def _camera_check(
     }
 
 
-def _motion_check(
+def _plan_motion(
     scene,
     lead,
     folder: Path,
-    get_runtime,
-    get_vae,
     *,
     rebound: bool,
     path_mode: str,
     contact: int | None,
-    steps: int,
-    prompt: str,
-    tracker=None,
-    device: str = "cuda",
 ) -> dict:
     size = scene.size
     spans = lead.track.trusted if lead.track.leaked else lead.track.visible
@@ -496,13 +643,14 @@ def _motion_check(
     n = stop - first
     if n < 24:
         raise ValueError("need at least one second of continuously tracked motion")
-    xy = np.asarray(lead.centers)
+    xy = np.asarray(lead.centers, dtype=np.float64)
     columns = (lead.matte >= 0.5).any(axis=1)
     left = max(0.12, float((xy[:, 0] - columns.argmax(1) / size[0]).max()) + 0.02)
     right = min(
         0.88, float((xy[:, 0] + columns[:, ::-1].argmax(1) / size[0]).min()) - 0.02
     )
     tick = None
+    direction = None
     if rebound:
         tick = (contact - first) if contact is not None else round(0.6 * (n - 1))
         end = right if right - xy[0, 0] >= xy[0, 0] - left else left
@@ -512,11 +660,19 @@ def _motion_check(
         )
         direction = "right" if end > xy[0, 0] else "left"
         goal = lsp.MotionGoal(min_span_x=0.30, direction=direction)
-        targets = (0, tick, n - 1)
+        targets = tuple(sorted({0, n // 4, n // 2, (3 * n) // 4, tick, n - 1}))
     elif path_mode == "along-track":
         path = _along_track_path(xy)
+        planned_xy = np.asarray([(x, y) for _, x, y in path], dtype=np.float64)
+        planned_sep_px = float(np.linalg.norm((planned_xy - xy) * size, axis=1).max())
+        min_sep_px = _min_along_track_sep_px(size)
+        if planned_sep_px < min_sep_px:
+            raise ValueError(
+                f"planned along-track separation {planned_sep_px:.1f} px is below "
+                f"minimum {min_sep_px:.1f} px for {size[0]}x{size[1]}"
+            )
         goal = _along_track_goal(path)
-        targets = (0, n // 2, n - 1)
+        targets = (0, n // 4, n // 2, (3 * n) // 4, n - 1)
     else:
         direction = "left" if xy[-1, 0] >= xy[0, 0] else "right"
         a, b = (right, left) if direction == "left" else (left, right)
@@ -525,7 +681,7 @@ def _motion_check(
             for i, x in enumerate(np.linspace(a, b, n))
         )
         goal = lsp.MotionGoal.crossing(direction)
-        targets = (0, n // 2, n - 1)
+        targets = (0, n // 4, n // 2, (3 * n) // 4, n - 1)
 
     goal = goal.model_copy(
         update={
@@ -548,11 +704,58 @@ def _motion_check(
             "rebound_frame": first + tick if rebound else None,
         },
     )
+    preview_path = _write_preview_grid(
+        scene.frames[first:stop],
+        folder / "review" / "preview.png",
+        matte=lead.matte,
+        original_path=lead.centers,
+        target_path=plan.path,
+        frame_offset=first,
+    )
+    return {
+        "plan": plan,
+        "first": first,
+        "stop": stop,
+        "xy": xy,
+        "direction": direction,
+        "tick": tick,
+        "preview_image": preview_path.relative_to(folder).as_posix(),
+    }
+
+
+def _motion_check(
+    scene,
+    lead,
+    folder: Path,
+    get_runtime,
+    get_vae,
+    *,
+    rebound: bool,
+    path_mode: str,
+    contact: int | None,
+    steps: int,
+    prompt: str,
+    tracker=None,
+    device: str = "cuda",
+) -> dict:
+    size = scene.size
+    planned = _plan_motion(
+        scene,
+        lead,
+        folder,
+        rebound=rebound,
+        path_mode=path_mode,
+        contact=contact,
+    )
+    plan = planned["plan"]
+    xy = planned["xy"]
+    direction = planned["direction"]
+    tick = planned["tick"]
     kwargs = {"vae": get_vae()}
     if steps > 0:
         kwargs["redraw"] = Redraw(
             prompt=prompt,
-            strength=0.60,
+            strength=1.0,
             steps=steps,
         )
         kwargs["runtime"] = get_runtime()
@@ -571,6 +774,7 @@ def _motion_check(
     integrity = _check_runtime_integrity(result, steps=steps)
     report = {
         "checks_met": bool(evaluation["passed"] and integrity["passed"]),
+        "preview_image": planned["preview_image"],
         "steps": steps,
         "integrity": integrity,
         "path_mode": "rebound" if rebound else path_mode,
@@ -580,7 +784,16 @@ def _motion_check(
         "measured": evaluation,
     }
     if measured["complete"]:
-        actual = np.asarray(measured["observed"])
+        actual = np.asarray(measured["observed"], dtype=np.float64)
+        planned_xy = np.asarray([(x, y) for _, x, y in plan.path], dtype=np.float64)
+        errors_px = np.linalg.norm((actual - planned_xy) * size, axis=1)
+        report["max_target_error_px"] = float(errors_px.max())
+        report["p95_target_error_px"] = float(np.percentile(errors_px, 95))
+        report["mean_target_error_px"] = float(errors_px.mean())
+        report["checks_met"] &= (
+            report["max_target_error_px"] <= 42.0
+            and report["p95_target_error_px"] <= 28.0
+        )
         report["max_original_separation_px"] = float(
             np.linalg.norm((actual - xy) * size, axis=1).max()
         )
@@ -597,7 +810,9 @@ def _motion_check(
                 report["max_original_separation_px"] >= 0.25 * size[0]
             )
         else:
-            report["checks_met"] &= report["max_original_separation_px"] >= 40.0
+            report["checks_met"] &= report[
+                "max_original_separation_px"
+            ] >= _min_along_track_sep_px(size)
     else:
         report["checks_met"] = False
     return report
@@ -606,6 +821,15 @@ def _motion_check(
 def _appearance_check(scene, lead, folder: Path, vae) -> dict:
     if lead.track.leaked:
         lead.during_trusted()
+    preview_path = folder / "review" / "preview.png"
+    if not preview_path.is_file():
+        _write_preview_grid(
+            scene.frames[lead.first : lead.stop],
+            preview_path,
+            matte=lead.matte,
+            original_path=lead.centers,
+            frame_offset=lead.first,
+        )
     size = scene.size
     frame_count = len(scene.frames)
     model = h3_model(frames=frame_count)
@@ -618,6 +842,10 @@ def _appearance_check(scene, lead, folder: Path, vae) -> dict:
     counts = np.zeros(2)
     luma_before = 0.0
     luma_after = 0.0
+    clipped_before = 0
+    clipped_after = 0
+    ring_sum = 0.0
+    ring_count = 0
     for ref, new, matte in zip(
         baseline[lead.first : lead.stop],
         saved[lead.first : lead.stop],
@@ -634,10 +862,26 @@ def _appearance_check(scene, lead, folder: Path, vae) -> dict:
         if mask.any():
             luma_before += float(ref_f[mask].mean(1).sum())
             luma_after += float(new_f[mask].mean(1).sum())
+            clipped_before += int((ref_f[mask].max(axis=1) >= 254.0).sum())
+            clipped_after += int((new_f[mask].max(axis=1) >= 254.0).sum())
+            dilated = (
+                F.max_pool2d(
+                    torch.from_numpy(mask.astype(np.float32))[None, None], 9, 1, 4
+                )[0, 0]
+                > 0.5
+            ).numpy()
+            ring = dilated & ~mask
+            if ring.any():
+                ring_sum += float(delta[ring].sum())
+                ring_count += int(ring.sum())
     if not counts.all():
         raise ValueError("need both tracked and unselected pixels")
     inside, outside = (sums / counts).tolist()
     luma_delta = (luma_after - luma_before) / float(counts[0])
+    clipped_255_before = float(clipped_before) / float(counts[0])
+    clipped_255_after = float(clipped_after) / float(counts[0])
+    clipped_255_delta = clipped_255_after - clipped_255_before
+    boundary_ring_mae = (ring_sum / ring_count) if ring_count > 0 else outside
     integrity = _check_runtime_integrity(result, steps=0)
     return {
         "checks_met": bool(
@@ -645,11 +889,18 @@ def _appearance_check(scene, lead, folder: Path, vae) -> dict:
             and inside > max(5, 2 * outside)
             and outside < 12
             and luma_delta > 5.0
+            and clipped_255_delta <= 0.10
+            and boundary_ring_mae <= max(12.0, 2.5 * outside)
         ),
+        "preview_image": preview_path.relative_to(folder).as_posix(),
         "integrity": integrity,
         "inside_mae": inside,
         "outside_mae": outside,
         "inside_luma_delta": luma_delta,
+        "clipped_255_before": clipped_255_before,
+        "clipped_255_after": clipped_255_after,
+        "clipped_255_delta": clipped_255_delta,
+        "boundary_ring_mae": boundary_ring_mae,
         "audio_source": result.metrics.get("audio_source"),
         "streams": _probe_streams(media),
         "reference": "unedited VAE reconstruction",
@@ -771,6 +1022,11 @@ def main(
         action="store_true",
         help="Write separate side-by-side Original|Edited review MP4s under review/compare.mp4",
     )
+    parser.add_argument(
+        "--preview-only",
+        action="store_true",
+        help="Run Scene tracking, path planning, and review/preview.png only; skip all VAE/DiT loading",
+    )
     args = parser.parse_args(argv)
     _validate_steps_arg(args.steps, allow_smoke=args.allow_smoke)
 
@@ -827,7 +1083,12 @@ def main(
         }
         scene = None
         try:
-            if runtime is None and vae is None and not torch.cuda.is_available():
+            if (
+                not args.preview_only
+                and runtime is None
+                and vae is None
+                and not torch.cuda.is_available()
+            ):
                 raise RuntimeError("verification requires a CUDA GPU")
             subjects = (
                 {}
@@ -837,9 +1098,13 @@ def main(
             if name == "scene":
                 subjects = boxes
             depth_arg = (
-                depth_estimator
-                if (name == "scene" and depth_estimator is not None)
-                else (name == "scene")
+                False
+                if args.preview_only
+                else (
+                    depth_estimator
+                    if (name == "scene" and depth_estimator is not None)
+                    else (name == "scene")
+                )
             )
             # Pass the MP4 Path directly so Scene preserves source stereo audio!
             scene = Scene(
@@ -851,91 +1116,158 @@ def main(
             )
             if subjects:
                 matte = scene.find("lead").track.matte
-            if name == "scene":
-                report.update(_scene_check(scene, folder))
-            elif name == "camera":
-                report.update(
-                    _camera_check(
-                        scene,
-                        folder,
-                        get_runtime,
-                        get_vae,
-                        steps=args.steps,
-                        prompt=args.prompt,
-                    )
-                )
-            elif name in ("object", "motion"):
-                report.update(
-                    _motion_check(
+            if args.preview_only:
+                if name in ("object", "motion"):
+                    planned = _plan_motion(
                         scene,
                         scene.find("lead"),
                         folder,
-                        get_runtime,
-                        get_vae,
                         rebound=name == "motion",
                         path_mode=args.path_mode,
                         contact=args.contact_frame,
-                        steps=args.steps,
-                        prompt=args.prompt,
-                        tracker=tracker,
-                        device=device,
                     )
-                )
-            elif name == "appearance":
-                report.update(
-                    _appearance_check(scene, scene.find("lead"), folder, get_vae())
-                )
-            elif name == "repair":
-                report.update(
-                    _repair_check(scene, scene.find("lead"), folder, get_vae())
-                )
+                    report.update(
+                        status="preview",
+                        preview_image=planned["preview_image"],
+                        path_mode="rebound" if name == "motion" else args.path_mode,
+                        frames_window=[planned["first"], planned["stop"]],
+                    )
+                elif name == "camera":
+                    view = scene.camera.pan(dx=0.08 * scene.camera.time)
+                    points = [(x, y) for y in (0.25, 0.75) for x in (1 / 6, 0.5, 5 / 6)]
+                    projected = np.stack(
+                        [view.project([p] * frame_count)[0].numpy() for p in points],
+                        axis=1,
+                    )
+                    _save_json(
+                        folder / "plan.json",
+                        {"landmarks": points, "projected": projected.tolist()},
+                    )
+                    preview_path = _write_preview_grid(
+                        scene.frames, folder / "review" / "preview.png"
+                    )
+                    report.update(
+                        status="preview",
+                        preview_image=preview_path.relative_to(folder).as_posix(),
+                    )
+                else:
+                    lead = scene.find("lead")
+                    if name != "scene" and lead.track.leaked:
+                        lead.during_trusted()
+                    preview_path = _write_preview_grid(
+                        scene.frames[lead.first : lead.stop],
+                        folder / "review" / "preview.png",
+                        matte=lead.matte,
+                        original_path=lead.centers,
+                        frame_offset=lead.first,
+                    )
+                    report.update(
+                        status="preview",
+                        preview_image=preview_path.relative_to(folder).as_posix(),
+                        frames_window=[lead.first, lead.stop],
+                        visible=lead.track.visible,
+                        lost=lead.track.lost,
+                        leaked=lead.track.leaked,
+                        trusted=lead.track.trusted,
+                    )
             else:
-                report.update(
-                    _memory_check(scene, scene.find("lead"), folder, get_vae())
-                )
-            if name != "scene":
-                report["weights_source"] = _weights_source_for(
-                    model, vae=vae, runtime=runtime
-                )
-            render_mp4 = folder / "render" / "video.mp4"
-            if render_mp4.is_file():
-                expect_audio = bool(
-                    source_has_audio or report.get("audio_source") == "generated"
-                )
-                quality = _media_quality_gate(
-                    render_mp4,
-                    expected_frames=frame_count,
-                    expected_size=size,
-                    expect_audio=expect_audio,
-                )
-                report["quality"] = quality
-                if not quality["passed"]:
-                    report["checks_met"] = False
-                eff_steps = args.steps if name in ("camera", "object", "motion") else 0
-                pinned_sources = (
-                    {"repo": model.id, "revision": model.revision},
-                    community.community_source(),
-                )
-                weights_source_verified = report.get("weights_source") in pinned_sources
-                tier_info = classify_quality_tier(
-                    steps=eff_steps,
-                    size=size,
-                    quality_passed=bool(quality["passed"]),
-                    integrity_passed=bool(
-                        report.get("integrity", {}).get("passed", False)
-                    ),
-                    checks_met=bool(report.get("checks_met", False)),
-                    weights_source_verified=weights_source_verified,
-                )
-                report["quality_tier"] = tier_info["tier"]
-                report["acceptance_ready"] = tier_info["acceptance_ready"]
-                report["acceptance_reasons"] = tier_info["reasons"]
-            if args.compare and render_mp4.is_file():
-                cmp_mp4 = _make_comparison(
-                    args.source, render_mp4, folder / "review" / "compare.mp4"
-                )
-                report["comparison_video"] = cmp_mp4.relative_to(folder).as_posix()
-            report["status"] = "measured" if report["checks_met"] else "failed"
+                if name == "scene":
+                    report.update(_scene_check(scene, folder))
+                elif name == "camera":
+                    report.update(
+                        _camera_check(
+                            scene,
+                            folder,
+                            get_runtime,
+                            get_vae,
+                            steps=args.steps,
+                            prompt=args.prompt,
+                        )
+                    )
+                elif name in ("object", "motion"):
+                    report.update(
+                        _motion_check(
+                            scene,
+                            scene.find("lead"),
+                            folder,
+                            get_runtime,
+                            get_vae,
+                            rebound=name == "motion",
+                            path_mode=args.path_mode,
+                            contact=args.contact_frame,
+                            steps=args.steps,
+                            prompt=args.prompt,
+                            tracker=tracker,
+                            device=device,
+                        )
+                    )
+                elif name == "appearance":
+                    lead = scene.find("lead")
+                    if lead.track.leaked:
+                        lead.during_trusted()
+                    _write_preview_grid(
+                        scene.frames[lead.first : lead.stop],
+                        folder / "review" / "preview.png",
+                        matte=lead.matte,
+                        original_path=lead.centers,
+                        frame_offset=lead.first,
+                    )
+                    report.update(_appearance_check(scene, lead, folder, get_vae()))
+                elif name == "repair":
+                    report.update(
+                        _repair_check(scene, scene.find("lead"), folder, get_vae())
+                    )
+                else:
+                    report.update(
+                        _memory_check(scene, scene.find("lead"), folder, get_vae())
+                    )
+                if name != "scene":
+                    report["weights_source"] = _weights_source_for(
+                        model, vae=vae, runtime=runtime
+                    )
+                render_mp4 = folder / "render" / "video.mp4"
+                if render_mp4.is_file():
+                    expect_audio = bool(
+                        source_has_audio or report.get("audio_source") == "generated"
+                    )
+                    quality = _media_quality_gate(
+                        render_mp4,
+                        expected_frames=frame_count,
+                        expected_size=size,
+                        expect_audio=expect_audio,
+                    )
+                    report["quality"] = quality
+                    if not quality["passed"]:
+                        report["checks_met"] = False
+                    eff_steps = (
+                        args.steps if name in ("camera", "object", "motion") else 0
+                    )
+                    pinned_sources = (
+                        {"repo": model.id, "revision": model.revision},
+                        community.community_source(),
+                    )
+                    weights_source_verified = (
+                        report.get("weights_source") in pinned_sources
+                    )
+                    tier_info = classify_quality_tier(
+                        steps=eff_steps,
+                        size=size,
+                        quality_passed=bool(quality["passed"]),
+                        integrity_passed=bool(
+                            report.get("integrity", {}).get("passed", False)
+                        ),
+                        checks_met=bool(report.get("checks_met", False)),
+                        weights_source_verified=weights_source_verified,
+                    )
+                    report["quality_tier"] = tier_info["tier"]
+                    report["acceptance_ready"] = tier_info["acceptance_ready"]
+                    report["acceptance_reasons"] = tier_info["reasons"]
+                if args.compare and render_mp4.is_file():
+                    cmp_mp4 = _make_comparison(
+                        args.source, render_mp4, folder / "review" / "compare.mp4"
+                    )
+                    report["comparison_video"] = cmp_mp4.relative_to(folder).as_posix()
+                report["status"] = "measured" if report["checks_met"] else "failed"
         except Exception as exc:  # noqa: BLE001 - isolate each module check.
             report.update(
                 status="failed", error=type(exc).__name__, detail=str(exc)[:800]
