@@ -67,6 +67,16 @@ class Subject:
         self.first, self.stop = first, stop
         return self
 
+    def during_trusted(self):
+        """Select the longest continuous non-leaked visible interval on this track."""
+        spans = [span for span in self.track.trusted if span[1] - span[0] >= 2]
+        if not spans:
+            raise ValueError(f"{self.name} has no continuous trusted tracking interval")
+        start, stop = max(spans, key=lambda span: span[1] - span[0])
+        if stop - start > H3_MAX_FRAMES:
+            stop = start + H3_MAX_FRAMES
+        return self.during(start, stop)
+
     def _enable(self):
         if self.mode == "remove":
             raise ValueError("cannot transform a removed subject")

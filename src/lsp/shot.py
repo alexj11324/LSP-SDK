@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 import time
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -335,6 +336,12 @@ def _camera(req, source, original, foreground, depth, vae, offsets, capture):
         layers = []
         for layer in req.inputs.rigid_layers:
             parts = track_group(original, _boxes(layer.tracks, req.inputs.size))
+            _check_tracked_mask_leaks(
+                parts,
+                label="rigid layer",
+                starts=tuple(t[0] for t in layer.tracks),
+                offset=0,
+            )
             resolve_overlap(foreground, parts)
             layers.append((layer.disparity, torch.from_numpy(parts)))
         combined = torch.as_tensor(foreground)
@@ -372,6 +379,35 @@ def _camera(req, source, original, foreground, depth, vae, offsets, capture):
                 release = allowed.float() * req.capability.program.repair
         method = "H3 encoder.conv_in camera with temporal background recovery"
     return edited, {**camera, "edit": method}, release
+
+
+def _check_tracked_mask_leaks(
+    matte: np.ndarray, *, label: str, starts: tuple[int, ...] = (0,), offset: int = 0
+) -> None:
+    """Fail closed when SAM2/tracker masks explode inside the active edit window."""
+    from .analysis import detect_mask_leaks
+    from .motion import track_centroids
+
+    total = len(matte)
+    if total < 2:
+        return
+    centers = tuple(
+        track_centroids([plane >= 0.5])[0] if plane.max() >= 0.5 else None
+        for plane in matte
+    )
+    cuts = sorted({0, *(int(s) for s in starts if 0 < int(s) < total), total})
+    bindings = tuple(
+        {"start": a, "stop": b, "frame": a, "source": "box", "tracker": "sam2"}
+        for a, b in pairwise(cuts)
+    )
+    diag = detect_mask_leaks(matte, centers, bindings=bindings)
+    if diag["leak_detected"]:
+        leaked = [(a + offset, b + offset) for a, b in diag["leaked_intervals"]]
+        raise ValueError(
+            f"tracked {label} mask leaked on frames {leaked} "
+            f"(max area ratio {diag['max_area_ratio']:.2f}x); "
+            "narrow the edit window to a stable interval or re-prompt the subject"
+        )
 
 
 def _boxes(tracks, size):
@@ -450,11 +486,19 @@ def _move_object(runtime, request, frames):
     active = frames[start:stop]
     box = (0, *inputs.target_region)
     matte = clean_track(track_group(active, _boxes([box], inputs.size)))
+    _check_tracked_mask_leaks(matte, label="target", starts=(0,), offset=start)
     protected = None
     if inputs.protect:
         protected = track_group(frames[:stop], _boxes(inputs.protect, inputs.size))[
             start:
         ]
+        p_starts = tuple(max(0, p[0] - start) for p in inputs.protect if p[0] < stop)
+        _check_tracked_mask_leaks(
+            protected,
+            label="protect",
+            starts=p_starts or (0,),
+            offset=start,
+        )
     vae, reused = _acquire_vae(runtime)
     vae_weights_source = getattr(vae, "_lsp_weights_source", None)
     components = SimpleNamespace(components={"vae": vae})
@@ -642,6 +686,12 @@ def _tracked(runtime, request, source, frames, offsets, capture):
     box = np.asarray(inputs.target_region) * scale
     protect = _boxes(inputs.protect, inputs.size)
     foreground, depth = analyze(frames, box, protect=protect)
+    _check_tracked_mask_leaks(
+        foreground,
+        label="foreground",
+        starts=(0, *(p[0] for p in protect)),
+        offset=0,
+    )
     audit = {}
     repair = False
     vae = None

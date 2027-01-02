@@ -38,8 +38,31 @@ from .scene import Sample, decode, encode
 from .subject import Subject
 
 
-def _mask(mask, shape):
+def _check_subject_stability(subject, *, allow_leaked=False):
+    if type(allow_leaked) is not bool:
+        raise TypeError("allow_leaked_mask must be boolean")
+    if allow_leaked or not isinstance(subject, Subject):
+        return
+    track = subject.track
+    tracker_sourced_in = getattr(track, "tracker_sourced_in", None)
+    if callable(tracker_sourced_in):
+        if not tracker_sourced_in(subject.first, subject.stop):
+            return
+    elif not getattr(track, "tracker_sourced", False):
+        return
+    overlap = track.leaked_in(subject.first, subject.stop)
+    if overlap:
+        ratio = track.diagnostics.get("max_area_ratio", 0.0)
+        raise ValueError(
+            f"{subject.name} has leaked tracking masks on frames {list(overlap)} "
+            f"(max area ratio {ratio:.2f}x); narrow the window with .during(start, stop), "
+            "call .during_trusted(), rebind the track, or pass allow_leaked_mask=True"
+        )
+
+
+def _mask(mask, shape, *, allow_leaked=False):
     if isinstance(mask, Subject):
+        _check_subject_stability(mask, allow_leaked=allow_leaked)
         region = torch.zeros(shape, dtype=torch.bool)
         region[mask.first : mask.stop] = torch.as_tensor(mask.matte >= 0.5)
         return region
@@ -150,8 +173,10 @@ class Scene:
         a.remove()
         return b
 
-    def plan(self, camera=None):
+    def plan(self, camera=None, *, allow_leaked_mask=False):
         """Resolve the final screen coordinates and check every requirement before model loading."""
+        if type(allow_leaked_mask) is not bool:
+            raise TypeError("allow_leaked_mask must be boolean")
         if camera is not None and (
             not isinstance(camera, CameraPath) or camera.frames != len(self.frames)
         ):
@@ -164,6 +189,8 @@ class Scene:
         plans = {}
         for obj in self._subjects.values():
             obj.track = self.analysis.find(obj.name)
+            if obj.mode or obj.locked:
+                _check_subject_stability(obj, allow_leaked=allow_leaked_mask)
             if not obj.mode:
                 continue
             if any(obj.first < cut < obj.stop for cut in self.analysis.cuts):
@@ -181,9 +208,27 @@ class Scene:
             plans[obj.name] = obj.plan(camera, disparity=disparity)
         return plans
 
-    def compile(self, stem, *, camera=None, align=False, protect=None, grade=None):
+    def compile(
+        self,
+        stem,
+        *,
+        camera=None,
+        align=False,
+        protect=None,
+        grade=None,
+        allow_leaked_mask=False,
+    ):
         """Build chunked H3 editors without running the VAE or denoiser."""
-        return _Layers(self, self.plan(camera), stem, camera, align, protect, grade)
+        return _Layers(
+            self,
+            self.plan(camera, allow_leaked_mask=allow_leaked_mask),
+            stem,
+            camera,
+            align,
+            protect,
+            grade,
+            allow_leaked_mask=allow_leaked_mask,
+        )
 
     def render(
         self,
@@ -201,15 +246,18 @@ class Scene:
         seed=42,
         max_steps=0,
         audio=None,
+        allow_leaked_mask=False,
     ):
         """Execute the scene, optionally resampling selected cells and fitting references."""
+        if type(allow_leaked_mask) is not bool:
+            raise TypeError("allow_leaked_mask must be boolean")
         if not is_valid_h3_frames(len(self.frames)) or self.fps != 24:
             raise ValueError(
                 "H3 rendering requires a valid H3 frame count (124..345, 17*n+5) at 24 fps"
             )
         model = h3_model(frames=len(self.frames))
         model.grid_shape(self.size)
-        plans = self.plan(camera)
+        plans = self.plan(camera, allow_leaked_mask=allow_leaked_mask)
         if type(auto_repair) is not bool:
             raise TypeError("auto_repair must be boolean")
         if auto_repair and (camera is not None or feedback is not None):
@@ -221,25 +269,50 @@ class Scene:
 
             if not isinstance(appearance, Appearance) or redraw is not None:
                 raise ValueError("choose one Appearance or Redraw program")
+            for region in appearance._regions:
+                if isinstance(region.mask, Subject):
+                    _check_subject_stability(
+                        region.mask, allow_leaked=allow_leaked_mask
+                    )
+            for mask in appearance._protected:
+                if isinstance(mask, Subject):
+                    _check_subject_stability(mask, allow_leaked=allow_leaked_mask)
             redraw = Redraw(appearance.prompt, steps=appearance.steps)
+        if grade is not None:
+            grade = dict(grade)
         if not (
             plans or camera or grade or redraw or feedback is not None or auto_repair
         ):
             raise ValueError("no edit requested")
         if feedback is not None:
-            feedback = _mask(feedback, self.frames.shape[:3])
+            feedback = _mask(
+                feedback, self.frames.shape[:3], allow_leaked=allow_leaked_mask
+            )
             if not feedback.any() or camera is not None:
                 raise ValueError(
                     "feedback needs visible reference pixels in the original view"
                 )
         if protect is not None:
-            protect = _mask(protect, self.frames.shape[:3])
+            protect = _mask(
+                protect, self.frames.shape[:3], allow_leaked=allow_leaked_mask
+            )
+        if grade is not None and isinstance(grade.get("mask"), Subject):
+            _check_subject_stability(grade["mask"], allow_leaked=allow_leaked_mask)
+        if redraw is not None and isinstance(redraw.mask, Subject):
+            _check_subject_stability(redraw.mask, allow_leaked=allow_leaked_mask)
         if camera is not None:
             camera.editor(self.analysis.depth)
 
         def prepare(vae):
             layers = _Layers(
-                self, plans, vae.encoder.conv_in, camera, align, protect, grade
+                self,
+                plans,
+                vae.encoder.conv_in,
+                camera,
+                align,
+                protect,
+                grade,
+                allow_leaked_mask=allow_leaked_mask,
             )
             frames = layers.frames
             taps = layers.taps if layers.active else None
@@ -581,15 +654,27 @@ def _grade_background(bg, color, start):
 class _Layers:
     """Erase first, move the viewpoint, then sample every donor from the original."""
 
-    def __init__(self, scene, plans, stem, camera, align, protect, grade):
+    def __init__(
+        self,
+        scene,
+        plans,
+        stem,
+        camera,
+        align,
+        protect,
+        grade,
+        *,
+        allow_leaked_mask=False,
+    ):
         shape = scene.frames.shape[:3]
         if type(align) is not bool:
             raise ValueError("align must be a boolean")
+        self._allow_leaked_mask = allow_leaked_mask
         self.frames = [Image.fromarray(f) for f in scene.frames]
         self.protected = (
             torch.zeros(shape, dtype=torch.bool)
             if protect is None
-            else _mask(protect, shape)
+            else _mask(protect, shape, allow_leaked=allow_leaked_mask)
         )
         source_protected = self.protected
         self.support = torch.full(shape, camera is not None, dtype=torch.bool)
@@ -609,7 +694,9 @@ class _Layers:
             params = dict(grade)
             mask = params.pop("mask", None)
             selection = (
-                torch.ones_like(self.support) if mask is None else _mask(mask, shape)
+                torch.ones_like(self.support)
+                if mask is None
+                else _mask(mask, shape, allow_leaked=allow_leaked_mask)
             )
             selection = selection & ~source_protected
             self.color = appearance.grade(self.frames, stem, mask=selection, **params)
@@ -640,7 +727,7 @@ class _Layers:
                 span = slice(obj.first, obj.stop)
                 np.maximum(hidden[span], obj.matte, out=hidden[span])
             if obj.locked and obj.mode in (None, "copy"):
-                self.identity |= _mask(obj, shape)
+                self.identity |= _mask(obj, shape, allow_leaked=allow_leaked_mask)
         if camera is not None:
             if protect is not None:
                 self.protected = camera.project_mask(
@@ -726,12 +813,12 @@ class _Layers:
 
     def output_mask(self, value, shape):
         if not isinstance(value, Subject):
-            return _mask(value, shape)
+            return _mask(value, shape, allow_leaked=self._allow_leaked_mask)
         if self.scene._subjects.get(value.name) is not value or value.mode == "remove":
             raise ValueError("expected a visible subject in this scene")
         if value in self.placements:
             return self.placements[value]
-        mask = _mask(value, shape)
+        mask = _mask(value, shape, allow_leaked=self._allow_leaked_mask)
         return (
             mask
             if self.view is None
@@ -778,6 +865,8 @@ class _Layers:
             "camera_edit": self.camera is not None,
             "missing_pixels": int(self.missing.sum()),
         }
+        if self._allow_leaked_mask:
+            result["allow_leaked_mask"] = True
         if len(self.records) == 1:
             result["motion"] = next(iter(self.records.values()))
         return result

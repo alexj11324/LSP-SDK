@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import gc
-import hmac
 import json
 import subprocess
 from pathlib import Path
@@ -28,412 +27,37 @@ from PIL import Image
 import lsp
 from lsp import community, shot, vision
 from lsp.analysis import _camera, _intervals
-from lsp.audio import _ffmpeg, _input, _inspect, _local
+from lsp.audio import _local
 from lsp.contracts import Inputs, h3_model, is_valid_h3_frames
 from lsp.control import Redraw, Scene
-from lsp.media import probe_media
 from lsp.motion import plan_rebound
 from lsp.observation import observe_motion
+from lsp.quality import (
+    DEFAULT_MIN_ACCEPTANCE_STEPS,
+    assess_media,
+    classify_quality_tier,
+    is_sha256_hex,
+    probe_streams,
+    strobe_amplitude,
+    verify_runtime_integrity,
+)
 from lsp.runtime import Runtime, weights
 from lsp.scene import decode, encode
 from lsp.shot import read_clip
 
 MODULES = ("scene", "camera", "object", "motion", "appearance", "repair", "memory")
-MIN_ACCEPTANCE_STEPS = 16
+MIN_ACCEPTANCE_STEPS = DEFAULT_MIN_ACCEPTANCE_STEPS
 
-
-def _is_sha256_hex(value) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(ch in "0123456789abcdef" for ch in value)
-    )
+# Preserve module-level aliases backed by the canonical lsp.quality implementation.
+_is_sha256_hex = is_sha256_hex
+_probe_streams = probe_streams
+_strobe_amplitude = strobe_amplitude
+_media_quality_gate = assess_media
+_check_runtime_integrity = verify_runtime_integrity
 
 
 def _save_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
-
-
-def _probe_streams(media: Path) -> dict:
-    """Inspect local media using bundled FFmpeg via lsp.media & lsp.audio; fail closed on error."""
-    local_path = _local(media)
-    probe = probe_media(local_path)
-    video_packets, audio_track = _inspect(local_path)
-    video_info = None
-    if probe.video is not None:
-        video_info = {
-            "codec_name": probe.video.codec,
-            "width": probe.video.width,
-            "height": probe.video.height,
-            "fps": float(probe.video.avg_fps),
-            "nb_frames": len(video_packets),
-            "duration": probe.video.duration,
-        }
-    audio_info = None
-    if audio_track is not None:
-        stream_meta = probe.audio_streams[0] if probe.audio_streams else None
-        audio_info = {
-            "codec_name": stream_meta.codec if stream_meta else "unknown",
-            "channels": audio_track.channels,
-            "sample_rate": audio_track.rate,
-            "samples": audio_track.samples,
-            "duration": audio_track.samples / audio_track.rate,
-            "start": audio_track.start,
-        }
-    return {
-        "probed": True,
-        "has_audio": audio_track is not None,
-        "audio": audio_info,
-        "video": video_info,
-    }
-
-
-def _strobe_amplitude(series: np.ndarray) -> np.ndarray:
-    """Return same-sign temporal impulse amplitude min(|x[t]-x[t-1]|, |x[t]-x[t+1]|).
-
-    Isolates flashing strobes and single-frame spikes without false-triggering on
-    smooth linear motion or step transitions / scene cuts.
-    """
-    dp = series[1:-1] - series[:-2]
-    dn = series[1:-1] - series[2:]
-    return np.where(dp * dn > 0, np.minimum(np.abs(dp), np.abs(dn)), 0.0)
-
-
-def _media_quality_gate(
-    media: Path,
-    *,
-    expected_frames: int,
-    expected_size: tuple[int, int],
-    expect_audio: bool,
-    fps: int = 24,
-) -> dict:
-    """Verify exact frame/size contract, luma+chroma strobe, motion, dynamic range, and audio QA."""
-    local_path = _local(media)
-    streams = _probe_streams(local_path)
-    reasons: list[str] = []
-    video_info = streams["video"]
-    if video_info is None:
-        return {
-            "passed": False,
-            "reasons": ["missing video stream"],
-            "streams": streams,
-        }
-
-    w, h = int(video_info["width"]), int(video_info["height"])
-    exp_w, exp_h = int(expected_size[0]), int(expected_size[1])
-    if (w, h) != (exp_w, exp_h):
-        reasons.append(f"size mismatch: got {(w, h)}, expected {(exp_w, exp_h)}")
-
-    gy, gx = min(8, h), min(8, w)
-    h_crop, w_crop = (h // gy) * gy, (w // gx) * gx
-    frame_bytes = w * h * 3
-
-    cmd = [
-        imageio_ffmpeg.get_ffmpeg_exe(),
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-xerror",
-        "-protocol_whitelist",
-        "file",
-        "-f",
-        "mov",
-        "-enable_drefs",
-        "0",
-        "-i",
-        str(local_path),
-        "-map",
-        "0:v:0",
-        "-fps_mode",
-        "passthrough",
-        "-pix_fmt",
-        "rgb24",
-        "-f",
-        "rawvideo",
-        "pipe:1",
-    ]
-    grids: list[np.ndarray] = []
-    interframe_maes: list[float] = []
-    luma_means: list[float] = []
-    luma_stds: list[float] = []
-    luma_spans: list[float] = []
-    black_fracs: list[float] = []
-    white_fracs: list[float] = []
-    prev_frame: np.ndarray | None = None
-
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        assert proc.stdout is not None and proc.stderr is not None
-        while True:
-            raw = proc.stdout.read(frame_bytes)
-            if not raw:
-                break
-            if len(raw) != frame_bytes:
-                reasons.append("truncated raw video frame during decode")
-                break
-            frame = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
-            grids.append(
-                frame[:h_crop, :w_crop]
-                .reshape(gy, h_crop // gy, gx, w_crop // gx, 3)
-                .mean(axis=(1, 3), dtype=np.float32)
-            )
-            y_img = (
-                0.2126 * frame[..., 0].astype(np.float32)
-                + 0.7152 * frame[..., 1].astype(np.float32)
-                + 0.0722 * frame[..., 2].astype(np.float32)
-            )
-            luma_means.append(float(y_img.mean()))
-            luma_stds.append(float(y_img.std()))
-            p05, p95 = np.percentile(y_img, [5, 95])
-            luma_spans.append(float(p95 - p05))
-            black_fracs.append(float((y_img <= 2.0).mean()))
-            white_fracs.append(float((y_img >= 253.0).mean()))
-            if prev_frame is not None:
-                diff = np.abs(
-                    frame.astype(np.int16) - prev_frame.astype(np.int16)
-                ).mean()
-                interframe_maes.append(float(diff))
-            prev_frame = frame
-        stderr_out = proc.stderr.read().decode(errors="replace").strip()
-        ret = proc.wait()
-        if ret != 0:
-            raise RuntimeError(
-                f"FFmpeg decode failed during quality gate: {stderr_out}"
-            )
-
-    n_frames = len(grids)
-    if n_frames != expected_frames:
-        reasons.append(
-            f"frame count mismatch: got {n_frames}, expected {expected_frames}"
-        )
-
-    video_metrics: dict = {
-        "frames": n_frames,
-        "expected_frames": expected_frames,
-        "size": [w, h],
-        "expected_size": [exp_w, exp_h],
-    }
-
-    if n_frames < 3:
-        reasons.append("insufficient frames for temporal quality verification")
-    else:
-        arr = np.stack(grids)  # (T, gy, gx, 3)
-        opp = np.stack([arr[..., 0] - arr[..., 1], arr[..., 2] - arr[..., 1]], axis=-1)
-        c_strobe = _strobe_amplitude(opp)
-        c_peak = c_strobe.max(axis=(1, 2, 3))
-        c_mean = c_strobe.mean(axis=(1, 2, 3))
-
-        y_grid = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
-        y_strobe = _strobe_amplitude(y_grid)
-        y_peak = y_strobe.max(axis=(1, 2))
-        y_mean = y_strobe.mean(axis=(1, 2))
-
-        max_spikes = max(2, int(0.03 * len(c_peak)))
-        chroma_peak_p50 = float(np.percentile(c_peak, 50))
-        chroma_peak_p95 = float(np.percentile(c_peak, 95))
-        chroma_peak_max = float(c_peak.max())
-        chroma_mean_p95 = float(np.percentile(c_mean, 95))
-        chroma_spike_count = int((c_peak >= 12.0).sum())
-
-        luma_peak_p50 = float(np.percentile(y_peak, 50))
-        luma_peak_p95 = float(np.percentile(y_peak, 95))
-        luma_peak_max = float(y_peak.max())
-        luma_mean_p95 = float(np.percentile(y_mean, 95))
-        luma_spike_count = int((y_peak >= 18.0).sum())
-
-        mae_mean = float(np.mean(interframe_maes))
-        mae_p90 = float(np.percentile(interframe_maes, 90))
-        clip_luma_mean = float(np.mean(luma_means))
-        luma_std_p50 = float(np.median(luma_stds))
-        luma_span_p50 = float(np.median(luma_spans))
-        black_frac_mean = float(np.mean(black_fracs))
-        white_frac_mean = float(np.mean(white_fracs))
-
-        if (
-            chroma_peak_p95 >= 8.0
-            or chroma_mean_p95 >= 1.5
-            or chroma_peak_max >= 24.0
-            or chroma_spike_count > max_spikes
-        ):
-            reasons.append(
-                f"chroma strobe detected (p95={chroma_peak_p95:.2f}, "
-                f"max={chroma_peak_max:.2f}, mean_p95={chroma_mean_p95:.2f}, "
-                f"spikes={chroma_spike_count})"
-            )
-        if (
-            luma_peak_p95 >= 12.0
-            or luma_mean_p95 >= 3.0
-            or luma_peak_max >= 45.0
-            or luma_spike_count > max_spikes
-        ):
-            reasons.append(
-                f"luma strobe detected (p95={luma_peak_p95:.2f}, "
-                f"max={luma_peak_max:.2f}, mean_p95={luma_mean_p95:.2f}, "
-                f"spikes={luma_spike_count})"
-            )
-        if mae_mean < 0.2 or mae_p90 < 0.2:
-            reasons.append(
-                f"frozen or static video detected (interframe_mae_mean={mae_mean:.3f}, "
-                f"p90={mae_p90:.3f})"
-            )
-        if (
-            clip_luma_mean < 8.0
-            or clip_luma_mean > 247.0
-            or luma_std_p50 < 5.0
-            or luma_span_p50 < 12.0
-            or black_frac_mean >= 0.90
-            or white_frac_mean >= 0.90
-        ):
-            reasons.append(
-                f"black, clipped, or flat dynamic range (luma_mean={clip_luma_mean:.2f}, "
-                f"std_p50={luma_std_p50:.2f}, span_p50={luma_span_p50:.2f})"
-            )
-
-        video_metrics.update(
-            {
-                "chroma_cell_peak_p50": round(chroma_peak_p50, 3),
-                "chroma_cell_peak_p95": round(chroma_peak_p95, 3),
-                "chroma_cell_peak_max": round(chroma_peak_max, 3),
-                "chroma_mean_p95": round(chroma_mean_p95, 3),
-                "chroma_spike_count": chroma_spike_count,
-                "luma_cell_peak_p50": round(luma_peak_p50, 3),
-                "luma_cell_peak_p95": round(luma_peak_p95, 3),
-                "luma_cell_peak_max": round(luma_peak_max, 3),
-                "luma_mean_p95": round(luma_mean_p95, 3),
-                "luma_spike_count": luma_spike_count,
-                "interframe_mae_mean": round(mae_mean, 3),
-                "interframe_mae_p90": round(mae_p90, 3),
-                "luma_mean": round(clip_luma_mean, 3),
-                "luma_std_p50": round(luma_std_p50, 3),
-                "luma_span_p50": round(luma_span_p50, 3),
-                "clipped_black_frac": round(black_frac_mean, 4),
-                "clipped_white_frac": round(white_frac_mean, 4),
-            }
-        )
-
-    audio_metrics: dict = {
-        "expected": bool(expect_audio),
-        "has_audio": bool(streams["has_audio"]),
-        "passed": True,
-    }
-    if expect_audio:
-        if not streams["has_audio"] or streams["audio"] is None:
-            audio_metrics["passed"] = False
-            reasons.append("expected audio stream is missing")
-        else:
-            audio_info = streams["audio"]
-            channels = int(audio_info["channels"])
-            rate = int(audio_info["sample_rate"])
-            raw_pcm = _ffmpeg(
-                _input(local_path) + ["-map", "0:a:0", "-f", "f32le", "pipe:1"]
-            )
-            if not raw_pcm or len(raw_pcm) % (channels * 4) != 0:
-                audio_metrics["passed"] = False
-                reasons.append("decoded audio PCM is empty or misaligned")
-            else:
-                pcm = np.frombuffer(raw_pcm, dtype="<f4").reshape(-1, channels)
-                finite = bool(np.isfinite(pcm).all())
-                actual_dur = float(pcm.shape[0] / rate)
-                expected_dur = float(expected_frames / fps)
-                dur_diff = abs(actual_dur - expected_dur)
-                rms = (
-                    float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
-                    if finite
-                    else 0.0
-                )
-                clip_frac = float(np.mean(np.abs(pcm) >= 0.999)) if finite else 1.0
-                audio_reasons: list[str] = []
-                if not finite:
-                    audio_reasons.append("non-finite audio PCM samples")
-                if dur_diff > 0.100:
-                    audio_reasons.append(
-                        f"audio duration {actual_dur:.3f}s differs from video {expected_dur:.3f}s by {dur_diff:.3f}s"
-                    )
-                if rms <= 1e-4:
-                    audio_reasons.append(f"audio RMS {rms:.6f} is below silence floor")
-                if clip_frac >= 0.01:
-                    audio_reasons.append(
-                        f"audio clipping fraction {clip_frac:.4f} >= 0.01"
-                    )
-                audio_metrics.update(
-                    {
-                        "channels": channels,
-                        "sample_rate": rate,
-                        "samples": int(pcm.shape[0]),
-                        "duration_s": round(actual_dur, 4),
-                        "expected_duration_s": round(expected_dur, 4),
-                        "duration_diff_s": round(dur_diff, 4),
-                        "rms": round(rms, 6),
-                        "clipping_fraction": round(clip_frac, 6),
-                        "finite": finite,
-                        "passed": not audio_reasons,
-                    }
-                )
-                reasons.extend(audio_reasons)
-
-    return {
-        "passed": not reasons,
-        "reasons": reasons,
-        "streams": streams,
-        "video": video_metrics,
-        "audio": audio_metrics,
-    }
-
-
-def _check_runtime_integrity(result, *, steps: int) -> dict:
-    """Verify frozen weight digests (top-level and encoder) and denoising step count."""
-    metrics = getattr(result, "metrics", None)
-    if not isinstance(metrics, dict):
-        return {
-            "passed": False,
-            "weights_verified": False,
-            "events_verified": False,
-            "reasons": ["missing result metrics"],
-        }
-    reasons: list[str] = []
-    pairs = []
-    if "weights_before" in metrics or "weights_after" in metrics:
-        pairs.append(
-            ("model", metrics.get("weights_before"), metrics.get("weights_after"))
-        )
-    if "encoder" in metrics and metrics["encoder"] is not None:
-        enc = metrics["encoder"]
-        if not isinstance(enc, dict):
-            reasons.append("invalid encoder metrics")
-        elif "weights_before" in enc or "weights_after" in enc:
-            pairs.append(
-                ("encoder", enc.get("weights_before"), enc.get("weights_after"))
-            )
-    weights_ok = bool(pairs) and not reasons
-    if not pairs:
-        reasons.append("no frozen weight digests recorded")
-    for label, before, after in pairs:
-        if not (
-            _is_sha256_hex(before)
-            and _is_sha256_hex(after)
-            and hmac.compare_digest(before, after)
-        ):
-            weights_ok = False
-            reasons.append(f"{label} weights digest missing, invalid, or mismatched")
-
-    events_ok = True
-    event_count = 0
-    if steps > 0:
-        events = metrics.get("events")
-        if not isinstance(events, list) or len(events) != steps:
-            events_ok = False
-            event_count = len(events) if isinstance(events, list) else -1
-            reasons.append(f"expected {steps} denoising events, got {event_count}")
-        else:
-            event_count = len(events)
-    return {
-        "passed": bool(weights_ok and events_ok and not reasons),
-        "weights_verified": weights_ok,
-        "events_verified": events_ok,
-        "event_count": event_count,
-        "expected_steps": steps,
-        "reasons": reasons,
-    }
 
 
 def _weights_source_for(model, *, vae=None, runtime=None) -> dict:
@@ -566,6 +190,8 @@ def _scene_check(scene, folder: Path) -> dict:
         "cuts": analysis.cuts,
         "visible": tracks["lead"]["visible"],
         "lost": tracks["lead"]["lost"],
+        "leaked": tracks["lead"]["leaked"],
+        "trusted": tracks["lead"]["trusted"],
         "occlusions": overlap,
     }
 
@@ -729,9 +355,12 @@ def _motion_check(
     contact: int | None,
     steps: int,
     prompt: str,
+    tracker=None,
+    device: str = "cuda",
 ) -> dict:
     size = scene.size
-    first, stop = max(lead.track.visible, key=lambda span: span[1] - span[0])
+    spans = lead.track.trusted if lead.track.leaked else lead.track.visible
+    first, stop = max(spans, key=lambda span: span[1] - span[0])
     lead.during(first, stop)
     n = stop - first
     if n < 24:
@@ -799,7 +428,13 @@ def _motion_check(
         kwargs["max_steps"] = steps
     result = scene.render(**kwargs)
     media = result.save(folder / "render")
-    measured = observe_motion(scene.frames, folder / "render", subject="lead")
+    measured = observe_motion(
+        scene.frames,
+        folder / "render",
+        subject="lead",
+        tracker=tracker,
+        device=device,
+    )
     _save_json(folder / "observed.json", measured)
     evaluation = measured["evaluation"]
     integrity = _check_runtime_integrity(result, steps=steps)
@@ -838,6 +473,8 @@ def _motion_check(
 
 
 def _appearance_check(scene, lead, folder: Path, vae) -> dict:
+    if lead.track.leaked:
+        lead.during_trusted()
     size = scene.size
     frame_count = len(scene.frames)
     model = h3_model(frames=frame_count)
@@ -850,7 +487,12 @@ def _appearance_check(scene, lead, folder: Path, vae) -> dict:
     counts = np.zeros(2)
     luma_before = 0.0
     luma_after = 0.0
-    for ref, new, matte in zip(baseline, saved, lead.matte, strict=True):
+    for ref, new, matte in zip(
+        baseline[lead.first : lead.stop],
+        saved[lead.first : lead.stop],
+        lead.matte,
+        strict=True,
+    ):
         ref_f = np.asarray(ref, dtype=np.float32)
         new_f = np.asarray(new, dtype=np.float32)
         delta = np.abs(new_f - ref_f).mean(2)
@@ -885,10 +527,13 @@ def _appearance_check(scene, lead, folder: Path, vae) -> dict:
 
 
 def _repair_check(scene, lead, folder: Path, vae) -> dict:
-    mask = lead.matte >= 0.5
-    frame = int(mask.sum((1, 2)).argmax())
-    mask[:frame] = False
-    mask[frame + 1 :] = False
+    if lead.track.leaked:
+        lead.during_trusted()
+    full_mask = np.zeros(scene.frames.shape[:3], dtype=bool)
+    full_mask[lead.first : lead.stop] = lead.matte >= 0.5
+    frame = int(full_mask.sum((1, 2)).argmax())
+    mask = np.zeros_like(full_mask)
+    mask[frame] = full_mask[frame]
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     result = scene.render(feedback=mask, vae=vae)
@@ -920,6 +565,8 @@ def _repair_check(scene, lead, folder: Path, vae) -> dict:
 def _memory_check(scene, lead, folder: Path, vae) -> dict:
     from lsp.memory import SceneMemory, SubjectView
 
+    if lead.track.leaked:
+        lead.during_trusted()
     model = h3_model(frames=len(scene.frames))
     parts = SimpleNamespace(components={"vae": vae})
     before = weights(parts)
@@ -931,7 +578,8 @@ def _memory_check(scene, lead, folder: Path, vae) -> dict:
         target_region=lead._box(),
         resolution=f"{scene.size[0]}x{scene.size[1]}",
     )
-    view = SubjectView(selection, tuple(lead.track.visible))
+    spans = lead.track.trusted if lead.track.leaked else lead.track.visible
+    view = SubjectView(selection, tuple(spans))
     mem.remember("lead", sample, view)
     match = mem.match("lead", sample, {"lead": view})
     after = weights(parts)
@@ -947,7 +595,9 @@ def _memory_check(scene, lead, folder: Path, vae) -> dict:
     }
 
 
-def main(argv=None, *, runtime=None, vae=None) -> dict:
+def main(
+    argv=None, *, runtime=None, vae=None, tracker=None, depth_estimator=None
+) -> dict:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="Source MP4 clip")
     parser.add_argument(
@@ -1030,6 +680,7 @@ def main(argv=None, *, runtime=None, vae=None) -> dict:
                 vae = shot.load_vae()
         return _ensure_vae_cuda(vae)
 
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     matte = None
     summary = {}
     for name in dict.fromkeys(args.only):
@@ -1045,7 +696,7 @@ def main(argv=None, *, runtime=None, vae=None) -> dict:
         }
         scene = None
         try:
-            if not torch.cuda.is_available():
+            if runtime is None and vae is None and not torch.cuda.is_available():
                 raise RuntimeError("verification requires a CUDA GPU")
             subjects = (
                 {}
@@ -1054,8 +705,19 @@ def main(argv=None, *, runtime=None, vae=None) -> dict:
             )
             if name == "scene":
                 subjects = boxes
+            depth_arg = (
+                depth_estimator
+                if (name == "scene" and depth_estimator is not None)
+                else (name == "scene")
+            )
             # Pass the MP4 Path directly so Scene preserves source stereo audio!
-            scene = Scene(args.source, subjects=subjects, depth=name == "scene")
+            scene = Scene(
+                args.source,
+                subjects=subjects,
+                depth=depth_arg,
+                tracker=tracker,
+                device=device,
+            )
             if subjects:
                 matte = scene.find("lead").track.matte
             if name == "scene":
@@ -1084,6 +746,8 @@ def main(argv=None, *, runtime=None, vae=None) -> dict:
                         contact=args.contact_frame,
                         steps=args.steps,
                         prompt=args.prompt,
+                        tracker=tracker,
+                        device=device,
                     )
                 )
             elif name == "appearance":
@@ -1116,6 +780,25 @@ def main(argv=None, *, runtime=None, vae=None) -> dict:
                 report["quality"] = quality
                 if not quality["passed"]:
                     report["checks_met"] = False
+                eff_steps = args.steps if name in ("camera", "object", "motion") else 0
+                pinned_sources = (
+                    {"repo": model.id, "revision": model.revision},
+                    community.community_source(),
+                )
+                weights_source_verified = report.get("weights_source") in pinned_sources
+                tier_info = classify_quality_tier(
+                    steps=eff_steps,
+                    size=size,
+                    quality_passed=bool(quality["passed"]),
+                    integrity_passed=bool(
+                        report.get("integrity", {}).get("passed", False)
+                    ),
+                    checks_met=bool(report.get("checks_met", False)),
+                    weights_source_verified=weights_source_verified,
+                )
+                report["quality_tier"] = tier_info["tier"]
+                report["acceptance_ready"] = tier_info["acceptance_ready"]
+                report["acceptance_reasons"] = tier_info["reasons"]
             if args.compare and render_mp4.is_file():
                 cmp_mp4 = _make_comparison(
                     args.source, render_mp4, folder / "review" / "compare.mp4"
