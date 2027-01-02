@@ -382,12 +382,15 @@ class Scene:
                     raise ValueError("redraw has no editable latent cells")
                 if (prepared.release == 1).all():
                     raise ValueError("redraw leaves no reference context")
-                metadata["redraw"] = {
+                redraw_meta = {
                     "prompt": redraw.prompt,
                     "strength": redraw.strength,
                     "shadow_halo": redraw.shadow_halo,
                     "selection_sha256": _digest(selected),
                 }
+                if redraw.halo_strength is not None:
+                    redraw_meta["halo_strength"] = redraw.halo_strength
+                metadata["redraw"] = redraw_meta
             if feedback is not None:
                 constrained = (
                     layers.protected
@@ -638,7 +641,16 @@ _UNSET = object()
 class Redraw:
     """Prompt-guided resampling inside an explicit mask or newly revealed areas."""
 
-    def __init__(self, prompt, *, mask=None, strength=0.65, steps, shadow_halo=_UNSET):
+    def __init__(
+        self,
+        prompt,
+        *,
+        mask=None,
+        strength=0.65,
+        steps,
+        shadow_halo=_UNSET,
+        halo_strength=None,
+    ):
         if type(strength) not in (int, float) or not 0 < strength <= 1:
             raise ValueError("expected strength in (0, 1]")
         if shadow_halo is _UNSET:
@@ -647,12 +659,26 @@ class Redraw:
             raise ValueError("shadow_halo must be an integer in [0, 4]")
         if mask is not None and shadow_halo != 0:
             raise ValueError("shadow_halo is only supported when mask is None")
-        self.prompt, self.mask, self.strength, self.steps, self.shadow_halo = (
-            prompt,
-            mask,
-            strength,
-            steps,
-            shadow_halo,
+        if halo_strength is not None:
+            if type(halo_strength) not in (int, float) or not 0 < halo_strength <= 1:
+                raise ValueError("expected halo_strength in (0, 1]")
+            if mask is not None:
+                raise ValueError("halo_strength is only supported when mask is None")
+            if shadow_halo == 0:
+                raise ValueError("halo_strength requires shadow_halo > 0")
+        self.prompt = prompt
+        self.mask = mask
+        self.strength = strength
+        self.steps = steps
+        self.shadow_halo = shadow_halo
+        self.halo_strength = (
+            None
+            if shadow_halo == 0
+            else (
+                min(float(strength), 0.65)
+                if halo_strength is None
+                else float(halo_strength)
+            )
         )
 
     def request(self, size, seed, max_steps, *, model=None):
@@ -684,6 +710,7 @@ class Redraw:
             vacated_erase = _expand_to_patches(
                 subject_mask(F.max_pool2d(layers.vacated.float(), 5, 1, 2))
             )
+            vacated_core_patches = vacated_erase & ~patch_locked
             if self.shadow_halo > 0:
                 radius = 2 * self.shadow_halo
                 kernel = 2 * radius + 1
@@ -712,12 +739,19 @@ class Redraw:
                 else:
                     occupied_halo = torch.zeros_like(vacated_erase)
                 env_patches = (vacated_expanded | occupied_halo) & ~patch_locked
+                halo_only_patches = env_patches & ~vacated_erase
             else:
-                env_patches = vacated_erase & ~patch_locked
+                halo_only_patches = torch.zeros_like(vacated_erase)
             missing_patches = (
                 _expand_to_patches(subject_mask(layers.missing.float())) & ~patch_locked
             )
-            release = env_patches.float() * float(self.strength)
+            release = vacated_core_patches.float() * float(self.strength)
+            if self.halo_strength is not None:
+                release = torch.where(
+                    halo_only_patches,
+                    torch.full_like(release, self.halo_strength),
+                    release,
+                )
             release = torch.where(missing_patches, torch.ones_like(release), release)
             return release, _release_to_pixel_mask(release, len(layers.frames))
         selected = layers.output_mask(self.mask, layers.support.shape)

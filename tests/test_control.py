@@ -977,10 +977,32 @@ class ControlTests(unittest.TestCase):
         from lsp.runtime import Result
         from lsp.scene import Sample
 
-        # 1. Invalid shadow_halo values fail closed on Redraw.__init__.
+        # 1. Invalid shadow_halo and halo_strength values fail closed on Redraw.__init__.
         for bad_halo in (-1, 5, 99, True, False, 1.5, "1", None):
             with self.assertRaisesRegex(ValueError, "shadow_halo"):
                 Redraw("clean road", steps=16, shadow_halo=bad_halo)
+        for bad_hs in (
+            0,
+            0.0,
+            -0.2,
+            1.2,
+            float("nan"),
+            float("inf"),
+            True,
+            False,
+            "0.5",
+        ):
+            with self.assertRaisesRegex(ValueError, "halo_strength"):
+                Redraw("clean road", steps=16, shadow_halo=1, halo_strength=bad_hs)
+        with self.assertRaisesRegex(ValueError, "shadow_halo > 0"):
+            Redraw("clean road", steps=16, shadow_halo=0, halo_strength=0.5)
+        with self.assertRaisesRegex(ValueError, "mask is None"):
+            Redraw(
+                "clean road",
+                mask=np.zeros((5, 256, 384), dtype=bool),
+                steps=16,
+                halo_strength=0.5,
+            )
 
         # 2. Moved object on 256x384 (16x24 cell grid = 8x12 patches of 2x2):
         #    source at cells (6:8, 4:6) [px y=96..128, x=64..96],
@@ -1010,25 +1032,28 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(occ_patches[:, 6:8, 16:18].all())
         self.assertFalse(occ_patches[:, :, :16].any())
 
-        # shadow_halo=1 (default):
-        rel1, sel1 = Redraw("sunlit asphalt", strength=1.0, steps=16).selection(layers)
+        # shadow_halo=1 (default) with strength=1.0:
+        # vacated core gets 1.0, outer 32px shadow/contact halo gets structure-preserving min(1.0, 0.65) = 0.65!
+        r1 = Redraw("sunlit asphalt", strength=1.0, steps=16)
+        self.assertEqual(r1.halo_strength, 0.65)
+        rel1, sel1 = r1.selection(layers)
         self.assertTrue(torch.equal(_align_release_to_patches(rel1), rel1))
-        # (a) Vacated patch (6:8, 4:6) AND its 1-patch (2-cell / 32px) cast-shadow ring (4:10, 2:8)
-        #     are unlocked EXCEPT where locked identity patch (8:10, 4:6) sits!
+        # (a) Vacated core patch (6:8, 4:6) gets 1.0; its 1-patch (2-cell / 32px) outer cast-shadow ring
+        #     gets 0.65 EXCEPT where locked identity patch (8:10, 4:6) sits!
         self.assertTrue((rel1[:, 6:8, 4:6] == 1.0).all())
-        self.assertTrue((rel1[:, 4:6, 2:8] == 1.0).all())  # top + diagonals
-        self.assertTrue((rel1[:, 6:8, 2:4] == 1.0).all())  # left
-        self.assertTrue((rel1[:, 6:8, 6:8] == 1.0).all())  # right
-        self.assertTrue((rel1[:, 8:10, 2:4] == 1.0).all())  # bottom-left diagonal
-        self.assertTrue((rel1[:, 8:10, 6:8] == 1.0).all())  # bottom-right diagonal
+        self.assertTrue(torch.allclose(rel1[:, 4:6, 2:8], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[:, 6:8, 2:4], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[:, 6:8, 6:8], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[:, 8:10, 2:4], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[:, 8:10, 6:8], torch.tensor(0.65)))
         self.assertFalse(rel1[:, 8:10, 4:6].any())  # locked bystander identity!
-        # (b) Destination contact-shadow ring (4:10, 14:20) is unlocked strictly OUTSIDE
+        # (b) Destination contact-shadow ring (4:10, 14:20) gets 0.65 strictly OUTSIDE
         #     occupied patch (6:8, 16:18) and protected patch (4:6, 16:18)!
-        self.assertTrue((rel1[:, 4:6, 14:16] == 1.0).all())
-        self.assertTrue((rel1[:, 4:6, 18:20] == 1.0).all())
-        self.assertTrue((rel1[:, 6:8, 14:16] == 1.0).all())
-        self.assertTrue((rel1[:, 6:8, 18:20] == 1.0).all())
-        self.assertTrue((rel1[:, 8:10, 14:20] == 1.0).all())
+        self.assertTrue(torch.allclose(rel1[:, 4:6, 14:16], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[:, 4:6, 18:20], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[:, 6:8, 14:16], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[:, 6:8, 18:20], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[:, 8:10, 14:20], torch.tensor(0.65)))
         # ALL occupied, identity, and protected patches stay strictly locked at 0.0!
         self.assertFalse(rel1[occ_patches | id_patches | prot_patches].any())
         # Distant background outside the 1-patch rings stays strictly locked at 0.0!
@@ -1040,23 +1065,58 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(sel1[:, 96:128, 256:288].any())
         self.assertTrue(sel1[:, 128:160, 224:320].all())
 
-        # shadow_halo=0 disables the extra halo (exact legacy behavior: vacated only, ZERO around occupied).
-        rel0, _ = Redraw(
-            "sunlit asphalt", strength=1.0, steps=16, shadow_halo=0
+        # strength=0.5 with shadow_halo=1 uses min(0.5, 0.65) = 0.5 on both core and halo!
+        r_low = Redraw("sunlit asphalt", strength=0.5, steps=16, shadow_halo=1)
+        self.assertEqual(r_low.halo_strength, 0.5)
+        rel_low, _ = r_low.selection(layers)
+        self.assertTrue(torch.allclose(rel_low[:, 6:8, 4:6], torch.tensor(0.5)))
+        self.assertTrue(torch.allclose(rel_low[:, 4:6, 2:8], torch.tensor(0.5)))
+        self.assertTrue(torch.allclose(rel_low[:, 8:10, 14:20], torch.tensor(0.5)))
+
+        # Explicit halo_strength=0.45 overrides default cleanly while leaving core at strength=1.0.
+        rel_custom, _ = Redraw(
+            "sunlit asphalt", strength=1.0, steps=16, shadow_halo=1, halo_strength=0.45
         ).selection(layers)
+        self.assertTrue((rel_custom[:, 6:8, 4:6] == 1.0).all())
+        self.assertTrue(torch.allclose(rel_custom[:, 4:6, 2:8], torch.tensor(0.45)))
+        self.assertTrue(torch.allclose(rel_custom[:, 8:10, 14:20], torch.tensor(0.45)))
+
+        # Combined move + camera pan with strength=1.0, shadow_halo=1:
+        # missing_patches = 1.0, vacated_erase = 1.0, outer halo = 0.65!
+        sc_combo = lsp.analyze(frames, subjects={"car": matte}, device="cpu")
+        sc_combo.find("car").move(
+            [(0, 272 / 384, 112 / 256), (1, 272 / 384, 112 / 256)], space="screen"
+        )
+        layers_combo = sc_combo.compile(self.stem, camera=sc_combo.camera.pan(dx=0.125))
+        layers_combo.taps[0](self.values, 0)
+        rel_combo, _ = Redraw("combo", strength=1.0, steps=16, shadow_halo=1).selection(
+            layers_combo
+        )
+        # Missing left border cols 0:4 stay at 1.0, vacated core (6:8, 7:9 -> patches 6:8, 6:10) = 1.0,
+        # destination contact-shadow ring (8:10, 14:20) = 0.65!
+        self.assertTrue((rel_combo[:, :, 0:4] == 1.0).all())
+        self.assertTrue((rel_combo[:, 6:8, 6:10] == 1.0).all())
+        self.assertTrue(torch.allclose(rel_combo[:, 8:10, 14:20], torch.tensor(0.65)))
+        self.assertFalse(rel_combo[:, 6:8, 16:18].any())
+
+        # shadow_halo=0 disables the extra halo (exact legacy behavior: vacated only, ZERO around occupied).
+        r0 = Redraw("sunlit asphalt", strength=1.0, steps=16, shadow_halo=0)
+        self.assertIsNone(r0.halo_strength)
+        rel0, _ = r0.selection(layers)
         self.assertTrue(torch.equal(_align_release_to_patches(rel0), rel0))
         self.assertTrue((rel0[:, 6:8, 4:6] == 1.0).all())
         self.assertFalse(rel0[:, 4:6, 2:8].any())
         self.assertFalse(rel0[:, :, 14:20].any())
         self.assertGreater(int((rel1 > 0).sum()), int((rel0 > 0).sum()))
 
-        # shadow_halo=2 expands to a 2-patch (4-cell / 64px) ring while still locking core patches.
+        # shadow_halo=2 expands to a 2-patch (4-cell / 64px) ring at halo_strength=min(0.8, 0.65)=0.65 while locking cores.
         rel2, _ = Redraw(
             "sunlit asphalt", strength=0.8, steps=16, shadow_halo=2
         ).selection(layers)
         self.assertTrue(torch.equal(_align_release_to_patches(rel2), rel2))
-        self.assertTrue((rel2[:, 2:4, 0:10] == 0.8).all())
-        self.assertTrue((rel2[:, 10:12, 12:22] == 0.8).all())
+        self.assertTrue(torch.allclose(rel2[:, 6:8, 4:6], torch.tensor(0.8)))
+        self.assertTrue(torch.allclose(rel2[:, 2:4, 0:10], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel2[:, 10:12, 12:22], torch.tensor(0.65)))
         self.assertFalse(rel2[occ_patches | id_patches | prot_patches].any())
 
         # 3. Pure camera pan (empty vacated & occupied) is bit-identical across shadow_halo=0..4!
@@ -1118,14 +1178,15 @@ class ControlTests(unittest.TestCase):
                     max_steps=4,
                 )
             self.assertEqual(res.metrics["redraw"]["shadow_halo"], 1)
+            self.assertEqual(res.metrics["redraw"]["halo_strength"], 0.65)
             self.assertEqual(len(seen_ar_protect), 1)
             # Shadow halo ring below destination car (y=128..160, x=256..288) is protected from auto_repair,
             # while distant corner (y=0..32, x=w-32..w) remains unprotected for flicker repair!
             self.assertTrue(seen_ar_protect[0][:, 128:160, 256:288].all())
             self.assertFalse(seen_ar_protect[0][:, 0:32, w - 32 : w].any())
 
-        # Full-frame all-1.0 release (e.g. giant remove + shadow_halo=4 at strength=1.0 on 384x256)
-        # MUST fail closed pre-GPU before shot._guided!
+        # Full-frame all-1.0 release (e.g. giant remove + shadow_halo=4 + halo_strength=1.0 on 384x256)
+        # MUST fail closed pre-GPU before shot._guided, while default halo_strength=0.65 preserves outer context!
         tiny_clip = np.full((124, 256, 384, 3), 100, dtype=np.uint8)
         giant_matte = np.zeros((124, 256, 384), dtype=np.float32)
         giant_matte[:, 32:224, 64:320] = 1.0
@@ -1143,7 +1204,9 @@ class ControlTests(unittest.TestCase):
             sc_giant.render(
                 vae=vae,
                 runtime=rt,
-                redraw=Redraw("empty", strength=1.0, steps=4, shadow_halo=4),
+                redraw=Redraw(
+                    "empty", strength=1.0, steps=4, shadow_halo=4, halo_strength=1.0
+                ),
                 max_steps=4,
             )
 
@@ -1187,7 +1250,9 @@ class ControlTests(unittest.TestCase):
         rel_rm0, _ = Redraw("road", strength=1.0, steps=16, shadow_halo=0).selection(
             layers_rm
         )
-        self.assertTrue((rel_rm1[:, 4:10, 2:8] == 1.0).all())
+        self.assertTrue((rel_rm1[:, 6:8, 4:6] == 1.0).all())
+        self.assertTrue(torch.allclose(rel_rm1[:, 4:6, 2:8], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel_rm1[:, 8:10, 2:8], torch.tensor(0.65)))
         self.assertFalse(rel_rm1[:, :4, :].any())
         self.assertTrue((rel_rm0[:, 6:8, 4:6] == 1.0).all())
         self.assertFalse(rel_rm0[:, 4:6, :].any())
@@ -1205,14 +1270,14 @@ class ControlTests(unittest.TestCase):
             layers_cp
         )
         self.assertFalse(rel_cp0.any())
-        # Copy unlocks 1-patch contact-shadow ring around destination (6:8, 16:18) while
-        # keeping both locked original (6:8, 4:6) and copy core (6:8, 16:18) strictly 0.0!
+        # Copy unlocks 1-patch contact-shadow ring around destination (6:8, 16:18) at halo_strength=0.65
+        # while keeping both locked original (6:8, 4:6) and copy core (6:8, 16:18) strictly 0.0!
         self.assertFalse(rel_cp1[:, 6:8, 4:6].any())
         self.assertFalse(rel_cp1[:, 6:8, 16:18].any())
-        self.assertTrue((rel_cp1[:, 4:6, 14:20] == 0.9).all())
-        self.assertTrue((rel_cp1[:, 8:10, 14:20] == 0.9).all())
-        self.assertTrue((rel_cp1[:, 6:8, 14:16] == 0.9).all())
-        self.assertTrue((rel_cp1[:, 6:8, 18:20] == 0.9).all())
+        self.assertTrue(torch.allclose(rel_cp1[:, 4:6, 14:20], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel_cp1[:, 8:10, 14:20], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel_cp1[:, 6:8, 14:16], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel_cp1[:, 6:8, 18:20], torch.tensor(0.65)))
         self.assertFalse(rel_cp1[:, :, :14].any())
 
         # 3. Stationary f=0, stationary prefix 0..33, 100% stationary no-op move,
@@ -1232,9 +1297,10 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(layers_f0.occupied[0, 100:124, 68:92].all())
         rel_f0, _ = Redraw("road", strength=1.0, steps=16).selection(layers_f0)
         self.assertFalse(rel_f0[0].any())
-        self.assertTrue((rel_f0[1, 4:10, 2:8] == 1.0).all())
+        self.assertTrue((rel_f0[1, 6:8, 4:6] == 1.0).all())
+        self.assertTrue(torch.allclose(rel_f0[1, 4:6, 2:8], torch.tensor(0.65)))
         self.assertFalse(rel_f0[1, 6:8, 16:18].any())
-        self.assertTrue((rel_f0[1, 8:10, 14:20] == 1.0).all())
+        self.assertTrue(torch.allclose(rel_f0[1, 8:10, 14:20], torch.tensor(0.65)))
 
         # 3b. Stationary prefix frames 0..33 on 124-frame clip -> slices 0..9 stay 100% locked!
         clip124 = np.full((124, 256, 384, 3), 100, dtype=np.uint8)
@@ -1248,9 +1314,10 @@ class ControlTests(unittest.TestCase):
         layers_pref = sc_pref.compile(self.stem)
         rel_pref, _ = Redraw("road", strength=1.0, steps=16).selection(layers_pref)
         self.assertFalse(rel_pref[:10].any())
-        self.assertTrue((rel_pref[10:, 4:10, 2:8] == 1.0).all())
+        self.assertTrue((rel_pref[10:, 6:8, 4:6] == 1.0).all())
+        self.assertTrue(torch.allclose(rel_pref[10:, 4:6, 2:8], torch.tensor(0.65)))
         self.assertFalse(rel_pref[10:, 6:8, 16:18].any())
-        self.assertTrue((rel_pref[10:, 8:10, 14:20] == 1.0).all())
+        self.assertTrue(torch.allclose(rel_pref[10:, 8:10, 14:20], torch.tensor(0.65)))
 
         # 3c. 100% stationary no-op move unlocks 0 cells, while keeping its occupied patch locked
         #     against an adjacent moving object's shadow halo!
@@ -1379,6 +1446,7 @@ class ControlTests(unittest.TestCase):
         ):
             res_exp = sc_meta.render(vae=vae, runtime=rt, redraw=r_exp, max_steps=4)
         self.assertEqual(res_exp.metrics["redraw"]["shadow_halo"], 0)
+        self.assertNotIn("halo_strength", res_exp.metrics["redraw"])
 
         # 5. Scene.render(appearance=...) with full-frame strength=1.0 ((release == 1).all())
         #    fails closed pre-GPU BEFORE encode and BEFORE shot._guided!
