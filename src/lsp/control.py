@@ -899,36 +899,78 @@ class _Layers:
                 self.occupied[span] |= placed
                 if obj.mode == "move":
                     count = stop - start
-                    angles = (
-                        inputs.angles * count
-                        if len(inputs.angles) == 1
-                        else (inputs.angles or None)
-                    )
-                    scales = (
-                        inputs.scales * count
-                        if len(inputs.scales) == 1
-                        else (inputs.scales or None)
-                    )
-                    _, _, posed = _poses(
-                        count,
-                        angles,
-                        scales,
-                        "move",
-                        obj._warp,
-                        inputs.framing,
-                    )
-                    if camera is not None:
-                        depth_span = (
-                            None
-                            if scene.analysis.depth is None
-                            else scene.analysis.depth[span]
+                    if camera is not None and obj._space == "scene":
+                        user_angles = (
+                            obj._angles * count
+                            if len(obj._angles) == 1
+                            else (obj._angles or None)
                         )
-                        erased_view = camera.window(start, stop).project_mask(
-                            erased, depth_span
+                        user_scales = (
+                            obj._scales * count
+                            if len(obj._scales) == 1
+                            else (obj._scales or None)
                         )
+                        _, _, posed = _poses(
+                            count,
+                            user_angles,
+                            user_scales,
+                            "move",
+                            obj._warp,
+                            inputs.framing,
+                        )
+                        src_xy = torch.tensor(
+                            [(x, y) for _, x, y in record["source"]],
+                            dtype=torch.float64,
+                        )
+                        dst_xy = torch.tensor(
+                            [(x, y) for _, x, y in obj.path],
+                            dtype=torch.float64,
+                        )
+                        shifted = (dst_xy - src_xy).abs().amax(1) > 1e-8
+                        hidden_frames = ~visible[span] & erased.flatten(1).any(1)
+                        moved_frames = shifted | posed | hidden_frames
                     else:
-                        erased_view = erased
-                    moved_frames = (erased_view != placed).flatten(1).any(1) | posed
+                        angles = (
+                            inputs.angles * count
+                            if len(inputs.angles) == 1
+                            else (inputs.angles or None)
+                        )
+                        scales = (
+                            inputs.scales * count
+                            if len(inputs.scales) == 1
+                            else (inputs.scales or None)
+                        )
+                        _, _, posed = _poses(
+                            count,
+                            angles,
+                            scales,
+                            "move",
+                            obj._warp,
+                            inputs.framing,
+                        )
+                        if camera is not None:
+                            depth_span = (
+                                None
+                                if scene.analysis.depth is None
+                                else scene.analysis.depth[span]
+                            )
+                            erased_view = camera.window(start, stop).project_mask(
+                                erased, depth_span
+                            )
+                            in_view = visible[span, None, None] & ~self.protected[span]
+                            placed_lo = (alpha >= 0.5 - 1e-3) & in_view
+                            placed_hi = (alpha >= 0.5 + 1e-3) & in_view
+                            mask_diff = (
+                                (
+                                    (erased_view & ~placed_lo)
+                                    | (~erased_view & placed_hi)
+                                )
+                                .flatten(1)
+                                .any(1)
+                            )
+                            moved_frames = mask_diff | posed
+                        else:
+                            moved_frames = (erased != placed).flatten(1).any(1) | posed
                     active_erased = erased & moved_frames[:, None, None]
                     active_placed = placed & moved_frames[:, None, None]
                     self.vacated[span] |= active_erased

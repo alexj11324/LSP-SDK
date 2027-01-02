@@ -1282,20 +1282,71 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(rel_mix[:, 6:8, 4:6].any())
         self.assertTrue((rel_mix[:, 8:10, 4:6] == 1.0).all())
 
-        # 3d. Stationary scene-space move under a camera pan unlocks ONLY missing border patches!
-        sc_cam_still = lsp.analyze(frames, subjects={"car": padded_matte}, device="cpu")
-        sc_cam_still.find("car").move(sc_cam_still.find("car").path, space="scene")
-        pan = sc_cam_still.camera.pan(dx=0.125)
-        layers_cam_still = sc_cam_still.compile(self.stem, camera=pan)
-        layers_cam_still.taps[0](self.values, 0)
-        self.assertFalse(layers_cam_still.vacated.any())
-        self.assertFalse(layers_cam_still.active_occupied.any())
-        rel_cam_still, _ = Redraw("pan", strength=0.65, steps=16).selection(
-            layers_cam_still
+        # 3d. Stationary scene-space move under fractional pan, smooth pan with stationary prefix,
+        #     camera zoom, and stationary screen-space move matching camera projection under fractional pan!
+        # (i) Fractional constant pan dx=0.1 (38.4px) with stationary scene-space move: 0 spurious halo cells.
+        sc_cam_frac = lsp.analyze(frames, subjects={"car": padded_matte}, device="cpu")
+        sc_cam_frac.find("car").move(sc_cam_frac.find("car").path, space="scene")
+        pan_frac = sc_cam_frac.camera.pan(dx=0.1)
+        layers_cam_frac = sc_cam_frac.compile(self.stem, camera=pan_frac)
+        layers_cam_frac.taps[0](self.values, 0)
+        self.assertFalse(layers_cam_frac.vacated.any())
+        self.assertFalse(layers_cam_frac.active_occupied.any())
+        rel_cam_frac, _ = Redraw("pan", strength=0.65, steps=16).selection(
+            layers_cam_frac
         )
-        # Missing border is left 48px = cols 0:3 -> expands to cols 0:4 at 1.0; car halo cols 6:12 stay 0.0!
-        self.assertTrue((rel_cam_still[:, :, 0:4] == 1.0).all())
-        self.assertFalse(rel_cam_still[:, :, 4:].any())
+        # Missing border is left ~38px = cols 0:3 -> expands to cols 0:4 at 1.0; zero car halo cols 4:!
+        self.assertTrue((rel_cam_frac[:, :, 0:4] == 1.0).all())
+        self.assertFalse(rel_cam_frac[:, :, 4:].any())
+
+        # (ii) Smooth fractional pan dx=0.08*t on 124 frames with stationary prefix 0..33 + later motion:
+        #      slices 0..9 unlock ONLY missing border (0 car halo cells), slices 10.. unlock car halos!
+        sc_cam_smooth = lsp.analyze(clip124, subjects={"car": matte124}, device="cpu")
+        sc_cam_smooth.find("car").move(prefix_path, space="scene")
+        pan_smooth = sc_cam_smooth.camera.pan(dx=0.08 * sc_cam_smooth.camera.time)
+        layers_cam_smooth = sc_cam_smooth.compile(self.stem, camera=pan_smooth)
+        layers_cam_smooth.taps[0](torch.zeros(1, 2, 124, 256, 384), 0)
+        self.assertFalse(layers_cam_smooth.vacated[:34].any())
+        self.assertFalse(layers_cam_smooth.active_occupied[:34].any())
+        self.assertTrue(layers_cam_smooth.vacated[34:].any())
+        self.assertTrue(layers_cam_smooth.active_occupied[34:].any())
+        rel_cam_smooth, _ = Redraw("pan", strength=0.65, steps=16).selection(
+            layers_cam_smooth
+        )
+        # Missing border stays within cols 0:2 (dx <= 31px -> cols 0:2); stationary slices 0..9 have ZERO cells in cols 2:!
+        self.assertFalse(rel_cam_smooth[:10, :, 2:].any())
+        # Moving slices 10.. unlock vacated + contact-shadow halo in cols 2: at strength=0.65!
+        self.assertTrue((rel_cam_smooth[10:, :, 2:] == 0.65).any())
+
+        # (iii) Stationary scene-space move under camera.zoom(1.25): camera magnification MUST NOT leak into posed!
+        sc_cam_zoom = lsp.analyze(frames, subjects={"car": padded_matte}, device="cpu")
+        sc_cam_zoom.find("car").move(sc_cam_zoom.find("car").path, space="scene")
+        zoom_cam = sc_cam_zoom.camera.zoom(1.25)
+        layers_cam_zoom = sc_cam_zoom.compile(self.stem, camera=zoom_cam)
+        layers_cam_zoom.taps[0](self.values, 0)
+        self.assertFalse(layers_cam_zoom.vacated.any())
+        self.assertFalse(layers_cam_zoom.active_occupied.any())
+        rel_cam_zoom, _ = Redraw("zoom", strength=0.65, steps=16).selection(
+            layers_cam_zoom
+        )
+        self.assertFalse(rel_cam_zoom.any())
+
+        # (iv) Stationary screen-space move matching camera-projected position under fractional pan (incl. half-pixel):
+        #      0 spurious halo cells!
+        for dx_val in (0.1, 0.5 / 384.0):
+            sc_scr = lsp.analyze(frames, subjects={"car": padded_matte}, device="cpu")
+            pan_scr = sc_scr.camera.pan(dx=dx_val)
+            proj_xy, _ = pan_scr.project(sc_scr.find("car").centers)
+            proj_path = [
+                (i / 4, float(x), float(y)) for i, (x, y) in enumerate(proj_xy.tolist())
+            ]
+            sc_scr.find("car").move(proj_path, space="screen")
+            layers_scr = sc_scr.compile(self.stem, camera=pan_scr)
+            layers_scr.taps[0](self.values, 0)
+            self.assertFalse(layers_scr.vacated.any(), msg=f"dx={dx_val}")
+            self.assertFalse(layers_scr.active_occupied.any(), msg=f"dx={dx_val}")
+            rel_scr, _ = Redraw("pan", strength=0.65, steps=16).selection(layers_scr)
+            self.assertFalse(rel_scr[:, :, 4:].any(), msg=f"dx={dx_val}")
 
         # 4. Redraw(mask=...) defaults shadow_halo=0, records 0 in metadata, and rejects shadow_halo > 0!
         explicit = np.zeros((124, 256, 384), dtype=bool)
