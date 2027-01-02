@@ -159,27 +159,56 @@ def frame_end(index):
     return 17 * (index // 5) + 4 * (index % 5)
 
 
-def _expand_to_patches(cells: torch.Tensor) -> torch.Tensor:
-    """Expand boolean THW latent cells outward to full 2x2 H3 spatial patches."""
+def _validate_patch_size(patch_size: tuple[int, int]) -> tuple[int, int]:
+    if (
+        not isinstance(patch_size, tuple)
+        or len(patch_size) != 2
+        or any(type(v) is not int or v < 1 for v in patch_size)
+    ):
+        raise ValueError("patch_size must be a 2-tuple of positive integers")
+    return patch_size
+
+
+def _expand_to_patches(
+    mask: torch.Tensor, patch_size: tuple[int, int] = (2, 2)
+) -> torch.Tensor:
+    """Expand boolean THW latent cells outward to full spatial patches."""
+    ph, pw = _validate_patch_size(patch_size)
+    if not isinstance(mask, torch.Tensor) or mask.ndim != 3:
+        raise ValueError("expected a 3D THW tensor")
+    cells = mask.bool()
+    if ph == 1 and pw == 1:
+        return cells
     t, h, w = cells.shape
-    if h % 2 or w % 2:
-        raise ValueError("expected even spatial dimensions for H3 2x2 patch grid")
+    if h % ph or w % pw:
+        raise ValueError(
+            f"expected spatial dimensions ({h}, {w}) divisible by {ph}x{pw} patch grid"
+        )
     return (
-        cells.reshape(t, h // 2, 2, w // 2, 2)
+        cells.reshape(t, h // ph, ph, w // pw, pw)
         .any(dim=(2, 4))
-        .repeat_interleave(2, dim=1)
-        .repeat_interleave(2, dim=2)
+        .repeat_interleave(ph, dim=1)
+        .repeat_interleave(pw, dim=2)
     )
 
 
-def _align_release_to_patches(levels: torch.Tensor) -> torch.Tensor:
-    """Conservatively lock any 2x2 H3 spatial patch touching a locked (0) cell."""
-    t, h, w = levels.shape
-    if h % 2 or w % 2:
-        raise ValueError("expected even spatial dimensions for H3 2x2 patch grid")
-    patch_locked = (levels == 0).reshape(t, h // 2, 2, w // 2, 2).any(dim=(2, 4))
-    cell_locked = patch_locked.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
-    return torch.where(cell_locked, torch.zeros_like(levels), levels)
+def _align_release_to_patches(
+    release: torch.Tensor, patch_size: tuple[int, int] = (2, 2)
+) -> torch.Tensor:
+    """Conservatively lock any spatial patch touching a locked (0) cell."""
+    ph, pw = _validate_patch_size(patch_size)
+    if not isinstance(release, torch.Tensor) or release.ndim != 3:
+        raise ValueError("expected a 3D THW tensor")
+    if ph == 1 and pw == 1:
+        return release
+    t, h, w = release.shape
+    if h % ph or w % pw:
+        raise ValueError(
+            f"expected spatial dimensions ({h}, {w}) divisible by {ph}x{pw} patch grid"
+        )
+    patch_locked = (release == 0).reshape(t, h // ph, ph, w // pw, pw).any(dim=(2, 4))
+    cell_locked = patch_locked.repeat_interleave(ph, dim=1).repeat_interleave(pw, dim=2)
+    return torch.where(cell_locked, torch.zeros_like(release), release)
 
 
 def time_at(

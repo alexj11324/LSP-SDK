@@ -1071,3 +1071,83 @@ class ShotTests(unittest.TestCase):
         self.assertTrue(torch.equal(res.release, expected_aligned))
         self.assertEqual(res.metrics["guided_cells"]["editable"], 4)
         self.assertTrue(res.metrics["guided_cells"]["locked_unchanged"])
+
+    def test_move_object_propagates_shadow_halo_to_motion_release_and_guided(self):
+        import numpy as np
+
+        from lsp.ops import _align_release_to_patches
+        from lsp.shot import _move_object
+
+        move_cap, move_inputs = shot("move-object")
+        cap = Capability.model_validate(
+            move_cap.model_dump()
+            | {
+                "steps": 4,
+                "program": {"op": "move-object", "repair": 0.65, "clean": True},
+            }
+        )
+        req = Request.model_validate_json(
+            json.dumps(
+                {
+                    "capability": cap.model_dump(mode="json"),
+                    "inputs": move_inputs
+                    | {
+                        "resolution": "384x256",
+                        "prompt": "sunlit street",
+                        "goal": None,
+                        "path": [[0, 272 / 384, 112 / 256], [1, 272 / 384, 112 / 256]],
+                    },
+                    "seed": 3,
+                    "max_inference_steps": 4,
+                }
+            )
+        )
+        h3 = cap.model
+        frames = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+        sample = Sample(h3, torch.zeros(h3.grid_shape((384, 256))))
+        vae = torch.nn.Module()
+        vae.encoder = torch.nn.Module()
+        vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
+        rt = Runtime.local(h3.id, h3.revision)
+
+        matte = np.zeros((124, 256, 384), dtype=np.float32)
+        matte[:, 96:112, 64:80] = 1.0  # cell (6, 4) -> patch (6:8, 4:6)
+        target = torch.zeros((124, 256, 384), dtype=torch.float32)
+        target[:, 96:112, 256:272] = 1.0  # cell (6, 16) -> patch (6:8, 16:18)
+        support = (torch.from_numpy(matte) > 0) | (target > 0)
+        captured_release = []
+
+        def fake_guided(_rt, _req, _draft, release):
+            captured_release.append(release.clone())
+            return Result(
+                frames,
+                {"guided_cells": {"editable": int((release > 0).sum())}},
+                h3.revision,
+                sample,
+            )
+
+        with (
+            patch("lsp.shot.track_group", return_value=matte),
+            patch("lsp.shot.load_vae", return_value=vae),
+            patch("lsp.shot.background_taps", return_value=None),
+            patch(
+                "lsp.shot._object_layer",
+                return_value=((lambda x, o: x,) * 3, target, support, {}),
+            ),
+            patch("lsp.shot.encode", return_value=sample),
+            patch("lsp.shot._guided", side_effect=fake_guided),
+        ):
+            res = _move_object(rt, req, frames)
+
+        self.assertEqual(res.metrics["shadow_halo"], 1)
+        self.assertEqual(len(captured_release), 1)
+        rel = captured_release[0]
+        self.assertTrue(torch.equal(_align_release_to_patches(rel), rel))
+        # Vacated patch + 1-patch cast-shadow ring unlocked at repair=0.65.
+        self.assertTrue((rel[:, 4:10, 2:8] == 0.65).all())
+        # Destination core patch (6:8, 16:18) stays strictly locked while its contact-shadow ring is unlocked!
+        self.assertFalse(rel[:, 6:8, 16:18].any())
+        self.assertTrue((rel[:, 4:6, 14:20] == 0.65).all())
+        self.assertTrue((rel[:, 8:10, 14:20] == 0.65).all())
+        self.assertTrue((rel[:, 6:8, 14:16] == 0.65).all())
+        self.assertTrue((rel[:, 6:8, 18:20] == 0.65).all())

@@ -376,9 +376,12 @@ class Scene:
                 prepared.release = _align_release_to_patches(prepared.release)
                 if not prepared.release.any():
                     raise ValueError("redraw has no editable latent cells")
+                if (prepared.release == 1).all():
+                    raise ValueError("redraw leaves no locked reference context")
                 metadata["redraw"] = {
                     "prompt": redraw.prompt,
                     "strength": redraw.strength,
+                    "shadow_halo": redraw.shadow_halo,
                     "selection_sha256": _digest(selected),
                 }
             if feedback is not None:
@@ -628,14 +631,17 @@ def _release_to_pixel_mask(release: torch.Tensor, frame_count: int) -> torch.Ten
 class Redraw:
     """Prompt-guided resampling inside an explicit mask or newly revealed areas."""
 
-    def __init__(self, prompt, *, mask=None, strength=0.65, steps):
+    def __init__(self, prompt, *, mask=None, strength=0.65, steps, shadow_halo=1):
         if type(strength) not in (int, float) or not 0 < strength <= 1:
             raise ValueError("expected strength in (0, 1]")
-        self.prompt, self.mask, self.strength, self.steps = (
+        if type(shadow_halo) is not int or not 0 <= shadow_halo <= 4:
+            raise ValueError("shadow_halo must be an integer in [0, 4]")
+        self.prompt, self.mask, self.strength, self.steps, self.shadow_halo = (
             prompt,
             mask,
             strength,
             steps,
+            shadow_halo,
         )
 
     def request(self, size, seed, max_steps, *, model=None):
@@ -664,14 +670,39 @@ class Redraw:
         if self.mask is None:
             locked = layers.protected | layers.identity | layers.occupied
             patch_locked = _expand_to_patches(subject_mask(locked.float()))
-            vacated_px = F.max_pool2d(layers.vacated.float(), 5, 1, 2).bool()
-            vacated_patches = (
-                _expand_to_patches(subject_mask(vacated_px.float())) & ~patch_locked
-            )
+            vacated_cells = subject_mask(F.max_pool2d(layers.vacated.float(), 5, 1, 2))
+            vacated_patches = _expand_to_patches(vacated_cells)
+            if self.shadow_halo > 0:
+                radius = 2 * self.shadow_halo
+                kernel = 2 * radius + 1
+                vacated_expanded = (
+                    _expand_to_patches(
+                        F.max_pool2d(vacated_patches.float(), kernel, 1, radius).bool()
+                    )
+                    if vacated_patches.any()
+                    else vacated_patches
+                )
+                if layers.occupied.any():
+                    occupied_patches = _expand_to_patches(
+                        subject_mask(layers.occupied.float())
+                    )
+                    occupied_halo = (
+                        _expand_to_patches(
+                            F.max_pool2d(
+                                occupied_patches.float(), kernel, 1, radius
+                            ).bool()
+                        )
+                        & ~patch_locked
+                    )
+                else:
+                    occupied_halo = torch.zeros_like(vacated_patches)
+                env_patches = (vacated_expanded | occupied_halo) & ~patch_locked
+            else:
+                env_patches = vacated_patches & ~patch_locked
             missing_patches = (
                 _expand_to_patches(subject_mask(layers.missing.float())) & ~patch_locked
             )
-            release = vacated_patches.float() * float(self.strength)
+            release = env_patches.float() * float(self.strength)
             release = torch.where(missing_patches, torch.ones_like(release), release)
             return release, _release_to_pixel_mask(release, len(layers.frames))
         selected = layers.output_mask(self.mask, layers.support.shape)

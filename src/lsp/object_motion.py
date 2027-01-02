@@ -369,8 +369,12 @@ def motion_support(
     return (source | (target > 0)) & changed[:, None, None]
 
 
-def motion_release(support, target, protected, start, frame_count, strength):
-    """Denoise the vacated patch and a local halo. Anchor target and protected cells."""
+def motion_release(
+    support, target, protected, start, frame_count, strength, *, shadow_halo=1
+):
+    """Denoise vacated and contact-shadow halos while anchoring target and protected patches."""
+    if type(shadow_halo) is not int or not 0 <= shadow_halo <= 4:
+        raise ValueError("shadow_halo must be an integer in [0, 4]")
 
     def cells(region):
         full = torch.zeros((frame_count, *region.shape[1:]), dtype=torch.float32)
@@ -381,6 +385,7 @@ def motion_release(support, target, protected, start, frame_count, strength):
     if protected is not None:
         locked = locked | cells(_support(protected))
     patch_locked = _expand_to_patches(locked)
-    editable = F.max_pool2d(cells(support).float(), 3, 1, 1).bool()
+    radius = max(1, 2 * shadow_halo) if shadow_halo > 0 else 1
+    editable = F.max_pool2d(cells(support).float(), 2 * radius + 1, 1, radius).bool()
     editable = _expand_to_patches(editable) & ~patch_locked
     return editable.float() * strength

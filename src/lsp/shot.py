@@ -531,11 +531,18 @@ def _move_object(runtime, request, frames):
             separate_time=True,
         )
         del taps, background
+        shadow_halo = 1
         repair = cap.program.repair
         release = None
         if repair is not None:
             release = motion_release(
-                support, target, protected, start, len(frames), repair
+                support,
+                target,
+                protected,
+                start,
+                len(frames),
+                repair,
+                shadow_halo=shadow_halo,
             )
         guided = release is not None and bool(release.any())
         if not guided:
@@ -560,6 +567,8 @@ def _move_object(runtime, request, frames):
         result = _guided(runtime, request, draft, release)
     elif vae_weights_source is not None:
         result.metrics.setdefault("weights_source", dict(vae_weights_source))
+    if repair is not None:
+        result.metrics["shadow_halo"] = shadow_halo
     result.metrics.update(
         edit="H3 encoder.conv_in object transport",
         aligned_background=bool(inputs.camera_offsets),

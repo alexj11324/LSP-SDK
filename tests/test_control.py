@@ -886,3 +886,260 @@ class ControlTests(unittest.TestCase):
                 }
             )
         render_mock.assert_not_called()
+
+    def test_patch_helpers_support_custom_patch_sizes_and_fail_closed(self):
+        from lsp.ops import _align_release_to_patches, _expand_to_patches
+
+        # 1. patch_size=(1, 1) accepts arbitrary (including odd) spatial dims cleanly.
+        odd_mask = torch.zeros((2, 3, 5), dtype=torch.bool)
+        odd_mask[0, 1, 2] = True
+        self.assertTrue(
+            torch.equal(_expand_to_patches(odd_mask, patch_size=(1, 1)), odd_mask)
+        )
+        odd_float_mask = odd_mask.float()
+        expanded_1x1 = _expand_to_patches(odd_float_mask, patch_size=(1, 1))
+        self.assertEqual(expanded_1x1.dtype, torch.bool)
+        self.assertTrue(torch.equal(expanded_1x1, odd_mask))
+
+        odd_rel = torch.tensor(
+            [[[0.0, 0.5, 0.8], [0.2, 0.0, 1.0], [0.3, 0.4, 0.9]]],
+            dtype=torch.float32,
+        )
+        self.assertTrue(
+            torch.equal(_align_release_to_patches(odd_rel, patch_size=(1, 1)), odd_rel)
+        )
+
+        # 2. Custom patch_size=(2, 2), (4, 4), and non-square (2, 4) / (1, 2).
+        for ph, pw in ((2, 2), (4, 4), (2, 4), (1, 2)):
+            mask = torch.zeros((2, 8, 8), dtype=torch.bool)
+            mask[1, ph - 1, pw - 1] = True
+            expanded = _expand_to_patches(mask, patch_size=(ph, pw))
+            expected = torch.zeros_like(mask)
+            expected[1, :ph, :pw] = True
+            self.assertTrue(
+                torch.equal(expanded, expected), msg=f"expand patch_size={(ph, pw)}"
+            )
+
+            rel = torch.full((2, 8, 8), 0.75, dtype=torch.float32)
+            rel[0, 0, 0] = 0.0
+            rel[1, ph, pw] = 0.0
+            aligned = _align_release_to_patches(rel, patch_size=(ph, pw))
+            exp_rel = torch.full_like(rel, 0.75)
+            exp_rel[0, :ph, :pw] = 0.0
+            exp_rel[1, ph : 2 * ph, pw : 2 * pw] = 0.0
+            self.assertTrue(
+                torch.equal(aligned, exp_rel), msg=f"align patch_size={(ph, pw)}"
+            )
+
+        # 3. Fail-closed on invalid patch_size, non-divisible spatial dims, and wrong ndim.
+        valid_grid = torch.zeros((2, 6, 6), dtype=torch.bool)
+        valid_rel = torch.ones((2, 6, 6), dtype=torch.float32)
+        for bad_ps in (
+            (0, 2),
+            (2, 0),
+            (-2, 2),
+            (True, 2),
+            (2, False),
+            (2.0, 2),
+            [2, 2],
+            (2,),
+            (2, 2, 2),
+            2,
+            None,
+        ):
+            with self.assertRaisesRegex(ValueError, "patch_size"):
+                _expand_to_patches(valid_grid, patch_size=bad_ps)
+            with self.assertRaisesRegex(ValueError, "patch_size"):
+                _align_release_to_patches(valid_rel, patch_size=bad_ps)
+
+        for non_div in ((4, 4), (2, 4), (4, 2)):
+            with self.assertRaisesRegex(ValueError, "divisible"):
+                _expand_to_patches(valid_grid, patch_size=non_div)
+            with self.assertRaisesRegex(ValueError, "divisible"):
+                _align_release_to_patches(valid_rel, patch_size=non_div)
+
+        with self.assertRaisesRegex(ValueError, "3D THW"):
+            _expand_to_patches(torch.zeros((4, 4), dtype=torch.bool))
+        with self.assertRaisesRegex(ValueError, "3D THW"):
+            _align_release_to_patches(torch.ones((1, 1, 2, 4, 4)))
+
+    def test_redraw_shadow_halo_decouples_body_and_environment_and_guards_scene_render(
+        self,
+    ):
+        from PIL import Image
+
+        from lsp import MODELS, Runtime
+        from lsp.camera import subject_mask
+        from lsp.ops import _align_release_to_patches, _expand_to_patches
+        from lsp.runtime import Result
+        from lsp.scene import Sample
+
+        # 1. Invalid shadow_halo values fail closed on Redraw.__init__.
+        for bad_halo in (-1, 5, 99, True, False, 1.5, "1", None):
+            with self.assertRaisesRegex(ValueError, "shadow_halo"):
+                Redraw("clean road", steps=16, shadow_halo=bad_halo)
+
+        # 2. Moved object on 256x384 (16x24 cell grid = 8x12 patches of 2x2):
+        #    source at cells (6:8, 4:6) [px y=96..128, x=64..96],
+        #    moved to cells (6:8, 16:18) [px y=96..128, x=256..288],
+        #    with a protected patch adjacent to destination at (4:6, 16:18).
+        frames = np.full((5, 256, 384, 3), 120, dtype=np.uint8)
+        matte = np.zeros((5, 256, 384), dtype=np.float32)
+        matte[:, 100:124, 68:92] = 1.0  # strictly inside patch (6:8, 4:6)
+        protect = np.zeros((5, 256, 384), dtype=bool)
+        protect[:, 68:92, 260:284] = True  # strictly inside patch (4:6, 16:18)
+        bystander = np.zeros((5, 256, 384), dtype=np.float32)
+        bystander[:, 132:156, 68:92] = 1.0  # locked identity at patch (8:10, 4:6)
+
+        scene = lsp.analyze(
+            frames,
+            subjects={"car": matte, "bystander": bystander},
+            device="cpu",
+        )
+        scene.find("bystander").lock_identity()
+        # Move car cleanly to center (272/384, 112/256) -> patch (6:8, 16:18).
+        scene.find("car").move([(0, 272 / 384, 112 / 256), (1, 272 / 384, 112 / 256)])
+        layers = scene.compile(self.stem, protect=protect)
+
+        occ_patches = _expand_to_patches(subject_mask(layers.occupied.float()))
+        id_patches = _expand_to_patches(subject_mask(layers.identity.float()))
+        prot_patches = _expand_to_patches(subject_mask(layers.protected.float()))
+        self.assertTrue(occ_patches[:, 6:8, 16:18].all())
+        self.assertFalse(occ_patches[:, :, :16].any())
+
+        # shadow_halo=1 (default):
+        rel1, sel1 = Redraw("sunlit asphalt", strength=1.0, steps=16).selection(layers)
+        self.assertTrue(torch.equal(_align_release_to_patches(rel1), rel1))
+        # (a) Vacated patch (6:8, 4:6) AND its 1-patch (2-cell / 32px) cast-shadow ring (4:10, 2:8)
+        #     are unlocked EXCEPT where locked identity patch (8:10, 4:6) sits!
+        self.assertTrue((rel1[:, 6:8, 4:6] == 1.0).all())
+        self.assertTrue((rel1[:, 4:6, 2:8] == 1.0).all())  # top + diagonals
+        self.assertTrue((rel1[:, 6:8, 2:4] == 1.0).all())  # left
+        self.assertTrue((rel1[:, 6:8, 6:8] == 1.0).all())  # right
+        self.assertTrue((rel1[:, 8:10, 2:4] == 1.0).all())  # bottom-left diagonal
+        self.assertTrue((rel1[:, 8:10, 6:8] == 1.0).all())  # bottom-right diagonal
+        self.assertFalse(rel1[:, 8:10, 4:6].any())  # locked bystander identity!
+        # (b) Destination contact-shadow ring (4:10, 14:20) is unlocked strictly OUTSIDE
+        #     occupied patch (6:8, 16:18) and protected patch (4:6, 16:18)!
+        self.assertTrue((rel1[:, 4:6, 14:16] == 1.0).all())
+        self.assertTrue((rel1[:, 4:6, 18:20] == 1.0).all())
+        self.assertTrue((rel1[:, 6:8, 14:16] == 1.0).all())
+        self.assertTrue((rel1[:, 6:8, 18:20] == 1.0).all())
+        self.assertTrue((rel1[:, 8:10, 14:20] == 1.0).all())
+        # ALL occupied, identity, and protected patches stay strictly locked at 0.0!
+        self.assertFalse(rel1[occ_patches | id_patches | prot_patches].any())
+        # Distant background outside the 1-patch rings stays strictly locked at 0.0!
+        self.assertFalse(rel1[:, 0:4, :].any())
+        self.assertFalse(rel1[:, 10:, :].any())
+        self.assertFalse(rel1[:, :, 8:14].any())
+        self.assertFalse(rel1[:, :, 20:].any())
+        # Pixel selection matches release > 0 1:1.
+        self.assertFalse(sel1[:, 96:128, 256:288].any())
+        self.assertTrue(sel1[:, 128:160, 224:320].all())
+
+        # shadow_halo=0 disables the extra halo (exact legacy behavior: vacated only, ZERO around occupied).
+        rel0, _ = Redraw(
+            "sunlit asphalt", strength=1.0, steps=16, shadow_halo=0
+        ).selection(layers)
+        self.assertTrue(torch.equal(_align_release_to_patches(rel0), rel0))
+        self.assertTrue((rel0[:, 6:8, 4:6] == 1.0).all())
+        self.assertFalse(rel0[:, 4:6, 2:8].any())
+        self.assertFalse(rel0[:, :, 14:20].any())
+        self.assertGreater(int((rel1 > 0).sum()), int((rel0 > 0).sum()))
+
+        # shadow_halo=2 expands to a 2-patch (4-cell / 64px) ring while still locking core patches.
+        rel2, _ = Redraw(
+            "sunlit asphalt", strength=0.8, steps=16, shadow_halo=2
+        ).selection(layers)
+        self.assertTrue(torch.equal(_align_release_to_patches(rel2), rel2))
+        self.assertTrue((rel2[:, 2:4, 0:10] == 0.8).all())
+        self.assertTrue((rel2[:, 10:12, 12:22] == 0.8).all())
+        self.assertFalse(rel2[occ_patches | id_patches | prot_patches].any())
+
+        # 3. Pure camera pan (empty vacated & occupied) is bit-identical across shadow_halo=0..4!
+        cam_scene = lsp.analyze(frames, subjects={}, device="cpu")
+        cam_layers = cam_scene.compile(self.stem, camera=cam_scene.camera.pan(dx=0.125))
+        cam_layers.taps[0](self.values, 0)
+        cam_ref_rel, cam_ref_sel = Redraw(
+            "pan", strength=0.75, steps=16, shadow_halo=0
+        ).selection(cam_layers)
+        for halo in (1, 2, 4):
+            h_rel, h_sel = Redraw(
+                "pan", strength=0.75, steps=16, shadow_halo=halo
+            ).selection(cam_layers)
+            self.assertTrue(torch.equal(h_rel, cam_ref_rel))
+            self.assertTrue(torch.equal(h_sel, cam_ref_sel))
+
+        # 4. Scene.render records metadata["redraw"]["shadow_halo"], propagates halo mask into
+        #    auto_repair protect on both 384x256 and 1344x768, and fails closed pre-GPU on all-1 release!
+        model = MODELS["minimax-h3"]
+        vae = torch.nn.Module()
+        vae.encoder = torch.nn.Module()
+        vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
+        rt = Runtime.local(model.id, model.revision)
+
+        for size in ((384, 256), (1344, 768)):
+            w, h = size
+            clip = np.full((124, h, w, 3), 100, dtype=np.uint8)
+            obj_m = np.zeros((124, h, w), dtype=np.float32)
+            obj_m[:, 96:128, 64:96] = 1.0
+            sc = lsp.analyze(clip, subjects={"car": obj_m}, device="cpu")
+            sc.find("car").move([(0, 272 / w, 112 / h), (1, 272 / w, 112 / h)])
+            sample = Sample(model, torch.zeros(model.grid_shape(size)))
+            decoded = [Image.new("RGB", size, "black") for _ in range(124)]
+            seen_ar_protect = []
+
+            def fake_guided(_rt, _req, _src, release_arg, _sample=sample, _dec=decoded):
+                return Result(
+                    _dec,
+                    {"guided_cells": {"editable": int((release_arg > 0).sum())}},
+                    model.revision,
+                    _sample,
+                )
+
+            def fake_ar(_vae, sample_arg, _frames, *, protect, _seen=seen_ar_protect):
+                _seen.append(protect.clone())
+                return sample_arg, {"applied": False}
+
+            with (
+                patch("lsp.control.encode", return_value=sample),
+                patch("lsp.control.decode", return_value=decoded),
+                patch("lsp.shot._guided", side_effect=fake_guided),
+                patch("lsp.repair.auto_repair", side_effect=fake_ar),
+            ):
+                res = sc.render(
+                    vae=vae,
+                    runtime=rt,
+                    redraw=Redraw("clean road", strength=1.0, steps=4, shadow_halo=1),
+                    auto_repair=True,
+                    max_steps=4,
+                )
+            self.assertEqual(res.metrics["redraw"]["shadow_halo"], 1)
+            self.assertEqual(len(seen_ar_protect), 1)
+            # Shadow halo ring below destination car (y=128..160, x=256..288) is protected from auto_repair,
+            # while distant corner (y=0..32, x=w-32..w) remains unprotected for flicker repair!
+            self.assertTrue(seen_ar_protect[0][:, 128:160, 256:288].all())
+            self.assertFalse(seen_ar_protect[0][:, 0:32, w - 32 : w].any())
+
+        # Full-frame all-1.0 release (e.g. giant remove + shadow_halo=4 at strength=1.0 on 384x256)
+        # MUST fail closed pre-GPU before shot._guided!
+        tiny_clip = np.full((124, 256, 384, 3), 100, dtype=np.uint8)
+        giant_matte = np.zeros((124, 256, 384), dtype=np.float32)
+        giant_matte[:, 32:224, 64:320] = 1.0
+        sc_giant = lsp.analyze(tiny_clip, subjects={"giant": giant_matte}, device="cpu")
+        sc_giant.find("giant").remove()
+        sample_small = Sample(model, torch.zeros(model.grid_shape((384, 256))))
+        with (
+            patch("lsp.control.encode", return_value=sample_small),
+            patch(
+                "lsp.shot._guided",
+                side_effect=AssertionError("must fail pre-GPU when release is all 1.0"),
+            ),
+            self.assertRaisesRegex(ValueError, "reference context"),
+        ):
+            sc_giant.render(
+                vae=vae,
+                runtime=rt,
+                redraw=Redraw("empty", strength=1.0, steps=4, shadow_halo=4),
+                max_steps=4,
+            )
