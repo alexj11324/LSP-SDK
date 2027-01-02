@@ -30,6 +30,7 @@ from lsp import community, shot, vision
 from lsp.analysis import _camera, _intervals
 from lsp.audio import _ffmpeg, _input, _inspect, _local
 from lsp.contracts import Inputs, h3_model, is_valid_h3_frames
+from lsp.control import Redraw, Scene
 from lsp.media import probe_media
 from lsp.motion import plan_rebound
 from lsp.observation import observe_motion
@@ -599,6 +600,17 @@ def _along_track_path(
     return tuple((float(u[i]), float(pts[i, 0]), float(pts[i, 1])) for i in range(n))
 
 
+def _along_track_goal(path) -> lsp.MotionGoal:
+    """Build a MotionGoal aligned with the dominant travel axis of an along-track path."""
+    dx = path[-1][1] - path[0][1]
+    dy = path[-1][2] - path[0][2]
+    if abs(dx) >= abs(dy):
+        direction = "right" if dx >= 0 else "left"
+        return lsp.MotionGoal(min_span_x=max(0.05, abs(dx) * 0.75), direction=direction)
+    direction = "down" if dy >= 0 else "up"
+    return lsp.MotionGoal(min_span_y=max(0.05, abs(dy) * 0.75), direction=direction)
+
+
 def _camera_check(
     scene, folder: Path, get_runtime, get_vae, *, steps: int, prompt: str
 ) -> dict:
@@ -614,7 +626,7 @@ def _camera_check(
     )
     kwargs = {"camera": view, "vae": get_vae()}
     if steps > 0:
-        kwargs["redraw"] = lsp.Redraw(
+        kwargs["redraw"] = Redraw(
             prompt=prompt,
             strength=0.75,
             steps=steps,
@@ -743,9 +755,7 @@ def _motion_check(
         targets = (0, tick, n - 1)
     elif path_mode == "along-track":
         path = _along_track_path(xy)
-        span_x = abs(path[-1][1] - path[0][1])
-        direction = "right" if path[-1][1] >= path[0][1] else "left"
-        goal = lsp.MotionGoal(min_span_x=max(0.15, span_x * 0.75), direction=direction)
+        goal = _along_track_goal(path)
         targets = (0, n // 2, n - 1)
     else:
         direction = "left" if xy[-1, 0] >= xy[0, 0] else "right"
@@ -780,7 +790,7 @@ def _motion_check(
     )
     kwargs = {"vae": get_vae()}
     if steps > 0:
-        kwargs["redraw"] = lsp.Redraw(
+        kwargs["redraw"] = Redraw(
             prompt=prompt,
             strength=0.60,
             steps=steps,
@@ -1044,8 +1054,8 @@ def main(argv=None, *, runtime=None, vae=None) -> dict:
             )
             if name == "scene":
                 subjects = boxes
-            # Pass the MP4 Path directly so lsp.Scene preserves source stereo audio!
-            scene = lsp.Scene(args.source, subjects=subjects, depth=name == "scene")
+            # Pass the MP4 Path directly so Scene preserves source stereo audio!
+            scene = Scene(args.source, subjects=subjects, depth=name == "scene")
             if subjects:
                 matte = scene.find("lead").track.matte
             if name == "scene":
