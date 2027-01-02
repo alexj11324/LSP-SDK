@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import importlib
 import importlib.util
 import math
 import os
@@ -475,6 +477,58 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         self.assertIn("'*.md'", ci_text)
         self.assertIn("ruff check src tests scripts examples", ci_text)
         self.assertIn("ruff format --check src tests scripts examples", ci_text)
+
+    def test_scripts_and_examples_lsp_exports_resolve(self):
+        import lsp
+
+        missing: list[str] = []
+        for folder in ("scripts", "examples"):
+            for path in sorted((ROOT / folder).rglob("*.py")):
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.Attribute)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id == "lsp"
+                        and not hasattr(lsp, node.attr)
+                    ):
+                        missing.append(
+                            f"{path.relative_to(ROOT)}:{node.lineno} lsp.{node.attr}"
+                        )
+                    elif isinstance(node, ast.ImportFrom) and node.module == "lsp":
+                        for alias in node.names:
+                            if alias.name == "*":
+                                continue
+                            if hasattr(lsp, alias.name):
+                                continue
+                            try:
+                                importlib.import_module(f"lsp.{alias.name}")
+                            except ModuleNotFoundError:
+                                missing.append(
+                                    f"{path.relative_to(ROOT)}:{node.lineno} from lsp import {alias.name}"
+                                )
+        self.assertEqual(missing, [])
+
+    def test_along_track_goal_matches_dominant_axis(self):
+        horiz_xy = np.stack(
+            [np.linspace(0.70, 0.37, 24), np.linspace(0.38, 0.58, 24)], axis=1
+        )
+        horiz_path = verify_h3._along_track_path(horiz_xy)
+        horiz_goal = verify_h3._along_track_goal(horiz_path)
+        self.assertEqual(horiz_goal.direction, "left")
+        self.assertIsNotNone(horiz_goal.min_span_x)
+        self.assertIsNone(horiz_goal.min_span_y)
+        horiz_goal.require_path(horiz_path, frames=24, size=(1344, 768))
+
+        vert_xy = np.stack(
+            [np.linspace(0.45, 0.41, 24), np.linspace(0.53, 0.69, 24)], axis=1
+        )
+        vert_path = verify_h3._along_track_path(vert_xy)
+        vert_goal = verify_h3._along_track_goal(vert_path)
+        self.assertEqual(vert_goal.direction, "down")
+        self.assertIsNotNone(vert_goal.min_span_y)
+        self.assertIsNone(vert_goal.min_span_x)
+        vert_goal.require_path(vert_path, frames=24, size=(1344, 768))
 
 
 if __name__ == "__main__":
