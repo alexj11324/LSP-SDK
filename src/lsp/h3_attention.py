@@ -4,8 +4,8 @@ import math
 import numbers
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack, contextmanager
-from typing import Literal, NamedTuple
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from typing import Any, Literal
 
 import torch
 from diffusers import MiniMaxH3Scheduler, MiniMaxH3Transformer3DModel
@@ -15,22 +15,14 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
     _apply_rotary_emb,
 )
 
-from .contracts import TextCue
+from .attention import AttentionEvent
+from .contracts import TextCue, is_h3
 from .ops import frame_end, time_at
+from .specs import AttentionCapabilities, PreparedStep
 
 _MAX_PATCH_TOKENS = 102 * 24 * 42
 _MAX_HISTORY = 101
 _QUERY_CHUNK_SIZE = 64
-
-
-class AttentionEvent(NamedTuple):
-    """Per-pass record for trajectory and text K/V attention interventions."""
-
-    step: int
-    layer: int
-    active_queries: int
-    max_bias: float
-    sigma: float
 
 
 @contextmanager
@@ -1561,3 +1553,197 @@ def boost_text_kv(
         yield detailed_events
     if Counter((e.step, e.layer) for e in detailed_events) != Counter(expected):
         raise RuntimeError("missing or repeated MiniMax-H3 attention calls")
+
+
+_H3_ATTENTION_CAPABILITIES = AttentionCapabilities(
+    temporal_self_attention=True,
+    text_cross_attention=True,
+    trajectory_attention=True,
+    spatial_mask_isolation=True,
+    max_layers=50,
+    max_history=_MAX_HISTORY,
+    supports_cfg_passes=False,
+)
+
+
+class H3AttentionAdapter:
+    """MiniMax-H3 implementation of the ``specs.AttentionAdapter`` plugin protocol."""
+
+    @property
+    def capabilities(self) -> AttentionCapabilities:
+        return _H3_ATTENTION_CAPABILITIES
+
+    def matches_pipe(self, pipe: Any) -> bool:
+        scheduler = getattr(pipe, "scheduler", None)
+        if type(scheduler) is not MiniMaxH3Scheduler:
+            return False
+        tagged = getattr(pipe, "_lsp_model", None)
+        if tagged is not None and not is_h3(tagged):
+            return False
+        model = getattr(pipe, "transformer", None)
+        return (
+            type(model) is MiniMaxH3Transformer3DModel
+            or getattr(pipe, "transformer_ref", None) is not None
+        )
+
+    def transformer_blocks(self, pipe: Any) -> Sequence[torch.nn.Module]:
+        if getattr(pipe, "transformer_ref", None) is not None:
+            raise ValueError("Ref2VA does not support custom attention")
+        model = getattr(pipe, "transformer", None)
+        if type(model) is not MiniMaxH3Transformer3DModel:
+            raise ValueError("expected a MiniMax-H3 transformer")
+        return model.transformer_blocks
+
+    def prepare_step(
+        self,
+        pipe: Any,
+        step: int,
+        timestep: Any,
+        hidden_states: torch.Tensor,
+    ) -> PreparedStep:
+        if type(step) is not int or step < 0:
+            raise ValueError("step must be a non-negative integer")
+        scheduler = getattr(pipe, "scheduler", None)
+        sigma: float | None = None
+        sigmas = getattr(scheduler, "sigmas", None)
+        if sigmas is not None and step < len(sigmas):
+            sigma = float(sigmas[step].item())
+        elif isinstance(timestep, torch.Tensor) and timestep.numel() > 0:
+            sigma = 1.0 - float(timestep.detach().float().reshape(-1)[0].item())
+        elif isinstance(timestep, numbers.Real) and not isinstance(timestep, bool):
+            sigma = 1.0 - float(timestep)
+        payload = {
+            "shape": tuple(hidden_states.shape)
+            if isinstance(hidden_states, torch.Tensor)
+            else None,
+        }
+        return PreparedStep(
+            step=step,
+            sigma=sigma,
+            active=True,
+            passes_per_step=1,
+            payload=payload,
+        )
+
+    def temporal_attention(
+        self, pipe: Any, *, layers, start, stop, mask, bias, history=1
+    ):
+        return temporal_attention(
+            pipe,
+            layers=layers,
+            start=start,
+            stop=stop,
+            mask=mask,
+            bias=bias,
+            history=history,
+        )
+
+    def text_attention(
+        self, pipe: Any, *, prompt, phrase, layers, start, stop, mask, bias
+    ):
+        return text_attention(
+            pipe,
+            prompt=prompt,
+            phrase=phrase,
+            layers=layers,
+            start=start,
+            stop=stop,
+            mask=mask,
+            bias=bias,
+        )
+
+    def trajectory_attention(
+        self,
+        pipe: Any,
+        *,
+        layers,
+        start,
+        stop,
+        keys,
+        path,
+        sigma_patch,
+        strength,
+        min_sigma=0.0,
+        history=1,
+        shape=None,
+        coord_space: Literal["normalized", "patch", "auto"] = "normalized",
+    ):
+        return trajectory_attention(
+            pipe,
+            layers=layers,
+            start=start,
+            stop=stop,
+            keys=keys,
+            path=path,
+            sigma_patch=sigma_patch,
+            strength=strength,
+            min_sigma=min_sigma,
+            history=history,
+            shape=shape,
+            coord_space=coord_space,
+        )
+
+    def boost_text_kv(
+        self,
+        pipe: Any,
+        *,
+        prompt,
+        phrase,
+        layers,
+        start,
+        stop,
+        mask,
+        copies=2.0,
+        weight_map=None,
+        min_sigma=0.0,
+        duplicate_kv=False,
+    ):
+        return boost_text_kv(
+            pipe,
+            prompt=prompt,
+            phrase=phrase,
+            layers=layers,
+            start=start,
+            stop=stop,
+            mask=mask,
+            copies=copies,
+            weight_map=weight_map,
+            min_sigma=min_sigma,
+            duplicate_kv=duplicate_kv,
+        )
+
+    def steer_request(self, pipe: Any, request: Any):
+        return steer_request(pipe, request)
+
+    def install(
+        self,
+        pipe: Any,
+        *,
+        layers: Sequence[int],
+        start: int,
+        stop: int,
+        **options: Any,
+    ) -> AbstractContextManager[list[Any]]:
+        opts = dict(options)
+        mode = opts.pop("mode", "temporal")
+        if mode == "temporal":
+            return temporal_attention(
+                pipe, layers=layers, start=start, stop=stop, **opts
+            )
+        if mode == "text":
+            return text_attention(pipe, layers=layers, start=start, stop=stop, **opts)
+        if mode == "trajectory":
+            return trajectory_attention(
+                pipe, layers=layers, start=start, stop=stop, **opts
+            )
+        if mode == "boost_text_kv":
+            return boost_text_kv(pipe, layers=layers, start=start, stop=stop, **opts)
+        raise ValueError(f"unsupported MiniMax-H3 attention mode {mode!r}")
+
+
+_H3_ADAPTER_SINGLETON = H3AttentionAdapter()
+
+
+def get_h3_attention_adapter() -> H3AttentionAdapter:
+    """Return the singleton MiniMax-H3 ``AttentionAdapter``."""
+    return _H3_ADAPTER_SINGLETON
