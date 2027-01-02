@@ -673,3 +673,126 @@ class ControlTests(unittest.TestCase):
                 self.assertIsNone(r_muted.audio)
                 self.assertIsNone(r_muted.audio_latents)
                 self.assertEqual(r_muted.metrics["audio_source"], "silent")
+
+    def test_grade_preserves_soft_matte_defaults_hygiene_respects_protect_and_leak_guard(
+        self,
+    ):
+        from lsp.control import _soft_mask
+        from lsp.scene import _pixel_stats
+
+        frames = np.full((5, 64, 64, 3), 80, dtype=np.uint8)
+        soft_matte = np.zeros((5, 64, 64), dtype=np.float32)
+        # Soft-edged square: outer ring 0.25, middle ring 0.50, core 1.00.
+        soft_matte[:, 16:48, 16:48] = 0.25
+        soft_matte[:, 20:44, 20:44] = 0.50
+        soft_matte[:, 24:40, 24:40] = 1.00
+
+        stem = torch.nn.Conv3d(3, 3, 3, bias=False)
+        with torch.no_grad():
+            stem.weight.zero_()
+            stem.weight[:, :, 2, 1, 1] = torch.eye(3)
+        rgb = torch.from_numpy(frames).permute(3, 0, 1, 2)[None].float()
+        mean, std = _pixel_stats(rgb)
+        features = (rgb / 255.0 - mean) / std
+
+        scene = lsp.analyze(frames, subjects={"lead": soft_matte}, device="cpu")
+        lead = scene.find("lead")
+
+        # 1. _soft_mask preserves continuous float32 matte and rejects invalid masks.
+        sm = _soft_mask(lead, (5, 64, 64))
+        self.assertEqual(sm.dtype, torch.float32)
+        self.assertAlmostEqual(float(sm[0, 17, 17]), 0.25)
+        self.assertAlmostEqual(float(sm[0, 21, 21]), 0.50)
+        self.assertAlmostEqual(float(sm[0, 32, 32]), 1.00)
+        self.assertEqual(float(sm[0, 5, 5]), 0.0)
+        for bad_mask in (
+            np.full((5, 64, 64), 1.5, dtype=np.float32),
+            np.full((5, 64, 64), -0.1, dtype=np.float32),
+            np.full((5, 64, 64), np.nan, dtype=np.float32),
+            np.zeros((4, 64, 64), dtype=np.float32),
+            torch.zeros((5, 64, 64), dtype=torch.complex64),
+        ):
+            with self.assertRaises(ValueError):
+                _soft_mask(bad_mask, (5, 64, 64))
+
+        # 2. Default masked grade enables feather=2.0 and highlight_rolloff=True, marks soft_selection > 0 supported.
+        layers_default = scene.compile(stem, grade={"mask": lead, "exposure": 1.0})
+        report_default = layers_default.report()["grade"]
+        self.assertEqual(report_default["feather"], 2.0)
+        self.assertIs(report_default["highlight_rolloff"], True)
+        self.assertTrue(bool(layers_default.support[0, 17, 17]))
+        self.assertFalse(bool(layers_default.support[0, 5, 5]))
+
+        # 3. Full-frame grade (no mask, no protect) defaults highlight_rolloff=True without extra feather.
+        layers_full = scene.compile(stem, grade={"exposure": 1.0})
+        report_full = layers_full.report()["grade"]
+        self.assertIs(report_full["highlight_rolloff"], True)
+        self.assertNotIn("feather", report_full)
+
+        # 4. Explicit overrides feather=0.0, highlight_rolloff=False prove continuous soft matte
+        #    values (0.25 and 0.50) are preserved rather than hard-binarized at >= 0.5!
+        layers_soft_raw = scene.compile(
+            stem,
+            grade={
+                "mask": lead,
+                "exposure": 1.0,
+                "feather": 0.0,
+                "highlight_rolloff": False,
+            },
+        )
+        out_raw = layers_soft_raw.taps[0](features, 0)
+        delta_core = float(
+            (out_raw[0, 0, 0, 32, 32] - features[0, 0, 0, 32, 32]).item()
+        )
+        delta_half = float(
+            (out_raw[0, 0, 0, 21, 21] - features[0, 0, 0, 21, 21]).item()
+        )
+        delta_qtr = float((out_raw[0, 0, 0, 17, 17] - features[0, 0, 0, 17, 17]).item())
+        delta_out = float((out_raw[0, 0, 0, 5, 5] - features[0, 0, 0, 5, 5]).item())
+        self.assertGreater(delta_core, 0.1)
+        self.assertAlmostEqual(delta_half, 0.5 * delta_core, places=4)
+        self.assertAlmostEqual(delta_qtr, 0.25 * delta_core, places=4)
+        self.assertEqual(delta_out, 0.0)
+
+        # 5. source_protected strictly vetoes graded pixels (exact 0 change even with default feather=2.0).
+        protect = np.zeros((5, 64, 64), dtype=bool)
+        protect[:, 24:40, 24:32] = True
+        layers_prot = scene.compile(
+            stem, protect=protect, grade={"mask": lead, "exposure": 1.0}
+        )
+        out_prot = layers_prot.taps[0](features, 0)
+        prot_t = torch.from_numpy(protect)[None, None].expand_as(features)
+        self.assertTrue(torch.equal(out_prot[prot_t], features[prot_t]))
+        self.assertFalse(bool(layers_prot.support[0, 32, 28]))
+        self.assertTrue(bool(layers_prot.support[0, 32, 36]))
+
+        # 6. Scene.render rejects leaked Subject AND invalid non-Subject grade mask BEFORE loading VAE.
+        clip124 = np.zeros((124, 256, 384, 3), dtype=np.uint8)
+        leaked_matte = np.zeros((124, 256, 384), dtype=np.float32)
+        leaked_matte[:100, 112:144, 176:208] = 1.0
+        leaked_matte[100:, 20:236, 40:344] = 1.0
+        scene_leaked = lsp.analyze(
+            clip124,
+            subjects={"lead": (176, 112, 208, 144)},
+            tracker=lambda c, b, *, device: leaked_matte.copy(),
+            device="cpu",
+        )
+        with (
+            patch("lsp.control._render") as render_mock,
+            self.assertRaisesRegex(ValueError, "leaked tracking masks"),
+        ):
+            scene_leaked.render(
+                grade={"mask": scene_leaked.find("lead"), "exposure": 1.0}
+            )
+        render_mock.assert_not_called()
+        with (
+            patch("lsp.control._render") as render_mock,
+            self.assertRaisesRegex(ValueError, "matching THW mask"),
+        ):
+            scene_leaked.render(
+                grade={
+                    "mask": np.full((124, 256, 384), 2.0, dtype=np.float32),
+                    "exposure": 1.0,
+                }
+            )
+        render_mock.assert_not_called()

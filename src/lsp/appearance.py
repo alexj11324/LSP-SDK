@@ -1,5 +1,6 @@
 """Masked, time-varying appearance changes at the H3 causal encoder stem."""
 
+import math
 from functools import partial
 
 import torch
@@ -12,6 +13,32 @@ from .scene import _pixel_stats
 
 GRADE_STAGE = "vae.encoder.conv_in.causal_features"
 _REC709_LUMA = (0.2126, 0.7152, 0.0722)
+
+
+def _gaussian_kernel_1d(sigma: float) -> torch.Tensor:
+    radius = max(1, math.ceil(3.0 * sigma))
+    coords = torch.arange(-radius, radius + 1, dtype=torch.float32)
+    kernel = torch.exp(-0.5 * (coords / sigma).square())
+    return kernel / kernel.sum()
+
+
+def _gaussian_blur_2d(alpha: torch.Tensor, kernel_1d: torch.Tensor) -> torch.Tensor:
+    """Apply a separable 2D Gaussian blur via 1D F.conv2d (never F.conv3d)."""
+    radius = kernel_1d.numel() // 2
+    kx = kernel_1d.view(1, 1, 1, -1)
+    ky = kernel_1d.view(1, 1, -1, 1)
+    blurred = F.conv2d(F.pad(alpha, (radius, radius, 0, 0), mode="replicate"), kx)
+    blurred = F.conv2d(F.pad(blurred, (0, 0, radius, radius), mode="replicate"), ky)
+    return blurred.clamp(0.0, 1.0)
+
+
+def _inward_feather(alpha: torch.Tensor, kernel_1d: torch.Tensor) -> torch.Tensor:
+    """Smoothly taper alpha strictly inward from mask edges with zero outward bleed."""
+    blurred = _gaussian_blur_2d(alpha, kernel_1d)
+    taper = (2.0 * blurred - 1.0).clamp(0.0, 1.0) * alpha
+    fallback = torch.minimum(alpha, blurred)
+    use_fallback = taper.amax(dim=(2, 3), keepdim=True) < 0.25
+    return torch.where(use_fallback, fallback, taper)
 
 
 def _reference_means(image, stem):
@@ -49,6 +76,8 @@ def grade(
     light_ev=0.0,
     reference=None,
     reference_mix=1.0,
+    feather=0.0,
+    highlight_rolloff=False,
 ):
     """Return three source-time editors for encode(..., separate_time=True).
 
@@ -100,6 +129,16 @@ def grade(
     mix = control(reference_mix, 0, 1)
     if reference is None and not (mix == 1).all():
         raise ValueError("reference_mix requires a reference")
+    if (
+        type(feather) not in (int, float)
+        or not math.isfinite(feather)
+        or not 0.0 <= feather <= 64.0
+    ):
+        raise ValueError("feather must be a finite number in [0, 64]")
+    feather_sigma = float(feather)
+    feather_kernel = _gaussian_kernel_1d(feather_sigma) if feather_sigma > 0.0 else None
+    if type(highlight_rolloff) is not bool:
+        raise ValueError("highlight_rolloff must be a boolean")
     means = _reference_means(reference, stem) if reference is not None else None
 
     mean, std = _pixel_stats(stem.weight.detach().double().cpu())
@@ -128,8 +167,10 @@ def grade(
 
     kernels_flat = []
     kernels_pinv = []
+    luma_projs = []
     color_offsets = []
     black_offsets = []
+    luma_bias = float((luma * mean_vec).sum())
     for kernel in stem.weight.detach().double().cpu().unbind(2)[::-1]:
         c_out = kernel.shape[0]
         k_flat = kernel.reshape(c_out, 27)
@@ -137,6 +178,8 @@ def grade(
         k_sum = kernel.sum((2, 3))
         kernels_flat.append(k_flat.float())
         kernels_pinv.append(k_pinv.float())
+        k_pinv_rgb_avg = k_pinv.reshape(3, 9, c_out).mean(dim=1)
+        luma_projs.append(((luma * std_vec) @ k_pinv_rgb_avg).float())
         color_offsets.append((norm_b @ k_sum.T).float().view(total, c_out, 1, 1))
         black_offsets.append((k_sum @ mean_over_std).float().view(1, c_out, 1, 1))
 
@@ -159,6 +202,8 @@ def grade(
             return features
         device = features.device
         alpha = mask[span, None].to(device, torch.float32)
+        if feather_kernel is not None:
+            alpha = _inward_feather(alpha, feather_kernel.to(device))
         base = features[0].transpose(0, 1).float()
         response = base
         if means is not None:
@@ -199,7 +244,24 @@ def grade(
                     )
                 zero = black_offsets[delay].to(device)
                 factor = stops.exp2()
-                scaled = colored * factor + zero * (factor - 1.0)
+                if highlight_rolloff and bool((factor > 1.0).any()):
+                    luma_proj_dev = luma_projs[delay].to(device)
+                    luma_hat = (
+                        (
+                            torch.einsum("c,mchw->mhw", luma_proj_dev, colored)
+                            + luma_bias
+                        )
+                        .clamp(0.0, 1.0)
+                        .unsqueeze(1)
+                    )
+                    factor_eff = torch.where(
+                        factor > 1.0,
+                        factor / (1.0 + (factor - 1.0) * luma_hat),
+                        factor,
+                    )
+                    scaled = colored * factor_eff + zero * (factor_eff - 1.0)
+                else:
+                    scaled = colored * factor + zero * (factor - 1.0)
         out = torch.lerp(base, scaled, alpha).to(features.dtype)
         return checked(features, out.transpose(0, 1).unsqueeze(0))
 

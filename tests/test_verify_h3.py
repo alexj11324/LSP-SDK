@@ -973,6 +973,389 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
             any("weights source" in r for r in report2["acceptance_reasons"])
         )
 
+    def test_along_track_path_follows_circular_arc_monotonically_without_chord_shortcut(
+        self,
+    ):
+        # 1. Curved 180-deg highway bend (semicircle radius 0.25 centered at (0.50, 0.60)).
+        n = 124
+        angles = np.linspace(math.pi, 0.0, n)
+        cx, cy, radius = 0.50, 0.60, 0.25
+        arc_xy = np.stack(
+            [cx + radius * np.cos(angles), cy - radius * np.sin(angles)], axis=1
+        )
+        path = verify_h3._along_track_path(arc_xy)
+        self.assertEqual(len(path), n)
+        pts = np.asarray([(x, y) for _, x, y in path], dtype=np.float64)
+        # Endpoints match observed start and end exactly (tau(0)=0, tau(1)=1).
+        np.testing.assert_allclose(pts[0], arc_xy[0], atol=1e-12)
+        np.testing.assert_allclose(pts[-1], arc_xy[-1], atol=1e-12)
+        # Every single point lies strictly ON the curved circular arc (NEVER cutting the chord!).
+        radii = np.linalg.norm(pts - np.array([cx, cy]), axis=1)
+        self.assertLess(float(np.abs(radii - radius).max()), 1e-3)
+        # Strictly monotonic forward motion along the arc (angle decreases strictly every frame).
+        out_angles = np.arctan2(cy - pts[:, 1], pts[:, 0] - cx)
+        self.assertTrue((np.diff(out_angles) < 0).all())
+        # Smooth overtaking lead peaks near mid-clip with > 40 px separation at 1344x768.
+        sep_px = np.linalg.norm((pts - arc_xy) * np.array([1344.0, 768.0]), axis=1)
+        self.assertGreater(float(sep_px.max()), 150.0)
+        self.assertAlmostEqual(int(sep_px.argmax()), n // 2, delta=8)
+        goal = verify_h3._along_track_goal(path)
+        goal.require_path(path, frames=n, size=(1344, 768))
+
+        # 2. U-turn arc whose endpoints are close (< 0.05 apart) still builds a valid goal.
+        # Shift into a horseshoe that leaves and returns near x=0.50, y=0.70.
+        t_u = np.linspace(0.0, 1.0, 48)
+        u_xy = np.stack(
+            [
+                0.50 + 0.015 * np.sin(math.pi * t_u) + 0.02 * t_u,
+                0.70 - 0.35 * np.sin(math.pi * t_u),
+            ],
+            axis=1,
+        )
+        u_path = verify_h3._along_track_path(u_xy)
+        u_goal = verify_h3._along_track_goal(u_path)
+        u_goal.require_path(u_path, frames=48, size=(1344, 768))
+
+        # 3. Fail-closed validation on invalid inputs.
+        stationary = np.tile(np.array([[0.5, 0.5]]), (24, 1))
+        with self.assertRaisesRegex(ValueError, "too little travel"):
+            verify_h3._along_track_path(stationary)
+        for bad_xy in (
+            np.zeros((1, 2)),
+            np.zeros((10, 3)),
+            np.full((10, 2), np.nan),
+        ):
+            with self.assertRaises(ValueError):
+                verify_h3._along_track_path(bad_xy)
+        for bad_lead in (0.0, -0.1, 0.25, float("nan"), True):
+            with self.assertRaises(ValueError):
+                verify_h3._along_track_path(arc_xy, max_lead=bad_lead)
+
+    def test_motion_check_uses_strength_1_five_anchors_and_rejects_mid_clip_spike(self):
+        import json
+
+        h, w = 256, 384
+        n = 124
+        frames = np.full((n, h, w, 3), 90, dtype=np.uint8)
+        matte = np.zeros((n, h, w), dtype=np.float32)
+        angles = np.linspace(math.pi, 0.0, n)
+        for i, ang in enumerate(angles):
+            cx = round((0.50 + 0.25 * math.cos(ang)) * w)
+            cy = round((0.65 - 0.25 * math.sin(ang)) * h)
+            matte[
+                i, max(0, cy - 8) : min(h, cy + 8), max(0, cx - 8) : min(w, cx + 8)
+            ] = 1.0
+
+        sha = "c" * 64
+        captured_redraws = []
+
+        def run_case(offset_fn):
+            tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            folder = tmp / "object"
+            folder.mkdir()
+            scene = verify_h3.Scene(frames, subjects={"lead": matte}, device="cpu")
+            lead = scene.find("lead")
+            preview_existed_before_render = []
+
+            def fake_render(**kwargs):
+                preview_existed_before_render.append(
+                    (folder / "review" / "preview.png").is_file()
+                )
+                captured_redraws.append(kwargs.get("redraw"))
+                return SimpleNamespace(
+                    metrics={
+                        "weights_before": sha,
+                        "weights_after": sha,
+                        "encoder": {"weights_before": sha, "weights_after": sha},
+                        "events": [{"step": s} for s in range(16)],
+                        "audio_source": "silent",
+                    },
+                    save=lambda path: path / "video.mp4",
+                )
+
+            def fake_observe(*args, **kwargs):
+                plan_data = json.loads((folder / "plan.json").read_text())
+                planned_xy = np.asarray(
+                    [(x, y) for _, x, y in plan_data["target"]], dtype=np.float64
+                )
+                observed = offset_fn(planned_xy)
+                return {
+                    "complete": True,
+                    "observed": observed.tolist(),
+                    "plan": {"passed": True},
+                    "evaluation": {"passed": True, "reasons": [], "targets": []},
+                }
+
+            with (
+                patch.object(scene, "render", side_effect=fake_render),
+                patch.object(verify_h3, "observe_motion", side_effect=fake_observe),
+                patch.object(
+                    verify_h3,
+                    "_probe_streams",
+                    return_value={"probed": True, "has_audio": False},
+                ),
+            ):
+                report = verify_h3._motion_check(
+                    scene,
+                    lead,
+                    folder,
+                    lambda: None,
+                    lambda: None,
+                    rebound=False,
+                    path_mode="along-track",
+                    contact=None,
+                    steps=16,
+                    prompt="clean highway",
+                )
+            plan_json = json.loads((folder / "plan.json").read_text())
+            return report, plan_json, preview_existed_before_render
+
+        # 1. Clean tracking on planned path passes, uses strength=1.0, 5 dense anchors, and writes preview pre-render.
+        rep_ok, plan_ok, pre_ok = run_case(lambda p: p.copy())
+        self.assertTrue(rep_ok["checks_met"], msg=rep_ok)
+        self.assertEqual(pre_ok, [True])
+        self.assertEqual(captured_redraws[-1].strength, 1.0)
+        target_frames = [t["frame"] for t in plan_ok["goal"]["targets"]]
+        self.assertEqual(target_frames, [0, n // 4, n // 2, (3 * n) // 4, n - 1])
+        self.assertAlmostEqual(rep_ok["max_target_error_px"], 0.0, places=5)
+        self.assertAlmostEqual(rep_ok["p95_target_error_px"], 0.0, places=5)
+        self.assertAlmostEqual(rep_ok["mean_target_error_px"], 0.0, places=5)
+
+        # 2. Single mid-clip spike (55 px at frame n // 8, off all 5 anchors!) fails dense max_target_error_px > 42.
+        def spike_mid(planned):
+            obs = planned.copy()
+            obs[n // 8, 0] += 55.0 / w
+            return obs
+
+        rep_spike, _, _ = run_case(spike_mid)
+        self.assertFalse(rep_spike["checks_met"])
+        self.assertGreater(rep_spike["max_target_error_px"], 50.0)
+
+        # 3. Uniform 32 px drift (passes 36 px anchors AND 42 px max) fails p95_target_error_px > 28!
+        def drift_p95(planned):
+            obs = planned.copy()
+            obs[:, 0] += 32.0 / w
+            return obs
+
+        rep_p95, _, _ = run_case(drift_p95)
+        self.assertFalse(rep_p95["checks_met"])
+        self.assertLessEqual(rep_p95["max_target_error_px"], 42.0)
+        self.assertGreater(rep_p95["p95_target_error_px"], 28.0)
+
+        # 4. Unedited playback (observed == original xy) fails separation gate even at 384x256.
+        orig_xy = np.stack(
+            [0.50 + 0.25 * np.cos(angles), 0.65 - 0.25 * np.sin(angles)], axis=1
+        )
+        rep_noop, _, _ = run_case(lambda _planned: orig_xy.copy())
+        self.assertFalse(rep_noop["checks_met"])
+        self.assertLess(rep_noop["max_original_separation_px"], 5.0)
+
+    def test_appearance_check_rejects_halo_ring_and_255_clipping_and_passes_clean_grade(
+        self,
+    ):
+        from PIL import Image
+
+        h, w = 256, 384
+        n = 124
+        base_arr = np.full((h, w, 3), 80, dtype=np.uint8)
+        base_arr[100:140, 170:210] = (60, 20, 20)
+        frames = np.broadcast_to(base_arr[None], (n, h, w, 3)).copy()
+        matte = np.zeros((n, h, w), dtype=np.float32)
+        matte[:, 100:140, 170:210] = 1.0
+        sha = "d" * 64
+
+        def run_appearance(make_edited_frame):
+            tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            folder = tmp / "appearance"
+            folder.mkdir()
+            scene = verify_h3.Scene(frames, subjects={"lead": matte}, device="cpu")
+            lead = scene.find("lead")
+            baseline_imgs = [Image.fromarray(base_arr) for _ in range(n)]
+            edited_imgs = [
+                Image.fromarray(make_edited_frame(base_arr)) for _ in range(n)
+            ]
+
+            def fake_render(**kwargs):
+                return SimpleNamespace(
+                    metrics={
+                        "encoder": {"weights_before": sha, "weights_after": sha},
+                        "audio_source": "silent",
+                        "grade": {"stage": "vae.encoder.conv_in.causal_features"},
+                    },
+                    save=lambda path: path / "video.mp4",
+                )
+
+            with (
+                patch.object(verify_h3, "encode", return_value=None),
+                patch.object(verify_h3, "decode", return_value=baseline_imgs),
+                patch.object(scene, "render", side_effect=fake_render),
+                patch.object(
+                    verify_h3, "read_clip", return_value=(None, edited_imgs, {})
+                ),
+                patch.object(
+                    verify_h3,
+                    "_probe_streams",
+                    return_value={"probed": True, "has_audio": False},
+                ),
+            ):
+                return verify_h3._appearance_check(scene, lead, folder, vae=None)
+
+        # 1. Clean feathered + roll-off grade passes all gates.
+        def clean_grade(src):
+            out = src.copy()
+            out[100:140, 170:210] = (110, 45, 45)
+            return out
+
+        res_ok = run_appearance(clean_grade)
+        self.assertTrue(res_ok["checks_met"], msg=res_ok)
+        self.assertEqual(res_ok["clipped_255_before"], 0.0)
+        self.assertEqual(res_ok["clipped_255_after"], 0.0)
+        self.assertEqual(res_ok["clipped_255_delta"], 0.0)
+        self.assertEqual(res_ok["boundary_ring_mae"], 0.0)
+
+        # 2. Bright 4-px halo ring outside subject fails boundary_ring_mae even though overall outside_mae is tiny.
+        def halo_grade(src):
+            out = clean_grade(src)
+            out[96:144, 166:214] = np.where(
+                matte[0, 96:144, 166:214, None] < 0.5,
+                115,
+                out[96:144, 166:214],
+            ).astype(np.uint8)
+            return out
+
+        res_halo = run_appearance(halo_grade)
+        self.assertFalse(res_halo["checks_met"], msg=res_halo)
+        self.assertLess(res_halo["outside_mae"], 2.0)
+        self.assertGreater(res_halo["boundary_ring_mae"], 25.0)
+
+        # 3. 255 highlight blowout on 25% of inside pixels fails clipped_255_delta > 0.10.
+        def blowout_grade(src):
+            out = clean_grade(src)
+            out[100:110, 170:210] = 255
+            return out
+
+        res_clip = run_appearance(blowout_grade)
+        self.assertFalse(res_clip["checks_met"], msg=res_clip)
+        self.assertAlmostEqual(res_clip["clipped_255_delta"], 0.25, places=4)
+
+    def test_preview_only_skips_vae_and_dit_writes_preview_grid_and_never_mutates_frames(
+        self,
+    ):
+        import hashlib
+        import json
+
+        from PIL import Image
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        h, w = 256, 384
+        n = 124
+        frames = _smooth_video(n, width=w, height=h)
+        src_mp4 = _write_mp4(tmp / "clip.mp4", frames)
+        out_dir = tmp / "preview_out"
+
+        matte = np.zeros((n, h, w), dtype=np.float32)
+        for i in range(n):
+            cx = round((0.20 + 0.60 * i / (n - 1)) * w)
+            cy = round((0.55 - 0.15 * math.sin(math.pi * i / (n - 1))) * h)
+            matte[i, cy - 12 : cy + 12, cx - 12 : cx + 12] = 1.0
+
+        def fake_tracker(clip, boxes, *, device):
+            return matte.copy()
+
+        # 1. Direct _write_preview_grid check: never mutates source frames, produces crisp 2x2 PNG with overlays.
+        before_sha = hashlib.sha256(np.ascontiguousarray(frames)).hexdigest()
+        direct_png = verify_h3._write_preview_grid(
+            frames,
+            tmp / "direct" / "preview.png",
+            matte=matte,
+            original_path=[(0.2 + 0.6 * i / (n - 1), 0.5) for i in range(n)],
+            target_path=[(i / (n - 1), 0.2 + 0.6 * i / (n - 1), 0.4) for i in range(n)],
+        )
+        after_sha = hashlib.sha256(np.ascontiguousarray(frames)).hexdigest()
+        self.assertEqual(before_sha, after_sha)
+        self.assertTrue(direct_png.is_file())
+        with Image.open(direct_png) as img:
+            self.assertEqual(img.mode, "RGB")
+            self.assertEqual(img.size, (w * 2, h * 2))
+            # Verify overlay pixels differ from raw source frame 0 in top-left quadrant.
+            top_left = np.asarray(img)[:h, :w]
+            self.assertGreater(
+                float(np.abs(top_left.astype(int) - frames[0]).mean()), 0.5
+            )
+
+        # 2. Full CLI --preview-only skips ALL VAE/DiT loading and writes review/preview.png + check.json + plan.json.
+        with (
+            patch.object(
+                verify_h3.Runtime,
+                "local",
+                side_effect=AssertionError(
+                    "must not load DiT runtime in --preview-only"
+                ),
+            ),
+            patch.object(
+                verify_h3.shot,
+                "load_vae",
+                side_effect=AssertionError("must not load VAE in --preview-only"),
+            ),
+            patch.object(
+                verify_h3,
+                "encode",
+                side_effect=AssertionError("must not encode in --preview-only"),
+            ),
+            patch.object(
+                verify_h3,
+                "decode",
+                side_effect=AssertionError("must not decode in --preview-only"),
+            ),
+            patch.object(
+                verify_h3.Scene,
+                "render",
+                side_effect=AssertionError("must not render in --preview-only"),
+            ),
+        ):
+            summary = verify_h3.main(
+                [
+                    "--source",
+                    str(src_mp4),
+                    "--box",
+                    "0.15",
+                    "0.45",
+                    "0.25",
+                    "0.65",
+                    "--output",
+                    str(out_dir),
+                    "--only",
+                    "scene",
+                    "camera",
+                    "object",
+                    "appearance",
+                    "--preview-only",
+                ],
+                tracker=fake_tracker,
+            )
+
+        self.assertEqual(
+            summary,
+            {
+                "scene": "preview",
+                "camera": "preview",
+                "object": "preview",
+                "appearance": "preview",
+            },
+        )
+        for mod in ("scene", "camera", "object", "appearance"):
+            mod_dir = out_dir / mod
+            check = json.loads((mod_dir / "check.json").read_text())
+            self.assertEqual(check["status"], "preview")
+            self.assertEqual(check["preview_image"], "review/preview.png")
+            self.assertTrue((mod_dir / "review" / "preview.png").is_file())
+            self.assertFalse((mod_dir / "render").exists())
+        obj_plan = json.loads((out_dir / "object" / "plan.json").read_text())
+        self.assertEqual(obj_plan["path_mode"], "along-track")
+        self.assertEqual(len(obj_plan["target"]), n)
+        self.assertEqual(len(obj_plan["goal"]["targets"]), 5)
+        self.assertTrue((out_dir / "camera" / "plan.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

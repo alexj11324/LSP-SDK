@@ -73,6 +73,32 @@ def _mask(mask, shape, *, allow_leaked=False):
     return field
 
 
+def _soft_mask(value, shape, *, allow_leaked=False):
+    if isinstance(value, Subject):
+        _check_subject_stability(value, allow_leaked=allow_leaked)
+        matte = torch.as_tensor(value.matte, device="cpu", dtype=torch.float32)
+        if not torch.isfinite(matte).all():
+            raise ValueError("subject matte contains non-finite values")
+        region = torch.zeros(shape, dtype=torch.float32)
+        region[value.first : value.stop] = matte.clamp(0.0, 1.0)
+        return region
+    field = torch.as_tensor(value, device="cpu").detach()
+    if field.shape != shape or field.is_complex():
+        raise ValueError("expected a subject or a matching THW mask in [0, 1]")
+    if field.dtype == torch.bool:
+        return field.to(dtype=torch.float32)
+    if not (
+        field.is_floating_point()
+        or field.dtype
+        in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+    ):
+        raise ValueError("expected a subject or a matching THW mask in [0, 1]")
+    field = field.to(dtype=torch.float32)
+    if not torch.isfinite(field).all() or field.amin() < 0.0 or field.amax() > 1.0:
+        raise ValueError("expected a subject or a matching THW mask in [0, 1]")
+    return field
+
+
 def _digest(value):
     data = np.ascontiguousarray(value)
     digest = hashlib.sha256(f"{data.dtype}:{data.shape}".encode())
@@ -297,8 +323,10 @@ class Scene:
             protect = _mask(
                 protect, self.frames.shape[:3], allow_leaked=allow_leaked_mask
             )
-        if grade is not None and isinstance(grade.get("mask"), Subject):
-            _check_subject_stability(grade["mask"], allow_leaked=allow_leaked_mask)
+        if grade is not None and grade.get("mask") is not None:
+            _soft_mask(
+                grade["mask"], self.frames.shape[:3], allow_leaked=allow_leaked_mask
+            )
         if redraw is not None and isinstance(redraw.mask, Subject):
             _check_subject_stability(redraw.mask, allow_leaked=allow_leaked_mask)
         if camera is not None:
@@ -706,13 +734,18 @@ class _Layers:
         if grade is not None:
             params = dict(grade)
             mask = params.pop("mask", None)
-            selection = (
-                torch.ones_like(self.support)
+            soft_selection = (
+                torch.ones(shape, dtype=torch.float32)
                 if mask is None
-                else _mask(mask, shape, allow_leaked=allow_leaked_mask)
+                else _soft_mask(mask, shape, allow_leaked=allow_leaked_mask)
             )
-            selection = selection & ~source_protected
-            self.color = appearance.grade(self.frames, stem, mask=selection, **params)
+            soft_selection = torch.where(source_protected, 0.0, soft_selection)
+            if mask is not None or bool((soft_selection < 1.0).any()):
+                params.setdefault("feather", 2.0)
+            params.setdefault("highlight_rolloff", True)
+            self.color = appearance.grade(
+                self.frames, stem, mask=soft_selection, **params
+            )
             self.details["grade"] = {
                 key: _digest(value)
                 if key == "reference"
@@ -723,8 +756,8 @@ class _Layers:
             self.details["grade"]["stage"] = appearance.GRADE_STAGE
             if params.get("reference") is not None:
                 self.details["grade"]["reference_role"] = "stem_feature_statistics"
-            self.details["grade"]["mask_sha256"] = _digest(selection)
-            self.support |= selection
+            self.details["grade"]["mask_sha256"] = _digest(soft_selection)
+            self.support |= soft_selection > 0
         active = [obj for obj in scene._subjects.values() if obj.mode]
         if scene._order:
             targets = {obj.name for obj in active if obj.mode != "remove"}
