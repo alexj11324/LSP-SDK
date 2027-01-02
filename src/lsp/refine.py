@@ -1,10 +1,14 @@
 """Trusted local decoder feedback for the pinned image and video adapters."""
 
+import inspect
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 from functools import partial
+from types import MethodType, SimpleNamespace
+from typing import Any
 
 import torch
 from torch.nn import functional as F
@@ -142,6 +146,413 @@ def _checkpoint_h3(vae):
     return local
 
 
+_CLAMP_NAMES = frozenset(("clamp", "clamp_", "clip", "clip_"))
+
+
+def _is_positive_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _unpatchify_5d(x: torch.Tensor, patch_size: int) -> torch.Tensor:
+    if patch_size == 1:
+        return x
+    if x.ndim != 5:
+        raise ValueError(f"Invalid input shape: {x.shape}")
+    batch_size, c_patches, frames, height, width = x.shape
+    patch_area = patch_size * patch_size
+    if c_patches % patch_area != 0:
+        raise ValueError(
+            f"Invalid channel count {c_patches} for patch_size={patch_size}"
+        )
+    channels = c_patches // patch_area
+    x = x.view(batch_size, channels, patch_size, patch_size, frames, height, width)
+    x = x.permute(0, 1, 4, 5, 3, 6, 2).contiguous()
+    return x.view(batch_size, channels, frames, height * patch_size, width * patch_size)
+
+
+def _resolve_vae_module_attr(vae: Any, *names: str) -> Any:
+    for cls in type(vae).__mro__:
+        if cls is object:
+            continue
+        mod = sys.modules.get(cls.__module__)
+        if mod is None:
+            continue
+        for name in names:
+            value = getattr(mod, name, None)
+            if value is not None:
+                return value
+    return None
+
+
+def _resolve_vae_unpatchify(vae: Any) -> Callable[[torch.Tensor, int], torch.Tensor]:
+    fn = _resolve_vae_module_attr(vae, "unpatchify", "_unpatchify")
+    return fn if callable(fn) else _unpatchify_5d
+
+
+def _method_clamps_output(fn: Any) -> bool:
+    """Detect structurally whether a VAE decode method clamps its output."""
+    if fn is None:
+        return True
+    target = getattr(fn, "__func__", fn)
+    try:
+        unwrapped = inspect.unwrap(target)
+    except ValueError:
+        unwrapped = target
+    code = getattr(unwrapped, "__code__", None)
+    if code is None:
+        return True
+    return bool(_CLAMP_NAMES.intersection(code.co_names))
+
+
+def _validate_causal_tile_geometry(
+    vae: Any,
+) -> tuple[int, int, int, int, int, int | None]:
+    sr = getattr(vae, "spatial_compression_ratio", None)
+    min_h = getattr(vae, "tile_sample_min_height", None)
+    min_w = getattr(vae, "tile_sample_min_width", None)
+    stride_h = getattr(vae, "tile_sample_stride_height", None)
+    stride_w = getattr(vae, "tile_sample_stride_width", None)
+    if not all(_is_positive_int(v) for v in (sr, min_h, min_w, stride_h, stride_w)):
+        raise ValueError("invalid VAE tiling configuration")
+    if stride_h > min_h or stride_w > min_w:
+        raise ValueError("VAE tile stride must not exceed tile minimum size")
+    if min_h % sr != 0 or min_w % sr != 0 or stride_h % sr != 0 or stride_w % sr != 0:
+        raise ValueError(
+            "VAE tile dimensions and strides must be divisible by spatial_compression_ratio"
+        )
+    patch_size = getattr(getattr(vae, "config", None), "patch_size", None)
+    if patch_size is not None:
+        if not _is_positive_int(patch_size):
+            raise ValueError(f"invalid VAE patch_size: {patch_size!r}")
+        if sr % patch_size != 0:
+            raise ValueError(
+                "VAE spatial_compression_ratio must be divisible by patch_size"
+            )
+    return sr, min_h, min_w, stride_h, stride_w, patch_size
+
+
+def _causal_cache_spec(vae: Any) -> tuple[int, bool, bool] | None:
+    """Detect causal-cache VAEs (tiled or untiled) structurally (no class/model names)."""
+    for attr in ("_decode", "clear_cache", "post_quant_conv", "decoder"):
+        if not callable(getattr(vae, attr, None)):
+            return None
+
+    cached_counts = getattr(vae, "_cached_conv_counts", None)
+    dec_conv_count = (
+        cached_counts.get("decoder")
+        if isinstance(cached_counts, Mapping)
+        else cached_counts
+    )
+    if not _is_positive_int(dec_conv_count):
+        return None
+
+    patch_size = getattr(getattr(vae, "config", None), "patch_size", None)
+    if patch_size is not None and not _is_positive_int(patch_size):
+        return None
+
+    decoder_fn = getattr(vae.decoder, "forward", vae.decoder)
+    try:
+        params = inspect.signature(decoder_fn).parameters
+    except (TypeError, ValueError):
+        return None
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if not has_var_kw and not ({"feat_cache", "feat_idx"} <= params.keys()):
+        return None
+    accepts_first_chunk = has_var_kw or ("first_chunk" in params)
+
+    use_tiling = bool(getattr(vae, "use_tiling", False))
+    if use_tiling:
+        for attr in ("tiled_decode", "blend_v", "blend_h"):
+            if not callable(getattr(vae, attr, None)):
+                return None
+        try:
+            _validate_causal_tile_geometry(vae)
+        except ValueError:
+            return None
+
+    return dec_conv_count, accepts_first_chunk, use_tiling
+
+
+def _checkpoint_causal_vae(
+    vae: Any, dec_conv_count: int, accepts_first_chunk: bool, *, use_tiling: bool
+):
+    """Shallow-copy a causal-cache VAE with isolated local caches and per-tile checkpointing."""
+    local = copy(vae)
+    unpatchify_fn = _resolve_vae_unpatchify(vae)
+    decoder_output_cls = _resolve_vae_module_attr(vae, "DecoderOutput")
+    clamp_tiled = _method_clamps_output(getattr(vae, "tiled_decode", None))
+    clamp_untiled = _method_clamps_output(getattr(vae, "_decode", None))
+
+    def _wrap_output(dec: torch.Tensor, return_dict: bool):
+        if not return_dict:
+            return (dec,)
+        if callable(decoder_output_cls):
+            return decoder_output_cls(sample=dec)
+        return SimpleNamespace(sample=dec)
+
+    def _call_decoder(
+        self_vae: Any,
+        t_in: torch.Tensor,
+        feat_cache: list[Any],
+        *,
+        first_chunk: bool,
+    ) -> torch.Tensor:
+        if accepts_first_chunk:
+            return self_vae.decoder(
+                t_in,
+                feat_cache=feat_cache,
+                feat_idx=[0],
+                first_chunk=first_chunk,
+            )
+        return self_vae.decoder(
+            t_in,
+            feat_cache=feat_cache,
+            feat_idx=[0],
+        )
+
+    def _decode_tile(self_vae: Any, tile_z: torch.Tensor) -> torch.Tensor:
+        # Allocate a fresh per-tile cache so checkpoint forward/recompute never
+        # mutates shared instance state (_feat_map / _conv_idx) on the VAE.
+        feat_cache: list[Any] = [None] * dec_conv_count
+        time_chunks = []
+        for k in range(tile_z.shape[2]):
+            t_in = self_vae.post_quant_conv(tile_z[:, :, k : k + 1, :, :])
+            time_chunks.append(
+                _call_decoder(self_vae, t_in, feat_cache, first_chunk=(k == 0))
+            )
+        return torch.cat(time_chunks, dim=2)
+
+    def _decode_untiled(self_vae: Any, z: torch.Tensor) -> torch.Tensor:
+        feat_cache: list[Any] = [None] * dec_conv_count
+        x = self_vae.post_quant_conv(z)
+        time_chunks = []
+        for k in range(z.shape[2]):
+            t_in = x[:, :, k : k + 1, :, :]
+            time_chunks.append(
+                _call_decoder(self_vae, t_in, feat_cache, first_chunk=(k == 0))
+            )
+        return torch.cat(time_chunks, dim=2)
+
+    def _tiled_decode(self_vae: Any, z: torch.Tensor, return_dict: bool = True):
+        if z.ndim != 5 or min(z.shape) <= 0:
+            raise ValueError(
+                f"expected non-empty 5D latent tensor, got shape {tuple(z.shape)}"
+            )
+        _, _, _, height, width = z.shape
+        sr, min_h, min_w, stride_h, stride_w, patch_size = (
+            _validate_causal_tile_geometry(self_vae)
+        )
+
+        sample_height = height * sr
+        sample_width = width * sr
+        tile_latent_min_height = min_h // sr
+        tile_latent_min_width = min_w // sr
+        tile_latent_stride_height = stride_h // sr
+        tile_latent_stride_width = stride_w // sr
+        tile_sample_stride_height = stride_h
+        tile_sample_stride_width = stride_w
+
+        if patch_size is not None:
+            sample_height = sample_height // patch_size
+            sample_width = sample_width // patch_size
+            tile_sample_stride_height = tile_sample_stride_height // patch_size
+            tile_sample_stride_width = tile_sample_stride_width // patch_size
+            blend_height = min_h // patch_size - tile_sample_stride_height
+            blend_width = min_w // patch_size - tile_sample_stride_width
+        else:
+            blend_height = min_h - tile_sample_stride_height
+            blend_width = min_w - tile_sample_stride_width
+
+        def _run_tile(tile_z: torch.Tensor) -> torch.Tensor:
+            return _decode_tile(self_vae, tile_z)
+
+        grad_active = torch.is_grad_enabled() and z.requires_grad
+        rows = []
+        for i in range(0, height, tile_latent_stride_height):
+            row = []
+            for j in range(0, width, tile_latent_stride_width):
+                z_tile = z[
+                    :,
+                    :,
+                    :,
+                    i : i + tile_latent_min_height,
+                    j : j + tile_latent_min_width,
+                ]
+                if grad_active and z_tile.requires_grad:
+                    decoded_tile = checkpoint(_run_tile, z_tile, use_reentrant=False)
+                else:
+                    decoded_tile = _run_tile(z_tile)
+                row.append(decoded_tile)
+            rows.append(row)
+
+        result_rows = []
+        for i, row in enumerate(rows):
+            result_row = []
+            for j, tile in enumerate(row):
+                if i > 0:
+                    tile = self_vae.blend_v(rows[i - 1][j], tile, blend_height)
+                if j > 0:
+                    tile = self_vae.blend_h(row[j - 1], tile, blend_width)
+                result_row.append(
+                    tile[:, :, :, :tile_sample_stride_height, :tile_sample_stride_width]
+                )
+            result_rows.append(torch.cat(result_row, dim=-1))
+        dec = torch.cat(result_rows, dim=3)[:, :, :, :sample_height, :sample_width]
+        del rows, result_rows
+
+        if patch_size is not None:
+            dec = unpatchify_fn(dec, patch_size=patch_size)
+
+        if clamp_tiled:
+            dec = torch.clamp(dec, min=-1.0, max=1.0)
+        return _wrap_output(dec, return_dict)
+
+    def _checkpointed_decode(self_vae: Any, z: torch.Tensor, return_dict: bool = True):
+        if z.ndim != 5 or min(z.shape) <= 0:
+            raise ValueError(
+                f"expected non-empty 5D latent tensor, got shape {tuple(z.shape)}"
+            )
+        _, _, _, height, width = z.shape
+        if use_tiling and bool(getattr(self_vae, "use_tiling", False)):
+            sr, min_h, min_w, _, _, _ = _validate_causal_tile_geometry(self_vae)
+            if width > min_w // sr or height > min_h // sr:
+                return self_vae.tiled_decode(z, return_dict=return_dict)
+
+        def _run_untiled(tile_z: torch.Tensor) -> torch.Tensor:
+            return _decode_untiled(self_vae, tile_z)
+
+        if torch.is_grad_enabled() and z.requires_grad:
+            dec = checkpoint(_run_untiled, z, use_reentrant=False)
+        else:
+            dec = _run_untiled(z)
+        patch_size = getattr(getattr(self_vae, "config", None), "patch_size", None)
+        if patch_size is not None:
+            if not _is_positive_int(patch_size):
+                raise ValueError(f"invalid VAE patch_size: {patch_size!r}")
+            dec = unpatchify_fn(dec, patch_size=patch_size)
+        if clamp_untiled:
+            dec = torch.clamp(dec, min=-1.0, max=1.0)
+        return _wrap_output(dec, return_dict)
+
+    if use_tiling:
+        local.tiled_decode = MethodType(_tiled_decode, local)
+    local._decode = MethodType(_checkpointed_decode, local)
+    return local
+
+
+def _clone_with_gradient_checkpointing(
+    module: Any,
+    ckpt_fn: Callable[..., Any],
+    *,
+    memo: dict[int, tuple[Any, bool]] | None = None,
+    visiting: set[int] | None = None,
+) -> tuple[Any, bool]:
+    """Recursively shallow-copy ancestor chains to every submodule with ``gradient_checkpointing``."""
+    if memo is None:
+        memo = {}
+    if visiting is None:
+        visiting = set()
+    mid = id(module)
+    if mid in memo:
+        return memo[mid]
+    if mid in visiting:
+        return module, False
+    visiting.add(mid)
+    try:
+        has_self_gc = hasattr(module, "gradient_checkpointing")
+        sub_mods = getattr(module, "_modules", None)
+        new_children: dict[str, Any] | None = None
+        if isinstance(sub_mods, dict):
+            for key, child in sub_mods.items():
+                if child is None:
+                    continue
+                cloned_child, child_changed = _clone_with_gradient_checkpointing(
+                    child, ckpt_fn, memo=memo, visiting=visiting
+                )
+                if child_changed:
+                    if new_children is None:
+                        new_children = dict(sub_mods)
+                    new_children[key] = cloned_child
+        if not has_self_gc and new_children is None:
+            result = (module, False)
+            memo[mid] = result
+            return result
+        cloned = copy(module)
+        if new_children is not None:
+            object.__setattr__(cloned, "_modules", new_children)
+        if has_self_gc:
+            object.__setattr__(cloned, "gradient_checkpointing", True)
+            object.__setattr__(cloned, "_gradient_checkpointing_func", ckpt_fn)
+        result = (cloned, True)
+        memo[mid] = result
+        return result
+    finally:
+        visiting.discard(mid)
+
+
+def _checkpoint_vae(vae: Any, *, h3: bool) -> tuple[Any, bool]:
+    """Return ``(decode_vae, use_external_checkpoint)`` without mutating *vae*."""
+    _ensure_vae_onloaded(vae, backward=True)
+
+    # Path 1: MiniMax H3 clip-level and decoder-block checkpointing.
+    if h3 and callable(getattr(vae, "_decode_clip", None)) and hasattr(vae, "decoder"):
+        return _checkpoint_h3(vae), False
+
+    # Path 2: Causal-cache VAEs (tiled or untiled) — fresh local caches and per-tile checkpointing.
+    causal_spec = _causal_cache_spec(vae)
+    if causal_spec is not None:
+        dec_conv_count, accepts_first_chunk, use_tiling = causal_spec
+        return (
+            _checkpoint_causal_vae(
+                vae, dec_conv_count, accepts_first_chunk, use_tiling=use_tiling
+            ),
+            False,
+        )
+
+    # Path 3: Standard VAEs supporting native decoder gradient checkpointing
+    # (including nested mid_block / up_blocks submodules under vae.decoder).
+    if bool(getattr(vae, "_supports_gradient_checkpointing", False)) and hasattr(
+        vae, "decoder"
+    ):
+        ckpt_fn = partial(checkpoint, use_reentrant=False)
+        cloned_decoder, changed = _clone_with_gradient_checkpointing(
+            vae.decoder, ckpt_fn
+        )
+        if changed:
+            local = copy(vae)
+            vae_modules = getattr(vae, "_modules", None)
+            if isinstance(vae_modules, dict):
+                local_modules = dict(vae_modules)
+                object.__setattr__(local, "_modules", local_modules)
+                if "decoder" in local_modules:
+                    local_modules["decoder"] = cloned_decoder
+                else:
+                    object.__setattr__(local, "decoder", cloned_decoder)
+            else:
+                object.__setattr__(local, "decoder", cloned_decoder)
+            return local, False
+
+    # Path 4: Fallback for custom or non-checkpointable VAEs.
+    return vae, True
+
+
+def _decode_latents(
+    decode_vae: Any, z: torch.Tensor, *, use_external_checkpoint: bool
+) -> torch.Tensor:
+    if use_external_checkpoint and torch.is_grad_enabled() and z.requires_grad:
+        clear_cache = getattr(decode_vae, "clear_cache", None)
+
+        def _run_decode(t: torch.Tensor) -> torch.Tensor:
+            try:
+                return decode_vae.decode(t, return_dict=False)[0]
+            finally:
+                if callable(clear_cache):
+                    clear_cache()
+
+        return checkpoint(_run_decode, z, use_reentrant=False)
+    return decode_vae.decode(z, return_dict=False)[0]
+
+
 def _limits(iterations, max_delta):
     if type(iterations) is not int or not 1 <= iterations <= 8:
         raise ValueError("iterations must be an integer from 1 to 8")
@@ -230,13 +641,11 @@ def decoder_refine(runtime, loss, *, iterations=1, max_delta=0.05):
         if not layout:
             raise ValueError("unsupported refinement latent layout")
         checked(grid, grid)
-        _ensure_vae_onloaded(vae, backward=True)
         with torch.inference_mode(False), torch.enable_grad():
             denorm_z = _build_vae_denorm(
                 vae, codec, z_dim, grid.device, vae.dtype, h3=h3
             )
-            if h3:
-                vae = _checkpoint_h3(vae)
+            decode_vae, use_external_checkpoint = _checkpoint_vae(vae, h3=h3)
             mask = region_mask(grid, inputs, codec=codec)
             # An inference tensor cannot be used as the leaf for autograd.
             start = grid.detach().to(torch.float32, copy=True)
@@ -245,7 +654,9 @@ def decoder_refine(runtime, loss, *, iterations=1, max_delta=0.05):
                 leaf = candidate.detach().requires_grad_(True)
                 z = _pixel_shuffle_5d(leaf, codec.pixel_unshuffle_factor)
                 z = denorm_z(z)
-                decoded = vae.decode(z, return_dict=False)[0]
+                decoded = _decode_latents(
+                    decode_vae, z, use_external_checkpoint=use_external_checkpoint
+                )
                 if decoded.ndim != 5 or decoded.shape[:3] != (1, 3, expected_frames):
                     raise ValueError("expected decoded RGB in BCTHW layout")
                 pixels = _decoded_to_pixels(decoded, codec, clamp_unit=False)
@@ -839,12 +1250,7 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
             torch.empty((), device=vae_device, dtype=torch.float32), codec.pixel_norm
         )
 
-    if h3 and callable(getattr(vae, "_decode_clip", None)) and hasattr(vae, "decoder"):
-        decode_vae = _checkpoint_h3(vae)
-        use_external_checkpoint = False
-    else:
-        decode_vae = vae
-        use_external_checkpoint = True
+    decode_vae, use_external_checkpoint = _checkpoint_vae(vae, h3=h3)
 
     can_chunk_h3 = (
         h3
@@ -945,14 +1351,9 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
     def _decode_pixels(z_f32):
         z_in = _pixel_shuffle_5d(z_f32, codec.pixel_unshuffle_factor)
         z_in = denorm_z(z_in)
-        if use_external_checkpoint and torch.is_grad_enabled() and z_in.requires_grad:
-            decoded = checkpoint(
-                lambda t: decode_vae.decode(t, return_dict=False)[0],
-                z_in,
-                use_reentrant=False,
-            )
-        else:
-            decoded = decode_vae.decode(z_in, return_dict=False)[0]
+        decoded = _decode_latents(
+            decode_vae, z_in, use_external_checkpoint=use_external_checkpoint
+        )
         if decoded.shape != reference_cpu.shape or not torch.isfinite(decoded).all():
             raise ValueError("invalid decoded RGB frames during refinement")
         return _decoded_to_pixels(decoded, codec, clamp_unit=True)
