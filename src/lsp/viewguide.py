@@ -160,11 +160,11 @@ class ViewPlan:
 
     def render(self, *, redraw=None, vae=None, runtime=None, seed=42, max_steps=0):
         import torch
-        from torch.nn import functional as F
 
         from .camera import subject_mask
         from .contracts import h3_model, is_valid_h3_frames
         from .control import _Draft, _mask, _render
+        from .ops import _align_release_to_patches, _expand_to_patches
 
         if not is_valid_h3_frames(len(self.cameras)):
             raise ValueError(
@@ -189,15 +189,23 @@ class ViewPlan:
         release = None
         metadata = {"views": self.report(), "edit": "calibrated H3 latent projection"}
         if redraw is not None:
-            selected = (
-                F.max_pool2d(missing.float(), 5, 1, 2).bool()
-                if redraw.mask is None
-                else _mask(redraw.mask, missing.shape)
-            )
-            if (missing & ~selected).any():
-                raise ValueError("redraw must cover all unseen reference regions")
-            release = subject_mask(selected.float()).float() * redraw.strength
-            release.masked_fill_(subject_mask(missing.float()), 1)
+            missing_cells = subject_mask(missing.float())
+            missing_patches = _expand_to_patches(missing_cells)
+            if redraw.mask is None:
+                release = missing_patches.float()
+            else:
+                selected = _mask(redraw.mask, missing.shape)
+                if (missing & ~selected).any():
+                    raise ValueError("redraw must cover all unseen reference regions")
+                release = subject_mask(selected.float()).float() * float(
+                    redraw.strength
+                )
+                release = release.masked_fill(missing_patches, 1.0)
+            release = _align_release_to_patches(release)
+            if ((release == 0) & missing_cells).any():
+                raise ValueError(
+                    "unseen reference cells cannot remain locked after 2x2 patch alignment"
+                )
             if not release.any() or (release == 1).all():
                 raise ValueError("need both editable cells and reference context")
             metadata["redraw"] = {"prompt": redraw.prompt, "strength": redraw.strength}

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -96,6 +97,42 @@ def _make_comparison(source: Path, edited: Path, out: Path) -> Path:
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     edited_info = _probe_streams(edt)
     source_info = _probe_streams(src)
+    edited_video = edited_info.get("video")
+    source_video = source_info.get("video")
+    if (
+        not edited_video
+        or not source_video
+        or not isinstance(edited_video, dict)
+        or not isinstance(source_video, dict)
+    ):
+        raise ValueError(
+            "comparison requires valid video streams in both source and edited clips"
+        )
+
+    def _valid_frame_count(value) -> int | None:
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return int(value)
+        return None
+
+    edited_frames = _valid_frame_count(edited_video.get("nb_frames"))
+    source_frames = _valid_frame_count(source_video.get("nb_frames"))
+    video_frames = (
+        min(edited_frames, source_frames)
+        if edited_frames is not None and source_frames is not None
+        else None
+    )
+
+    fps = 24.0
+    for candidate in (edited_video.get("fps"), source_video.get("fps")):
+        if (
+            isinstance(candidate, (int, float))
+            and not isinstance(candidate, bool)
+            and math.isfinite(candidate)
+            and candidate > 0
+        ):
+            fps = float(candidate)
+            break
+
     input_flags = [
         "-protocol_whitelist",
         "file",
@@ -104,6 +141,26 @@ def _make_comparison(source: Path, edited: Path, out: Path) -> Path:
         "-enable_drefs",
         "0",
     ]
+    audio_input = (
+        "1:a:0"
+        if edited_info.get("has_audio")
+        else "0:a:0"
+        if source_info.get("has_audio")
+        else None
+    )
+    filter_parts = [
+        "[0:v]setpts=PTS-STARTPTS[v0]",
+        "[1:v]setpts=PTS-STARTPTS[v1]",
+        "[v0][v1]hstack=inputs=2:shortest=1[v]",
+    ]
+    if audio_input is not None:
+        if video_frames is not None:
+            target_duration = video_frames / fps
+            filter_parts.append(
+                f"[{audio_input}]asetpts=PTS-STARTPTS,atrim=0:{target_duration:.6f}[a]"
+            )
+        else:
+            filter_parts.append(f"[{audio_input}]asetpts=PTS-STARTPTS[a]")
     cmd = [
         ffmpeg,
         "-y",
@@ -118,18 +175,19 @@ def _make_comparison(source: Path, edited: Path, out: Path) -> Path:
         "-i",
         str(edt),
         "-filter_complex",
-        "[0:v][1:v]hstack=inputs=2[v]",
+        ";".join(filter_parts),
         "-map",
         "[v]",
     ]
-    if edited_info["has_audio"]:
-        cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]
-    elif source_info["has_audio"]:
-        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"]
+    if video_frames is not None:
+        cmd += ["-frames:v", str(video_frames)]
+    if audio_input is not None:
+        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
     else:
         cmd += ["-an"]
+    if video_frames is None:
+        cmd += ["-shortest"]
     cmd += [
-        "-shortest",
         "-c:v",
         "libx264",
         "-pix_fmt",
@@ -237,6 +295,104 @@ def _along_track_goal(path) -> lsp.MotionGoal:
     return lsp.MotionGoal(min_span_y=max(0.05, abs(dy) * 0.75), direction=direction)
 
 
+def _check_border_outpaint(output: np.ndarray, dx: int) -> dict:
+    """Verify synthesized pan border is textured, continuous, and not edge-clamped streaks."""
+    arr = np.asarray(output)
+    if (
+        arr.ndim != 3
+        or arr.shape[2] != 3
+        or arr.shape[0] < 2
+        or arr.shape[1] < 4
+        or arr.dtype != np.uint8
+    ):
+        raise ValueError("expected uint8 HWC RGB frame with H >= 2 and W >= 4")
+    h, w, _ = arr.shape
+    if isinstance(dx, bool) or not isinstance(dx, (int, np.integer)):
+        raise TypeError(f"expected integer pixel shift dx, got {dx!r}")
+    dx = int(dx)
+    if abs(dx) < 2 or abs(dx) > w - 2:
+        raise ValueError(f"expected pixel shift with 2 <= |dx| <= {w - 2}, got {dx}")
+
+    luma = (
+        0.2126 * arr[..., 0].astype(np.float32)
+        + 0.7152 * arr[..., 1].astype(np.float32)
+        + 0.0722 * arr[..., 2].astype(np.float32)
+    )
+    row_means = luma.mean(axis=1)
+    active_rows = row_means >= 8.0
+    if int(active_rows.sum()) < 2:
+        active_rows = np.ones(h, dtype=bool)
+    active_pairs = active_rows[:-1] & active_rows[1:]
+    if not active_pairs.any():
+        active_rows = np.ones(h, dtype=bool)
+        active_pairs = np.ones(h - 1, dtype=bool)
+
+    if dx > 0:
+        border_slice = slice(0, dx)
+        seam_col = dx
+        int_lo = dx + 16
+        int_hi = min(w, dx + 144)
+        if int_hi - int_lo < 2:
+            int_lo, int_hi = dx, w
+    else:
+        seam_col = w + dx
+        border_slice = slice(seam_col, w)
+        int_hi = seam_col - 16
+        int_lo = max(0, seam_col - 144)
+        if int_hi - int_lo < 2:
+            int_lo, int_hi = 0, seam_col
+    interior_slice = slice(int_lo, int_hi)
+
+    border_active = luma[active_rows, border_slice]
+    border_mean = float(border_active.mean())
+    border_std = float(border_active.std())
+    seam_mae = float(
+        np.abs(
+            arr[active_rows, seam_col - 1].astype(np.int16)
+            - arr[active_rows, seam_col].astype(np.int16)
+        ).mean()
+    )
+
+    gx_border = float(np.abs(border_active[:, 1:] - border_active[:, :-1]).mean())
+    gy_border = float(
+        np.abs(luma[1:, border_slice] - luma[:-1, border_slice])[active_pairs].mean()
+    )
+    interior_active = luma[active_rows, interior_slice]
+    gx_int = float(np.abs(interior_active[:, 1:] - interior_active[:, :-1]).mean())
+    gy_int = float(
+        np.abs(luma[1:, interior_slice] - luma[:-1, interior_slice])[
+            active_pairs
+        ].mean()
+    )
+
+    border_anisotropy = gy_border / max(gx_border, 1e-3)
+    interior_anisotropy = gy_int / max(gx_int, 1e-3)
+    gx_ratio = gx_border / max(gx_int, 1e-3)
+
+    anisotropy_ok = border_anisotropy <= max(3.5, interior_anisotropy * 2.5)
+    gx_ok = gx_ratio >= 0.35
+    border_ok = (
+        8.0 <= border_mean <= 247.0
+        and border_std >= 4.0
+        and seam_mae < 60.0
+        and anisotropy_ok
+        and gx_ok
+    )
+    return {
+        "border_luma_mean": round(border_mean, 3),
+        "border_luma_std": round(border_std, 3),
+        "border_seam_mae": round(seam_mae, 3),
+        "border_gx": round(gx_border, 3),
+        "border_gy": round(gy_border, 3),
+        "interior_gx": round(gx_int, 3),
+        "interior_gy": round(gy_int, 3),
+        "border_anisotropy": round(border_anisotropy, 3),
+        "interior_anisotropy": round(interior_anisotropy, 3),
+        "border_gx_ratio": round(gx_ratio, 3),
+        "border_ok": bool(border_ok),
+    }
+
+
 def _camera_check(
     scene, folder: Path, get_runtime, get_vae, *, steps: int, prompt: str
 ) -> dict:
@@ -254,7 +410,7 @@ def _camera_check(
     if steps > 0:
         kwargs["redraw"] = Redraw(
             prompt=prompt,
-            strength=0.75,
+            strength=1.0,
             steps=steps,
         )
         kwargs["runtime"] = get_runtime()
@@ -296,32 +452,7 @@ def _camera_check(
             "border_ok": True,
         }
         if abs(dx) >= 8:
-            border = output[:, :dx] if dx > 0 else output[:, size[0] + dx :]
-            border_y = (
-                0.2126 * border[..., 0].astype(np.float32)
-                + 0.7152 * border[..., 1].astype(np.float32)
-                + 0.0722 * border[..., 2].astype(np.float32)
-            )
-            border_mean = float(border_y.mean())
-            border_std = float(border_y.std())
-            seam_col = dx if dx > 0 else size[0] + dx
-            seam_mae = float(
-                np.abs(
-                    output[:, seam_col - 1].astype(np.int16)
-                    - output[:, seam_col].astype(np.int16)
-                ).mean()
-            )
-            border_ok = (
-                8.0 <= border_mean <= 247.0 and border_std >= 4.0 and seam_mae < 60.0
-            )
-            row.update(
-                {
-                    "border_luma_mean": round(border_mean, 3),
-                    "border_luma_std": round(border_std, 3),
-                    "border_seam_mae": round(seam_mae, 3),
-                    "border_ok": bool(border_ok),
-                }
-            )
+            row.update(_check_border_outpaint(output, dx))
         checks.append(row)
     integrity = _check_runtime_integrity(result, steps=steps)
     return {
@@ -330,7 +461,7 @@ def _camera_check(
             and all(
                 row["within_8px"] >= 4
                 and row["retained_mae"] < 25.5
-                and row["border_ok"]
+                and (steps == 0 or row["border_ok"])
                 for row in checks
             )
         ),

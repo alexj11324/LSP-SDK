@@ -28,7 +28,7 @@ from .contracts import (
     is_valid_h3_frames,
 )
 from .offload import _module_device, _vae_device, ensure_vae_onloaded
-from .ops import center
+from .ops import _align_release_to_patches, _expand_to_patches, center
 from .runtime import Result, weights
 from .scene import Sample, decode, encode
 from .vision import DEPTH_REVISION, SAM2_REVISION, analyze, resolve_overlap, track_group
@@ -267,6 +267,10 @@ def _setting(runtime, req, source, foreground):
 
 def _guided(runtime, req, source, release):
     cap = req.capability
+    clean = bool(cap.program.clean or cap.program.op == "continue")
+    release = torch.as_tensor(release)
+    if clean:
+        release = _align_release_to_patches(release)
     locked = release == 0
     if locked.all():
         raise ValueError("no editable latent cells after tracking")
@@ -291,7 +295,7 @@ def _guided(runtime, req, source, release):
         hook=source.guide(
             release,
             seed=req.seed,
-            clean=bool(cap.program.clean or cap.program.op == "continue"),
+            clean=clean,
         ),
         capture=True,
     )
@@ -366,17 +370,16 @@ def _camera(req, source, original, foreground, depth, vae, offsets, capture):
         )
         if exposure is not None:
             missing, fixed = exposure
-            allowed = (
-                subject_mask(missing.float())
-                & ~subject_mask(fixed.float())
-                & ~subject_mask(foreground)
+            patch_locked = _expand_to_patches(
+                subject_mask(fixed.float()) | subject_mask(foreground)
             )
+            allowed = _expand_to_patches(subject_mask(missing.float())) & ~patch_locked
             camera["disocclusion"] = {
                 "cells": int(allowed.sum()),
                 "total": allowed.numel(),
             }
             if req.capability.program.repair is not None:
-                release = allowed.float() * req.capability.program.repair
+                release = allowed.float() * float(req.capability.program.repair)
         method = "H3 encoder.conv_in camera with temporal background recovery"
     return edited, {**camera, "edit": method}, release
 

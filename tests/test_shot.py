@@ -945,3 +945,129 @@ class ShotTests(unittest.TestCase):
                 ("tr", "cuda"),
             ],
         )
+
+    def test_camera_expands_odd_disocclusion_to_2x2_patches_with_repair_strength_and_vetoes_locked(
+        self,
+    ):
+        import numpy as np
+
+        from lsp.ops import _align_release_to_patches
+        from lsp.shot import _camera
+
+        reframe_cap, reframe_inputs = shot("reframe")
+        cap = Capability.model_validate(
+            reframe_cap.model_dump()
+            | {
+                "steps": 16,
+                "program": {"op": "reframe", "repair": 0.65, "clean": True},
+            }
+        )
+        req = Request.model_validate_json(
+            json.dumps(
+                {
+                    "capability": cap.model_dump(mode="json"),
+                    "inputs": reframe_inputs | {"resolution": "384x256"},
+                    "seed": 7,
+                    "max_inference_steps": 16,
+                }
+            )
+        )
+        h3 = cap.model
+        frames = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+        sample = Sample(h3, torch.zeros(h3.grid_shape((384, 256))))
+        fg = np.zeros((124, 256, 384), dtype=np.float32)
+        # Foreground occupies cell (4, 20), sharing 2x2 patch (4:6, 20:22) with missing col 21.
+        fg[:, 64:80, 320:336] = 1.0
+        depth = np.ones_like(fg)
+        vae = torch.nn.Module()
+        vae.encoder = torch.nn.Module()
+        vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
+
+        def fake_encoder_camera(
+            foreground,
+            disparity,
+            offsets,
+            *,
+            background=None,
+            rigid_layers=(),
+            exposure=None,
+        ):
+            assert exposure is not None
+            # Odd 1-cell strip on left (col 0) and odd 3-cell strip on right (cols 21..23).
+            exposure[0, :, :, 0:16] = True
+            exposure[0, :, :, 336:384] = True
+            # Fixed layer occupies cell (0, 1), sharing 2x2 patch (0:2, 0:2) with missing col 0.
+            exposure[1, :, 0:16, 16:32] = True
+            return (lambda x, o: x,) * 3
+
+        with (
+            patch("lsp.shot.background_taps", return_value=None),
+            patch("lsp.shot.encoder_camera", side_effect=fake_encoder_camera),
+            patch("lsp.shot.encode", return_value=sample),
+        ):
+            _, camera, release = _camera(
+                req, sample, frames, fg, depth, vae, torch.zeros(124, 2), capture=True
+            )
+
+        self.assertIsNotNone(release)
+        self.assertTrue(torch.equal(_align_release_to_patches(release), release))
+        # Unprotected odd strips expand outward to full 2x2 patches honoring program.repair (0.65)!
+        self.assertTrue((release[:, 2:16, 0:2] == 0.65).all())
+        self.assertTrue((release[:, 0:4, 20:24] == 0.65).all())
+        self.assertTrue((release[:, 6:16, 20:24] == 0.65).all())
+        self.assertTrue((release[:, 4:6, 22:24] == 0.65).all())
+        # Shared patches with fixed (0, 1) and foreground (4, 20), plus unexposed cells, stay at 0.0!
+        self.assertFalse(release[:, 0:2, 0:2].any())
+        self.assertFalse(release[:, 4:6, 20:22].any())
+        self.assertFalse(release[:, :, 2:20].any())
+        self.assertEqual(camera["disocclusion"]["cells"], int((release > 0).sum()))
+
+    def test_guided_clean_aligns_release_before_gpu_and_matches_metrics(self):
+        from lsp.ops import _align_release_to_patches
+
+        cap, inputs = shot("change-setting")
+        cap = cap.model_copy(
+            update={"program": cap.program.model_copy(update={"clean": True})}
+        )
+        req = Request.model_validate_json(
+            json.dumps(
+                {
+                    "capability": cap.model_dump(mode="json"),
+                    "inputs": inputs,
+                    "seed": 42,
+                    "max_inference_steps": cap.steps,
+                }
+            )
+        )
+        src = Sample(cap.model, torch.zeros(1, 24, 37, 16, 24))
+
+        # 1. Single 16x16 cell under clean=True MUST fail closed BEFORE runtime.execute!
+        sub_patch = torch.zeros(37, 16, 24)
+        sub_patch[0, 0, 0] = 0.8
+
+        class FailIfCalled:
+            def execute(self, *args, **kwargs):
+                raise AssertionError(
+                    "runtime.execute must not run on empty aligned release"
+                )
+
+        with self.assertRaisesRegex(ValueError, "no editable latent cells"):
+            _guided(FailIfCalled(), req, src, sub_patch)
+
+        # 2. One aligned 2x2 patch + one stray single cell: _guided aligns before execute,
+        #    so guided_cells["editable"] and result.release reflect ONLY the 4 surviving cells!
+        mixed = torch.zeros(37, 16, 24)
+        mixed[0, 0:2, 0:2] = 0.8
+        mixed[0, 2, 2] = 0.8
+        expected_aligned = _align_release_to_patches(mixed)
+
+        class AlignedSampler:
+            def execute(self, inner_req, hook, capture):
+                out = src.grid.clone()
+                out[:, :, expected_aligned > 0] = 1.0
+                return Result([], {}, src.model.revision, Sample(src.model, out))
+
+        res = _guided(AlignedSampler(), req, src, mixed)
+        self.assertTrue(torch.equal(res.release, expected_aligned))
+        self.assertEqual(res.metrics["guided_cells"]["editable"], 4)
+        self.assertTrue(res.metrics["guided_cells"]["locked_unchanged"])
