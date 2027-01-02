@@ -808,6 +808,44 @@ def _h3_denoiser_factory() -> DenoiserHookAdapter:
     return H3DenoiserAdapter()
 
 
+def _h3_attention_factory() -> AttentionAdapter:
+    from .h3_attention import get_h3_attention_adapter
+
+    return get_h3_attention_adapter()
+
+
+def _wan_adapter_factory(model: Model, **options: Any) -> Any:
+    from .adapters.wan import wan_adapter_factory
+
+    return wan_adapter_factory(model, **options)
+
+
+def _wan_denoiser_factory() -> DenoiserHookAdapter:
+    from .adapters.wan import get_wan_denoiser_adapter
+
+    return get_wan_denoiser_adapter()
+
+
+def _wan_attention_factory() -> AttentionAdapter:
+    from .adapters.wan import get_wan_attention_adapter
+
+    return get_wan_attention_adapter()
+
+
+def _wan22_capabilities(model: Model, *, backend: str = "local") -> dict[str, Any]:
+    local = backend == "local"
+    return {
+        "keyframes": ["first_frame"],
+        "semantic_pictures": False,
+        "native_reference_images": 0,
+        "calibrated_views": False,
+        "resume_workflows": ["t2v-text-only"] if local else [],
+        "int8_offload": False,
+        "audio": False,
+        "audio_hooks": False,
+    }
+
+
 def _qwen_image_adapter_factory(model: Model, **options: Any) -> Any:
     from .adapters.qwen_image import QwenImageAdapter
 
@@ -920,11 +958,46 @@ WAN_CODEC = CodecSpec(
     velocity_direction=None,
 )
 
+WAN22_TI2V_CODEC = CodecSpec(
+    name="wan22-ti2v-5b",
+    fps=24,
+    latent_channels=48,
+    spatial_compression=16,
+    temporal_compression=4,
+    patch_size=(1, 2, 2),
+    min_frames=17,
+    max_frames=121,
+    default_frames=49,
+    variable_duration=True,
+    supported_resolutions=((384, 256), (832, 480), (1280, 704)),
+    native_resolution=(1280, 704),
+    pixel_norm=MINUS_ONE_TO_ONE_PIXEL_NORM,
+    vae_channels_attr="z_dim",
+    vae_stats_source="config_mean_std",
+    pixel_unshuffle_factor=1,
+    stem_taps=1,
+    stem_clip_length=None,
+    audio=None,
+    velocity_direction="noise",
+)
+
+_WAN22_TI2V_PINNED_MODEL = Model(
+    id="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+    revision="b8fff7315c768468a5333511427288870b2e9635",
+    adapter="wan22-ti2v-5b@0.1.0",
+    layout="BCTHW",
+    frames=49,
+    scheduler="UniPCMultistepScheduler",
+    license="Apache-2.0",
+)
+
 _LOCK = RLock()
 _REGISTRATIONS: dict[str, ModelRegistration] = {}
 _DENOISER_CACHE: dict[str, tuple[ModelRegistration, DenoiserHookAdapter]] = {}
 _ATTENTION_CACHE: dict[str, tuple[ModelRegistration, AttentionAdapter]] = {}
-_BUILTIN_KEYS: frozenset[str] = frozenset({"minimax-h3", "qwen-image", "wan"})
+_BUILTIN_KEYS: frozenset[str] = frozenset(
+    {"minimax-h3", "qwen-image", "wan", "wan22-ti2v-5b"}
+)
 
 
 def _matches_registration(model: object, reg: ModelRegistration) -> bool:
@@ -1108,7 +1181,10 @@ def get_attention_adapter(pipe_or_model: Any) -> AttentionAdapter | None:
     with _LOCK:
         registrations = tuple(_REGISTRATIONS.values())
     for reg in registrations:
-        adapter = _resolve_attention(reg)
+        try:
+            adapter = _resolve_attention(reg)
+        except ImportError:
+            continue
         if adapter is None:
             continue
         matcher = getattr(adapter, "matches_pipe", None)
@@ -1161,6 +1237,7 @@ def _register_builtins() -> None:
             codec=H3_CODEC,
             adapter_factory=_h3_adapter_factory,
             denoiser_factory=_h3_denoiser_factory,
+            attention_factory=_h3_attention_factory,
             capabilities_fn=_h3_capabilities,
             offload_block_attr="transformer_blocks",
             offload_phases=("text_encoder", "dit", "video_vae", "audio_vae"),
@@ -1192,12 +1269,32 @@ def _register_builtins() -> None:
             key="wan",
             model=_WAN_PINNED_MODEL,
             codec=WAN_CODEC,
-            adapter_factory=_default_diffusers_adapter_factory,
+            adapter_factory=_wan_adapter_factory,
+            denoiser_factory=_wan_denoiser_factory,
+            attention_factory=_wan_attention_factory,
             offload_block_attr="blocks",
             offload_phases=("text_encoder", "dit", "video_vae"),
             generator_name="Wan2.1",
             distilled=False,
             min_acceptance_steps=0,
+        ),
+        replace=True,
+        force=True,
+    )
+    register_model(
+        ModelRegistration(
+            key="wan22-ti2v-5b",
+            model=_WAN22_TI2V_PINNED_MODEL,
+            codec=WAN22_TI2V_CODEC,
+            adapter_factory=_wan_adapter_factory,
+            denoiser_factory=_wan_denoiser_factory,
+            attention_factory=_wan_attention_factory,
+            capabilities_fn=_wan22_capabilities,
+            offload_block_attr="blocks",
+            offload_phases=("text_encoder", "dit", "video_vae"),
+            generator_name="Wan2.2-TI2V-5B",
+            distilled=False,
+            min_acceptance_steps=20,
         ),
         replace=True,
         force=True,
@@ -1212,6 +1309,7 @@ __all__ = [
     "IMAGENET_PIXEL_NORM",
     "MINUS_ONE_TO_ONE_PIXEL_NORM",
     "QWEN_IMAGE_CODEC",
+    "WAN22_TI2V_CODEC",
     "WAN_CODEC",
     "AttentionAdapter",
     "AttentionCapabilities",

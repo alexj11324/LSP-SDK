@@ -1199,15 +1199,14 @@ class GenericWanBF16OffloadTests(unittest.TestCase):
             self.assertEqual(_count_all_forward_hooks(vae_full), 0)
 
     def test_vram_backward_extra_constant_drives_stager_creation(self):
-        # Verify DEFAULT_VAE_BACKWARD_EXTRA_GIB is the exact threshold controlling stager creation
-        # when forward coexistence fits (resident + vae <= budget).
+        # Verify full_gpu ALWAYS attaches a zero-copy backward stager even with large VRAM
+        # headroom, while hybrid mode uses DEFAULT_VAE_BACKWARD_EXTRA_GIB as the exact threshold.
         tr = _SyntheticWanTransformer(num_blocks=4, dim=16)
         total_tr = module_bytes(tr)
         vae_bytes = 1024
         backward_extra = round(DEFAULT_VAE_BACKWARD_EXTRA_GIB * _GIB)
 
-        # Case 1: budget = total_tr + vae_bytes + backward_extra - 1 -> stager created for backward yield,
-        # with forward_blocks empty (forward fits!) and backward_only_blocks == all 4 blocks.
+        # Case 1 (full_gpu, tight budget): stager created with all 4 blocks in backward_only_blocks.
         tight_budget = total_tr + vae_bytes + backward_extra - 1
         plan_tight = plan_resident_blocks(tr, total_bytes=tight_budget, reserve_bytes=0)
         self.assertEqual(plan_tight["mode"], "full_gpu")
@@ -1230,13 +1229,20 @@ class GenericWanBF16OffloadTests(unittest.TestCase):
         self.assertEqual(len(stager_tight.backward_only_blocks), 4)
         self.assertEqual(len(stager_tight.blocks), 4)
 
-        # Case 2: budget = total_tr + vae_bytes + backward_extra -> plenty of headroom -> no stager needed.
+        # Case 2 (full_gpu, plenty budget): STILL attaches zero-copy backward stager with zero
+        # forward overhead so FP32 720p VAE backward can yield all resident DiT blocks cleanly.
         plenty_budget = total_tr + vae_bytes + backward_extra
         plan_plenty = plan_resident_blocks(
             tr, total_bytes=plenty_budget, reserve_bytes=0
         )
-        with patch(
-            "lsp.offload._move_module_to_device", side_effect=lambda m, *a, **kw: m
+        self.assertEqual(plan_plenty["mode"], "full_gpu")
+        with (
+            patch(
+                "lsp.offload._move_module_to_device", side_effect=lambda m, *a, **kw: m
+            ),
+            patch(
+                "lsp.offload._ResidentBlockStager._onload_blocks", return_value=False
+            ),
         ):
             stager_plenty = _apply_transformer_offload(
                 tr,
@@ -1244,7 +1250,75 @@ class GenericWanBF16OffloadTests(unittest.TestCase):
                 onload_device=torch.device("cuda:0"),
                 vae_bytes=vae_bytes,
             )
-        self.assertIsNone(stager_plenty)
+        self.assertIsNotNone(stager_plenty)
+        self.assertEqual(len(stager_plenty.forward_blocks), 0)
+        self.assertEqual(len(stager_plenty.backward_only_blocks), 4)
+        self.assertEqual(len(stager_plenty.blocks), 4)
+
+    def test_full_gpu_30_block_wan_yields_all_blocks_on_vae_backward_and_restores_on_dit(
+        self,
+    ):
+        # Regression for A100-40GB Wan2.2-TI2V-5B (30 BF16 blocks, full_gpu with plenty_budget):
+        # enter_phase("video_vae", backward=True) must yield ALL 30 blocks to CPU and
+        # enter_phase("dit") must restore all 30 blocks to GPU.
+        tr = _SyntheticWanTransformer(num_blocks=30, dim=16)
+        vae = _TrackedSyntheticVAE(dim=16, initial_device="cuda:0")
+        pipe = SimpleNamespace(transformer=tr, vae=vae)
+        block_on_gpu = {id(b): False for b in tr.blocks}
+
+        def fake_move(mod, dev, *, recurse=True):
+            target = torch.device(dev)
+            if id(mod) in block_on_gpu:
+                block_on_gpu[id(mod)] = target.type == "cuda"
+            return mod
+
+        def fake_onload(stager_self, targets):
+            moved = False
+            for blk in targets:
+                if not block_on_gpu[id(blk)]:
+                    block_on_gpu[id(blk)] = True
+                    moved = True
+            return moved
+
+        def fake_offload(stager_self, *, backward=False):
+            targets = (
+                stager_self.blocks
+                if backward
+                else stager_self.blocks[stager_self.forward_offset :]
+            )
+            moved = False
+            for blk in targets:
+                if block_on_gpu[id(blk)]:
+                    block_on_gpu[id(blk)] = False
+                    moved = True
+            return moved
+
+        # Large 40 GiB budget well above resident_bytes + vae_bytes + DEFAULT_VAE_BACKWARD_EXTRA_GIB.
+        huge_total = 40 * _GIB
+        with (
+            patch("lsp.offload._device_total_bytes", return_value=huge_total),
+            patch("lsp.offload._move_module_to_device", side_effect=fake_move),
+            patch("lsp.offload._ResidentBlockStager._onload_blocks", fake_onload),
+            patch("lsp.offload._ResidentBlockStager.offload", fake_offload),
+            patch("lsp.offload._empty_cuda_cache"),
+        ):
+            attach_hybrid_offload(pipe, tr, device="cuda:0", reserve_bytes=0)
+            self.assertEqual(pipe._lsp_offload_plan["mode"], "full_gpu")
+            self.assertEqual(pipe._lsp_offload_plan["resident_blocks"], 30)
+            self.assertIsNotNone(pipe._lsp_stager)
+            self.assertEqual(len(pipe._lsp_stager.blocks), 30)
+            self.assertEqual(len(pipe._lsp_stager.forward_blocks), 0)
+            self.assertEqual(len(pipe._lsp_stager.backward_only_blocks), 30)
+            self.assertEqual(sum(block_on_gpu.values()), 30)
+
+            pipe._lsp_enter_phase("video_vae", backward=True)
+            self.assertEqual(sum(block_on_gpu.values()), 0)
+            self.assertEqual(vae.device, torch.device("cuda:0"))
+
+            pipe._lsp_enter_phase("dit")
+            self.assertEqual(sum(block_on_gpu.values()), 30)
+            self.assertEqual(vae.device, torch.device("cpu"))
+            detach_offload(pipe)
 
 
 class RoundOneHardeningRegressionTests(unittest.TestCase):

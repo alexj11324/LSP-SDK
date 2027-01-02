@@ -73,10 +73,19 @@ def bundle(path, root=ROOT):
         root / "src/lsp/whitebox.LICENSE",
     ]
     for package in ("lsp", "lsp_client"):
-        files += sorted((root / "src" / package).glob("*.py"))
+        pkg_root = root / "src" / package
+        for candidate in sorted(pkg_root.rglob("*.py")):
+            if "__pycache__" in candidate.relative_to(pkg_root).parts:
+                continue
+            files.append(candidate)
     with zipfile.ZipFile(path, "w") as archive:
         for file in files:
-            if file.is_symlink() or not file.is_file():
+            rel_parents = file.relative_to(root).parents
+            if (
+                file.is_symlink()
+                or not file.is_file()
+                or any((root / p).is_symlink() for p in rel_parents if p != Path("."))
+            ):
                 raise ValueError("expected regular SDK source files")
             info = zipfile.ZipInfo(file.relative_to(root).as_posix())
             archive.writestr(

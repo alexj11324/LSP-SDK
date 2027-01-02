@@ -1877,6 +1877,10 @@ class WanOffloadIntegrationTests(unittest.TestCase):
                 "lsp.offload._move_module_to_device", side_effect=lambda m, d, **kw: m
             ),
             patch(
+                "lsp.offload._ResidentBlockStager._onload_blocks", return_value=False
+            ),
+            patch("lsp.offload._ResidentBlockStager.offload", return_value=False),
+            patch(
                 "lsp.offload._same_device", side_effect=lambda a, b: a.type == b.type
             ),
             patch("lsp.offload._has_accelerator_tensors", return_value=False),
@@ -1893,6 +1897,8 @@ class WanOffloadIntegrationTests(unittest.TestCase):
             self.assertIs(attached_pipe, fake_pipe)
             self.assertEqual(fake_pipe._lsp_offload_plan["block_attr"], "blocks")
             self.assertEqual(fake_pipe._lsp_offload_plan["total_blocks"], 4)
+            self.assertIsNotNone(fake_pipe._lsp_stager)
+            self.assertEqual(len(fake_pipe._lsp_stager.blocks), 4)
             self.assertIs(fake_pipe._lsp_offload_spec, WAN22_OFFLOAD_SPEC)
 
             # Phase 1: text_encoder parks video_vae to CPU
@@ -1933,7 +1939,7 @@ class WanOffloadIntegrationTests(unittest.TestCase):
     ) -> None:
         had_wan22 = WAN22_KEY in MODELS
         if had_wan22:
-            unregister_model(WAN22_KEY)
+            unregister_model(WAN22_KEY, force=True)
         try:
             fake_pipe = _make_wan22_pipe(in_channels=48, with_vae=True)
             fp32_vae = fake_pipe.vae
@@ -2000,8 +2006,10 @@ class WanOffloadIntegrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "pinned Wan"):
                     WanPipelineAdapter(bad_model)
         finally:
-            if not had_wan22 and WAN22_KEY in MODELS:
-                unregister_model(WAN22_KEY)
+            if had_wan22 and WAN22_KEY not in MODELS:
+                register_wan_models(include_wan22=True)
+            elif not had_wan22 and WAN22_KEY in MODELS:
+                unregister_model(WAN22_KEY, force=True)
 
 
 @unittest.skipUnless(HAS_WAN, "requires torch, diffusers, and transformers")
