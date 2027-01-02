@@ -274,6 +274,8 @@ def _guided(runtime, req, source, release):
     locked = release == 0
     if locked.all():
         raise ValueError("no editable latent cells after tracking")
+    if (release == 1).all():
+        raise ValueError("guided denoising leaves no reference context")
     # Reuse the normal sampler with the scene guide in place of declarative re-noising.
     loop = Program(op="renoise", start=0, stop=cap.steps, strength=1.0)
     inner = cap.model_copy(update={"program": loop})
@@ -523,14 +525,6 @@ def _move_object(runtime, request, frames):
             # Hold both instances during local resampling.
             keep = np.where(target.numpy() > 0, 0, matte)
             protected = keep if protected is None else np.maximum(protected, keep)
-        draft = encode(
-            vae,
-            cap.model,
-            frames,
-            edit_features=within_window(taps, start, stop),
-            separate_time=True,
-        )
-        del taps, background
         shadow_halo = 1
         repair = cap.program.repair
         release = None
@@ -544,6 +538,16 @@ def _move_object(runtime, request, frames):
                 repair,
                 shadow_halo=shadow_halo,
             )
+            if (release == 1).all():
+                raise ValueError("object motion repair leaves no reference context")
+        draft = encode(
+            vae,
+            cap.model,
+            frames,
+            edit_features=within_window(taps, start, stop),
+            separate_time=True,
+        )
+        del taps, background
         guided = release is not None and bool(release.any())
         if not guided:
             if getattr(getattr(runtime, "adapter", None), "pictures", ()):

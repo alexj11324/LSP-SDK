@@ -1151,3 +1151,68 @@ class ShotTests(unittest.TestCase):
         self.assertTrue((rel[:, 8:10, 14:20] == 0.65).all())
         self.assertTrue((rel[:, 6:8, 14:16] == 0.65).all())
         self.assertTrue((rel[:, 6:8, 18:20] == 0.65).all())
+
+        # Fail closed when release is all 1.0 in BOTH _guided (before runtime.execute)
+        # AND _move_object (pre-GPU before encode and _guided on a full-frame remove at repair=1.0)!
+        class FailIfCalled:
+            def execute(self, *args, **kwargs):
+                raise AssertionError("runtime.execute must not run on all-1 release")
+
+        with self.assertRaisesRegex(ValueError, "leaves no reference context"):
+            _guided(FailIfCalled(), req, sample, torch.ones(37, 16, 24))
+
+        rm_cap = Capability.model_validate(
+            move_cap.model_dump()
+            | {
+                "steps": 4,
+                "program": {
+                    "op": "move-object",
+                    "mode": "remove",
+                    "repair": 1.0,
+                    "clean": True,
+                },
+            }
+        )
+        rm_req = Request.model_validate_json(
+            json.dumps(
+                {
+                    "capability": rm_cap.model_dump(mode="json"),
+                    "inputs": move_inputs
+                    | {
+                        "resolution": "384x256",
+                        "prompt": "empty street",
+                        "goal": None,
+                        "path": [],
+                    },
+                    "seed": 3,
+                    "max_inference_steps": 4,
+                }
+            )
+        )
+        giant_matte = np.zeros((124, 256, 384), dtype=np.float32)
+        giant_matte[:, 16:240, 16:368] = 1.0
+        giant_support = torch.from_numpy(giant_matte) > 0
+        with (
+            patch("lsp.shot.track_group", return_value=giant_matte),
+            patch("lsp.shot.load_vae", return_value=vae),
+            patch("lsp.shot.background_taps", return_value=None),
+            patch(
+                "lsp.shot._object_layer",
+                return_value=(
+                    (lambda x, o: x,) * 3,
+                    torch.zeros_like(giant_support, dtype=torch.float32),
+                    giant_support,
+                    {},
+                ),
+            ),
+            patch(
+                "lsp.shot.encode",
+                side_effect=AssertionError("must fail before encode on all-1 release"),
+            ),
+            patch(
+                "lsp.shot._guided",
+                side_effect=AssertionError("must fail before _guided on all-1 release"),
+            ),
+            self.assertRaisesRegex(ValueError, "leaves no reference context"),
+        ):
+            _move_object(rt, rm_req, frames)

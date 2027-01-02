@@ -176,9 +176,9 @@ def _expand_to_patches(
     ph, pw = _validate_patch_size(patch_size)
     if not isinstance(mask, torch.Tensor) or mask.ndim != 3:
         raise ValueError("expected a 3D THW tensor")
-    cells = mask.bool()
     if ph == 1 and pw == 1:
-        return cells
+        return mask.to(dtype=torch.bool, copy=True)
+    cells = mask.bool()
     t, h, w = cells.shape
     if h % ph or w % pw:
         raise ValueError(
@@ -200,7 +200,7 @@ def _align_release_to_patches(
     if not isinstance(release, torch.Tensor) or release.ndim != 3:
         raise ValueError("expected a 3D THW tensor")
     if ph == 1 and pw == 1:
-        return release
+        return release.clone()
     t, h, w = release.shape
     if h % ph or w % pw:
         raise ValueError(

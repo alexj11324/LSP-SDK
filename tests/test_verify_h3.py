@@ -640,6 +640,11 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
                     weights_before=sha,
                     weights_after=sha,
                     events=[{"step": s} for s in range(steps_used)],
+                    guided_cells={
+                        "editable": 2112,
+                        "total": 14208,
+                        "locked_unchanged": True,
+                    },
                 )
             return SimpleNamespace(
                 metrics=metrics,
@@ -685,6 +690,11 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         # steps=0 passes VAE-only isolation; steps=16 fails acceptance on border streaks!
         self.assertTrue(res0["checks_met"])
         self.assertFalse(res16["checks_met"])
+        self.assertIsNone(res0["guided_cells"])
+        self.assertEqual(
+            res16["guided_cells"],
+            {"editable": 2112, "total": 14208, "locked_unchanged": True},
+        )
 
     def test_check_border_outpaint_rejects_clamped_streaks_and_passes_textured_borders(
         self,

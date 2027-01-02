@@ -385,7 +385,7 @@ def motion_release(
     if protected is not None:
         locked = locked | cells(_support(protected))
     patch_locked = _expand_to_patches(locked)
-    radius = max(1, 2 * shadow_halo) if shadow_halo > 0 else 1
+    radius = 2 * shadow_halo if shadow_halo > 0 else 1
     editable = F.max_pool2d(cells(support).float(), 2 * radius + 1, 1, radius).bool()
     editable = _expand_to_patches(editable) & ~patch_locked
     return editable.float() * strength

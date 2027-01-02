@@ -29,7 +29,7 @@ from .contracts import (
     is_h3,
     is_valid_h3_frames,
 )
-from .object_motion import within_window
+from .object_motion import _poses, within_window
 from .offload import ensure_vae_onloaded
 from .ops import _align_release_to_patches, _expand_to_patches
 from .optics import CameraPath
@@ -312,7 +312,7 @@ class Scene:
             for mask in appearance._protected:
                 if isinstance(mask, Subject):
                     _check_subject_stability(mask, allow_leaked=allow_leaked_mask)
-            redraw = Redraw(appearance.prompt, steps=appearance.steps)
+            redraw = Redraw(appearance.prompt, steps=appearance.steps, shadow_halo=0)
         if grade is not None:
             grade = dict(grade)
         if not (
@@ -360,7 +360,11 @@ class Scene:
                     protect=layers.protected | layers.identity,
                     resolve=layers.output_mask,
                 )
-                release = regions.release
+                release = _align_release_to_patches(regions.release)
+                if not release.any():
+                    raise ValueError("appearance has no editable latent cells")
+                if (release == 1).all():
+                    raise ValueError("appearance leaves no reference context")
             draft = encode(
                 vae, model, frames, edit_features=taps, separate_time=taps is not None
             )
@@ -377,7 +381,7 @@ class Scene:
                 if not prepared.release.any():
                     raise ValueError("redraw has no editable latent cells")
                 if (prepared.release == 1).all():
-                    raise ValueError("redraw leaves no locked reference context")
+                    raise ValueError("redraw leaves no reference context")
                 metadata["redraw"] = {
                     "prompt": redraw.prompt,
                     "strength": redraw.strength,
@@ -628,14 +632,21 @@ def _release_to_pixel_mask(release: torch.Tensor, frame_count: int) -> torch.Ten
     return mask
 
 
+_UNSET = object()
+
+
 class Redraw:
     """Prompt-guided resampling inside an explicit mask or newly revealed areas."""
 
-    def __init__(self, prompt, *, mask=None, strength=0.65, steps, shadow_halo=1):
+    def __init__(self, prompt, *, mask=None, strength=0.65, steps, shadow_halo=_UNSET):
         if type(strength) not in (int, float) or not 0 < strength <= 1:
             raise ValueError("expected strength in (0, 1]")
+        if shadow_halo is _UNSET:
+            shadow_halo = 0 if mask is not None else 1
         if type(shadow_halo) is not int or not 0 <= shadow_halo <= 4:
             raise ValueError("shadow_halo must be an integer in [0, 4]")
+        if mask is not None and shadow_halo != 0:
+            raise ValueError("shadow_halo is only supported when mask is None")
         self.prompt, self.mask, self.strength, self.steps, self.shadow_halo = (
             prompt,
             mask,
@@ -670,21 +681,25 @@ class Redraw:
         if self.mask is None:
             locked = layers.protected | layers.identity | layers.occupied
             patch_locked = _expand_to_patches(subject_mask(locked.float()))
-            vacated_cells = subject_mask(F.max_pool2d(layers.vacated.float(), 5, 1, 2))
-            vacated_patches = _expand_to_patches(vacated_cells)
+            vacated_erase = _expand_to_patches(
+                subject_mask(F.max_pool2d(layers.vacated.float(), 5, 1, 2))
+            )
             if self.shadow_halo > 0:
                 radius = 2 * self.shadow_halo
                 kernel = 2 * radius + 1
-                vacated_expanded = (
-                    _expand_to_patches(
-                        F.max_pool2d(vacated_patches.float(), kernel, 1, radius).bool()
+                if layers.vacated.any():
+                    vacated_core = _expand_to_patches(
+                        subject_mask(layers.vacated.float())
                     )
-                    if vacated_patches.any()
-                    else vacated_patches
-                )
-                if layers.occupied.any():
+                    vacated_expanded = vacated_erase | _expand_to_patches(
+                        F.max_pool2d(vacated_core.float(), kernel, 1, radius).bool()
+                    )
+                else:
+                    vacated_expanded = vacated_erase
+                active_occupied = layers.active_occupied
+                if active_occupied.any():
                     occupied_patches = _expand_to_patches(
-                        subject_mask(layers.occupied.float())
+                        subject_mask(active_occupied.float())
                     )
                     occupied_halo = (
                         _expand_to_patches(
@@ -695,10 +710,10 @@ class Redraw:
                         & ~patch_locked
                     )
                 else:
-                    occupied_halo = torch.zeros_like(vacated_patches)
+                    occupied_halo = torch.zeros_like(vacated_erase)
                 env_patches = (vacated_expanded | occupied_halo) & ~patch_locked
             else:
-                env_patches = vacated_patches & ~patch_locked
+                env_patches = vacated_erase & ~patch_locked
             missing_patches = (
                 _expand_to_patches(subject_mask(layers.missing.float())) & ~patch_locked
             )
@@ -760,6 +775,7 @@ class _Layers:
         self.support = torch.full(shape, camera is not None, dtype=torch.bool)
         self.vacated = torch.zeros_like(self.support)
         self.occupied = torch.zeros_like(self.support)
+        self.active_occupied = torch.zeros_like(self.support)
         self.identity = torch.zeros_like(self.support)
         self.missing = torch.zeros_like(self.support)
         self.layers, self.erase, self.records = [], [], {}
@@ -837,20 +853,22 @@ class _Layers:
             fixed = (
                 source_protected[span].float().numpy() if protect is not None else None
             )
+            erased = None
             if obj.mode != "copy":
                 eraser, _, erased, record = shot._object_layer(
                     inputs, obj.matte, bg, fixed, "remove"
                 )
                 self.erase.append(within_window(eraser, start, stop))
-                self.vacated[span] |= erased
-                self.support[span] |= erased
+                if obj.mode == "remove":
+                    self.vacated[span] |= erased
+                    self.support[span] |= erased
             if obj.mode != "remove":
                 paste_bg = (
                     _grade_background(bg, self.color, start)
                     if self.color is not None
                     else bg
                 )
-                copier, alpha, changed, record = shot._object_layer(
+                copier, alpha, changed_copy, record = shot._object_layer(
                     inputs,
                     obj.matte,
                     paste_bg,
@@ -879,7 +897,46 @@ class _Layers:
                 destination[span] = placed
                 self.placements[obj] = destination
                 self.occupied[span] |= placed
-                self.support[span] |= changed & placed
+                if obj.mode == "move":
+                    count = stop - start
+                    angles = (
+                        inputs.angles * count
+                        if len(inputs.angles) == 1
+                        else (inputs.angles or None)
+                    )
+                    scales = (
+                        inputs.scales * count
+                        if len(inputs.scales) == 1
+                        else (inputs.scales or None)
+                    )
+                    _, _, posed = _poses(
+                        count,
+                        angles,
+                        scales,
+                        "move",
+                        obj._warp,
+                        inputs.framing,
+                    )
+                    if camera is not None:
+                        depth_span = (
+                            None
+                            if scene.analysis.depth is None
+                            else scene.analysis.depth[span]
+                        )
+                        erased_view = camera.window(start, stop).project_mask(
+                            erased, depth_span
+                        )
+                    else:
+                        erased_view = erased
+                    moved_frames = (erased_view != placed).flatten(1).any(1) | posed
+                    active_erased = erased & moved_frames[:, None, None]
+                    active_placed = placed & moved_frames[:, None, None]
+                    self.vacated[span] |= active_erased
+                    self.active_occupied[span] |= active_placed
+                    self.support[span] |= active_erased | (changed_copy & active_placed)
+                else:
+                    self.active_occupied[span] |= placed
+                    self.support[span] |= changed_copy & placed
                 if obj.locked:
                     self.identity[span] |= placed
             record["binding"] = obj.track.describe()

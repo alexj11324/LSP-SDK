@@ -890,12 +890,14 @@ class ControlTests(unittest.TestCase):
     def test_patch_helpers_support_custom_patch_sizes_and_fail_closed(self):
         from lsp.ops import _align_release_to_patches, _expand_to_patches
 
-        # 1. patch_size=(1, 1) accepts arbitrary (including odd) spatial dims cleanly.
+        # 1. patch_size=(1, 1) accepts arbitrary (including odd) spatial dims cleanly
+        #    and returns non-aliased clones so callers cannot mutate inputs.
         odd_mask = torch.zeros((2, 3, 5), dtype=torch.bool)
         odd_mask[0, 1, 2] = True
-        self.assertTrue(
-            torch.equal(_expand_to_patches(odd_mask, patch_size=(1, 1)), odd_mask)
-        )
+        expanded_bool_1x1 = _expand_to_patches(odd_mask, patch_size=(1, 1))
+        self.assertTrue(torch.equal(expanded_bool_1x1, odd_mask))
+        expanded_bool_1x1[0, 0, 0] = True
+        self.assertFalse(odd_mask[0, 0, 0])
         odd_float_mask = odd_mask.float()
         expanded_1x1 = _expand_to_patches(odd_float_mask, patch_size=(1, 1))
         self.assertEqual(expanded_1x1.dtype, torch.bool)
@@ -905,9 +907,10 @@ class ControlTests(unittest.TestCase):
             [[[0.0, 0.5, 0.8], [0.2, 0.0, 1.0], [0.3, 0.4, 0.9]]],
             dtype=torch.float32,
         )
-        self.assertTrue(
-            torch.equal(_align_release_to_patches(odd_rel, patch_size=(1, 1)), odd_rel)
-        )
+        aligned_1x1 = _align_release_to_patches(odd_rel, patch_size=(1, 1))
+        self.assertTrue(torch.equal(aligned_1x1, odd_rel))
+        aligned_1x1[0, 0, 1] = 0.0
+        self.assertAlmostEqual(float(odd_rel[0, 0, 1]), 0.5)
 
         # 2. Custom patch_size=(2, 2), (4, 4), and non-square (2, 4) / (1, 2).
         for ph, pw in ((2, 2), (4, 4), (2, 4), (1, 2)):
@@ -1135,7 +1138,7 @@ class ControlTests(unittest.TestCase):
                 "lsp.shot._guided",
                 side_effect=AssertionError("must fail pre-GPU when release is all 1.0"),
             ),
-            self.assertRaisesRegex(ValueError, "reference context"),
+            self.assertRaisesRegex(ValueError, "redraw leaves no reference context"),
         ):
             sc_giant.render(
                 vae=vae,
@@ -1143,3 +1146,203 @@ class ControlTests(unittest.TestCase):
                 redraw=Redraw("empty", strength=1.0, steps=4, shadow_halo=4),
                 max_steps=4,
             )
+
+    def test_redraw_shadow_halo_seam_stationary_modes_and_explicit_mask_guards(self):
+        from PIL import Image
+
+        from lsp import MODELS, Runtime
+        from lsp.ops import _align_release_to_patches
+        from lsp.runtime import Result
+        from lsp.scene import Sample
+        from lsp.semantic import Appearance
+
+        frames = np.full((5, 256, 384, 3), 120, dtype=np.uint8)
+
+        # 1. Patch-seam-aligned vacated box [96:128, 64:96] (exact 2x2 patch (6:8, 4:6))
+        #    MUST expand by exactly 1 patch (32px -> (4:10, 2:8)), NEVER 2 patches (64px)!
+        seam_matte = np.zeros((5, 256, 384), dtype=np.float32)
+        seam_matte[:, 96:128, 64:96] = 1.0
+        sc_seam = lsp.analyze(frames, subjects={"box": seam_matte}, device="cpu")
+        sc_seam.find("box").remove()
+        layers_seam = sc_seam.compile(self.stem)
+        rel_seam, _ = Redraw("clean", strength=1.0, steps=16, shadow_halo=1).selection(
+            layers_seam
+        )
+        self.assertTrue(torch.equal(_align_release_to_patches(rel_seam), rel_seam))
+        self.assertTrue((rel_seam[:, 4:10, 2:8] == 1.0).all())
+        self.assertFalse(rel_seam[:, :4, :].any())
+        self.assertFalse(rel_seam[:, 10:, :].any())
+        self.assertFalse(rel_seam[:, :, :2].any())
+        self.assertFalse(rel_seam[:, :, 8:].any())
+
+        # 2. mode="remove" and mode="copy" shadow_halo=1 vs shadow_halo=0.
+        padded_matte = np.zeros((5, 256, 384), dtype=np.float32)
+        padded_matte[:, 100:124, 68:92] = 1.0  # strictly inside patch (6:8, 4:6)
+        sc_rm = lsp.analyze(frames, subjects={"car": padded_matte}, device="cpu")
+        sc_rm.find("car").remove()
+        layers_rm = sc_rm.compile(self.stem)
+        rel_rm1, _ = Redraw("road", strength=1.0, steps=16, shadow_halo=1).selection(
+            layers_rm
+        )
+        rel_rm0, _ = Redraw("road", strength=1.0, steps=16, shadow_halo=0).selection(
+            layers_rm
+        )
+        self.assertTrue((rel_rm1[:, 4:10, 2:8] == 1.0).all())
+        self.assertFalse(rel_rm1[:, :4, :].any())
+        self.assertTrue((rel_rm0[:, 6:8, 4:6] == 1.0).all())
+        self.assertFalse(rel_rm0[:, 4:6, :].any())
+        self.assertFalse(rel_rm0[:, 8:10, :].any())
+
+        sc_cp = lsp.analyze(frames, subjects={"car": padded_matte}, device="cpu")
+        sc_cp.find("car").lock_identity().copy(
+            [(0, 272 / 384, 112 / 256), (1, 272 / 384, 112 / 256)]
+        )
+        layers_cp = sc_cp.compile(self.stem)
+        rel_cp1, _ = Redraw("road", strength=0.9, steps=16, shadow_halo=1).selection(
+            layers_cp
+        )
+        rel_cp0, _ = Redraw("road", strength=0.9, steps=16, shadow_halo=0).selection(
+            layers_cp
+        )
+        self.assertFalse(rel_cp0.any())
+        # Copy unlocks 1-patch contact-shadow ring around destination (6:8, 16:18) while
+        # keeping both locked original (6:8, 4:6) and copy core (6:8, 16:18) strictly 0.0!
+        self.assertFalse(rel_cp1[:, 6:8, 4:6].any())
+        self.assertFalse(rel_cp1[:, 6:8, 16:18].any())
+        self.assertTrue((rel_cp1[:, 4:6, 14:20] == 0.9).all())
+        self.assertTrue((rel_cp1[:, 8:10, 14:20] == 0.9).all())
+        self.assertTrue((rel_cp1[:, 6:8, 14:16] == 0.9).all())
+        self.assertTrue((rel_cp1[:, 6:8, 18:20] == 0.9).all())
+        self.assertFalse(rel_cp1[:, :, :14].any())
+
+        # 3. Stationary f=0, stationary prefix 0..33, 100% stationary no-op move,
+        #    and stationary scene-space move under camera pan unlock ZERO cells on stationary frames!
+        # 3a. f=0 stationary, f=1..4 moved (mirrors along-track start): slice 0 has 0 unlocked cells.
+        sc_f0 = lsp.analyze(frames, subjects={"car": padded_matte}, device="cpu")
+        sc_f0.find("car").move(
+            [
+                (0.0, 80 / 384, 112 / 256),
+                (0.25, 272 / 384, 112 / 256),
+                (1.0, 272 / 384, 112 / 256),
+            ]
+        )
+        layers_f0 = sc_f0.compile(self.stem)
+        self.assertFalse(layers_f0.vacated[0].any())
+        self.assertFalse(layers_f0.active_occupied[0].any())
+        self.assertTrue(layers_f0.occupied[0, 100:124, 68:92].all())
+        rel_f0, _ = Redraw("road", strength=1.0, steps=16).selection(layers_f0)
+        self.assertFalse(rel_f0[0].any())
+        self.assertTrue((rel_f0[1, 4:10, 2:8] == 1.0).all())
+        self.assertFalse(rel_f0[1, 6:8, 16:18].any())
+        self.assertTrue((rel_f0[1, 8:10, 14:20] == 1.0).all())
+
+        # 3b. Stationary prefix frames 0..33 on 124-frame clip -> slices 0..9 stay 100% locked!
+        clip124 = np.full((124, 256, 384, 3), 100, dtype=np.uint8)
+        matte124 = np.zeros((124, 256, 384), dtype=np.float32)
+        matte124[:, 100:124, 68:92] = 1.0
+        prefix_path = [
+            (i / 123, (80 if i < 34 else 272) / 384, 112 / 256) for i in range(124)
+        ]
+        sc_pref = lsp.analyze(clip124, subjects={"car": matte124}, device="cpu")
+        sc_pref.find("car").move(prefix_path)
+        layers_pref = sc_pref.compile(self.stem)
+        rel_pref, _ = Redraw("road", strength=1.0, steps=16).selection(layers_pref)
+        self.assertFalse(rel_pref[:10].any())
+        self.assertTrue((rel_pref[10:, 4:10, 2:8] == 1.0).all())
+        self.assertFalse(rel_pref[10:, 6:8, 16:18].any())
+        self.assertTrue((rel_pref[10:, 8:10, 14:20] == 1.0).all())
+
+        # 3c. 100% stationary no-op move unlocks 0 cells, while keeping its occupied patch locked
+        #     against an adjacent moving object's shadow halo!
+        neighbor_matte = np.zeros((5, 256, 384), dtype=np.float32)
+        neighbor_matte[:, 132:156, 68:92] = 1.0  # patch (8:10, 4:6) below car
+        sc_noop = lsp.analyze(
+            frames,
+            subjects={"still": padded_matte, "mover": neighbor_matte},
+            device="cpu",
+        )
+        still = sc_noop.find("still")
+        still.move(still.path)
+        layers_noop = sc_noop.compile(self.stem)
+        self.assertFalse(layers_noop.vacated.any())
+        self.assertFalse(layers_noop.active_occupied.any())
+        self.assertTrue(layers_noop.occupied[:, 100:124, 68:92].all())
+        rel_noop, sel_noop = Redraw("road", strength=1.0, steps=16).selection(
+            layers_noop
+        )
+        self.assertFalse(rel_noop.any())
+        self.assertFalse(sel_noop.any())
+
+        # With mover moving away, mover's vacated halo (6:12, 2:8) MUST NOT unlock still's patch (6:8, 4:6)!
+        sc_noop.find("mover").move(
+            [(0, 272 / 384, 144 / 256), (1, 272 / 384, 144 / 256)]
+        )
+        layers_mix = sc_noop.compile(self.stem)
+        rel_mix, _ = Redraw("road", strength=1.0, steps=16).selection(layers_mix)
+        self.assertFalse(rel_mix[:, 6:8, 4:6].any())
+        self.assertTrue((rel_mix[:, 8:10, 4:6] == 1.0).all())
+
+        # 3d. Stationary scene-space move under a camera pan unlocks ONLY missing border patches!
+        sc_cam_still = lsp.analyze(frames, subjects={"car": padded_matte}, device="cpu")
+        sc_cam_still.find("car").move(sc_cam_still.find("car").path, space="scene")
+        pan = sc_cam_still.camera.pan(dx=0.125)
+        layers_cam_still = sc_cam_still.compile(self.stem, camera=pan)
+        layers_cam_still.taps[0](self.values, 0)
+        self.assertFalse(layers_cam_still.vacated.any())
+        self.assertFalse(layers_cam_still.active_occupied.any())
+        rel_cam_still, _ = Redraw("pan", strength=0.65, steps=16).selection(
+            layers_cam_still
+        )
+        # Missing border is left 48px = cols 0:3 -> expands to cols 0:4 at 1.0; car halo cols 6:12 stay 0.0!
+        self.assertTrue((rel_cam_still[:, :, 0:4] == 1.0).all())
+        self.assertFalse(rel_cam_still[:, :, 4:].any())
+
+        # 4. Redraw(mask=...) defaults shadow_halo=0, records 0 in metadata, and rejects shadow_halo > 0!
+        explicit = np.zeros((124, 256, 384), dtype=bool)
+        explicit[:, 0:32, 0:32] = True
+        self.assertEqual(Redraw("auto", steps=4).shadow_halo, 1)
+        r_exp = Redraw("explicit", mask=explicit, steps=4)
+        self.assertEqual(r_exp.shadow_halo, 0)
+        self.assertEqual(
+            Redraw("explicit0", mask=explicit, steps=4, shadow_halo=0).shadow_halo, 0
+        )
+        for bad_explicit_halo in (1, 2, 4):
+            with self.assertRaisesRegex(ValueError, "mask is None"):
+                Redraw("bad", mask=explicit, steps=4, shadow_halo=bad_explicit_halo)
+
+        model = MODELS["minimax-h3"]
+        vae = torch.nn.Module()
+        vae.encoder = torch.nn.Module()
+        vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
+        rt = Runtime.local(model.id, model.revision)
+        sample = Sample(model, torch.zeros(model.grid_shape((384, 256))))
+        decoded = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+
+        sc_meta = lsp.analyze(clip124, subjects={}, device="cpu")
+        with (
+            patch("lsp.control.encode", return_value=sample),
+            patch(
+                "lsp.shot._guided",
+                return_value=Result(decoded, {}, model.revision, sample),
+            ),
+        ):
+            res_exp = sc_meta.render(vae=vae, runtime=rt, redraw=r_exp, max_steps=4)
+        self.assertEqual(res_exp.metrics["redraw"]["shadow_halo"], 0)
+
+        # 5. Scene.render(appearance=...) with full-frame strength=1.0 ((release == 1).all())
+        #    fails closed pre-GPU BEFORE encode and BEFORE shot._guided!
+        full_app = Appearance("A bright scene.", steps=4).region("bright", strength=1.0)
+        with (
+            patch(
+                "lsp.control.encode",
+                side_effect=AssertionError("must fail before encode on all-1 release"),
+            ),
+            patch(
+                "lsp.shot._guided",
+                side_effect=AssertionError("must fail before _guided on all-1 release"),
+            ),
+            self.assertRaisesRegex(
+                ValueError, "appearance leaves no reference context"
+            ),
+        ):
+            sc_meta.render(vae=vae, runtime=rt, appearance=full_app, max_steps=4)
