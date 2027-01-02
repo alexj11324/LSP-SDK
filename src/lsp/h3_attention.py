@@ -5,7 +5,7 @@ import numbers
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal
 
 import torch
 from diffusers import MiniMaxH3Scheduler, MiniMaxH3Transformer3DModel
@@ -15,23 +15,14 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
     _apply_rotary_emb,
 )
 
-from .contracts import TextCue
+from .attention import AttentionEvent
+from .contracts import TextCue, is_h3
 from .ops import frame_end, time_at
 from .specs import AttentionCapabilities, PreparedStep
 
 _MAX_PATCH_TOKENS = 102 * 24 * 42
 _MAX_HISTORY = 101
 _QUERY_CHUNK_SIZE = 64
-
-
-class AttentionEvent(NamedTuple):
-    """Per-pass record for trajectory and text K/V attention interventions."""
-
-    step: int
-    layer: int
-    active_queries: int
-    max_bias: float
-    sigma: float
 
 
 @contextmanager
@@ -1585,6 +1576,9 @@ class H3AttentionAdapter:
     def matches_pipe(self, pipe: Any) -> bool:
         scheduler = getattr(pipe, "scheduler", None)
         if type(scheduler) is not MiniMaxH3Scheduler:
+            return False
+        tagged = getattr(pipe, "_lsp_model", None)
+        if tagged is not None and not is_h3(tagged):
             return False
         model = getattr(pipe, "transformer", None)
         return (

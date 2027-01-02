@@ -96,287 +96,282 @@ if HAS_WAN:
     )
     from lsp.support import capabilities, preflight
 
+    def _weights_digest(*modules: torch.nn.Module) -> str:
+        digest = hashlib.sha256()
+        for mod in modules:
+            for name, param in mod.named_parameters():
+                digest.update(f"{name}:{param.shape}:{param.dtype}".encode())
+                hash_parameter(digest, param)
+        return digest.hexdigest()
 
-def _weights_digest(*modules: torch.nn.Module) -> str:
-    digest = hashlib.sha256()
-    for mod in modules:
-        for name, param in mod.named_parameters():
-            digest.update(f"{name}:{param.shape}:{param.dtype}".encode())
-            hash_parameter(digest, param)
-    return digest.hexdigest()
+    class _TinyWordTokenizer:
+        """Deterministic whitespace tokenizer with exact offset mappings and EOS token."""
 
+        def __init__(self, vocab_words: tuple[str, ...]) -> None:
+            self.pad_token_id = 0
+            self.eos_token_id = 1
+            self.unk_token_id = 2
+            self._word_to_id = {w: i + 3 for i, w in enumerate(vocab_words)}
+            self.vocab_size = len(self._word_to_id) + 3
 
-class _TinyWordTokenizer:
-    """Deterministic whitespace tokenizer with exact offset mappings and EOS token."""
+        def __call__(
+            self,
+            text,
+            *,
+            padding=False,
+            max_length: int | None = None,
+            truncation: bool = False,
+            add_special_tokens: bool = True,
+            return_attention_mask: bool = False,
+            return_offsets_mapping: bool = False,
+            return_tensors: str | None = None,
+        ):
+            batch = isinstance(text, list)
+            texts = text if batch else [text]
+            all_ids: list[list[int]] = []
+            all_masks: list[list[int]] = []
+            all_offsets: list[list[tuple[int, int]]] = []
+            for s in texts:
+                ids: list[int] = []
+                offsets: list[tuple[int, int]] = []
+                i = 0
+                n = len(s)
+                while i < n:
+                    while i < n and s[i].isspace():
+                        i += 1
+                    if i >= n:
+                        break
+                    j = i
+                    while j < n and not s[j].isspace():
+                        j += 1
+                    word = s[i:j]
+                    ids.append(self._word_to_id.get(word, self.unk_token_id))
+                    offsets.append((i, j))
+                    i = j
+                if add_special_tokens:
+                    ids.append(self.eos_token_id)
+                    offsets.append((0, 0))
+                if truncation and max_length is not None and len(ids) > max_length:
+                    ids = ids[:max_length]
+                    offsets = offsets[:max_length]
+                mask = [1] * len(ids)
+                if padding == "max_length" and max_length is not None:
+                    pad_n = max(0, max_length - len(ids))
+                    ids = ids + [self.pad_token_id] * pad_n
+                    mask = mask + [0] * pad_n
+                    offsets = offsets + [(0, 0)] * pad_n
+                all_ids.append(ids)
+                all_masks.append(mask)
+                all_offsets.append(offsets)
 
-    def __init__(self, vocab_words: tuple[str, ...]) -> None:
-        self.pad_token_id = 0
-        self.eos_token_id = 1
-        self.unk_token_id = 2
-        self._word_to_id = {w: i + 3 for i, w in enumerate(vocab_words)}
-        self.vocab_size = len(self._word_to_id) + 3
+            if return_tensors == "pt":
+                out_ids = torch.tensor(all_ids, dtype=torch.long)
+                out_mask = torch.tensor(all_masks, dtype=torch.long)
+                return SimpleNamespace(
+                    input_ids=out_ids,
+                    attention_mask=out_mask,
+                    offset_mapping=all_offsets if return_offsets_mapping else None,
+                )
+            res = {
+                "input_ids": all_ids if batch else all_ids[0],
+            }
+            if return_attention_mask:
+                res["attention_mask"] = all_masks if batch else all_masks[0]
+            if return_offsets_mapping:
+                res["offset_mapping"] = all_offsets if batch else all_offsets[0]
+            return res
 
-    def __call__(
-        self,
-        text,
+    class _TinyUMT5Encoder(torch.nn.Module):
+        """Minimal frozen UMT5-compatible text encoder returning ``last_hidden_state``."""
+
+        def __init__(self, vocab_size: int = 32, text_dim: int = 16) -> None:
+            super().__init__()
+            self.embed = torch.nn.Embedding(vocab_size, text_dim)
+            self.proj = torch.nn.Linear(text_dim, text_dim, bias=False)
+            self.norm = torch.nn.LayerNorm(text_dim)
+
+        @property
+        def device(self) -> torch.device:
+            return self.proj.weight.device
+
+        @property
+        def dtype(self) -> torch.dtype:
+            return self.proj.weight.dtype
+
+        def forward(self, input_ids: torch.Tensor, attention_mask=None):
+            h = self.norm(self.proj(self.embed(input_ids)))
+            return SimpleNamespace(last_hidden_state=h)
+
+    def _tiny_wan22_transformer(
         *,
-        padding=False,
-        max_length: int | None = None,
-        truncation: bool = False,
-        add_special_tokens: bool = True,
-        return_attention_mask: bool = False,
-        return_offsets_mapping: bool = False,
-        return_tensors: str | None = None,
-    ):
-        batch = isinstance(text, list)
-        texts = text if batch else [text]
-        all_ids: list[list[int]] = []
-        all_masks: list[list[int]] = []
-        all_offsets: list[list[tuple[int, int]]] = []
-        for s in texts:
-            ids: list[int] = []
-            offsets: list[tuple[int, int]] = []
-            i = 0
-            n = len(s)
-            while i < n:
-                while i < n and s[i].isspace():
-                    i += 1
-                if i >= n:
-                    break
-                j = i
-                while j < n and not s[j].isspace():
-                    j += 1
-                word = s[i:j]
-                ids.append(self._word_to_id.get(word, self.unk_token_id))
-                offsets.append((i, j))
-                i = j
-            if add_special_tokens:
-                ids.append(self.eos_token_id)
-                offsets.append((0, 0))
-            if truncation and max_length is not None and len(ids) > max_length:
-                ids = ids[:max_length]
-                offsets = offsets[:max_length]
-            mask = [1] * len(ids)
-            if padding == "max_length" and max_length is not None:
-                pad_n = max(0, max_length - len(ids))
-                ids = ids + [self.pad_token_id] * pad_n
-                mask = mask + [0] * pad_n
-                offsets = offsets + [(0, 0)] * pad_n
-            all_ids.append(ids)
-            all_masks.append(mask)
-            all_offsets.append(offsets)
+        num_layers: int = 2,
+        heads: int = 2,
+        head_dim: int = 8,
+        in_channels: int = 48,
+        text_dim: int = 16,
+        dtype: torch.dtype = torch.float32,
+    ) -> WanTransformer3DModel:
+        model = WanTransformer3DModel(
+            num_attention_heads=heads,
+            attention_head_dim=head_dim,
+            in_channels=in_channels,
+            out_channels=in_channels,
+            text_dim=text_dim,
+            freq_dim=8,
+            ffn_dim=heads * head_dim * 2,
+            num_layers=num_layers,
+            patch_size=(1, 2, 2),
+            qk_norm="rms_norm_across_heads",
+            cross_attn_norm=True,
+        )
+        if dtype != torch.float32:
+            model = model.to(dtype=dtype)
+        return model.eval().requires_grad_(False)
 
-        if return_tensors == "pt":
-            out_ids = torch.tensor(all_ids, dtype=torch.long)
-            out_mask = torch.tensor(all_masks, dtype=torch.long)
-            return SimpleNamespace(
-                input_ids=out_ids,
-                attention_mask=out_mask,
-                offset_mapping=all_offsets if return_offsets_mapping else None,
+    def _tiny_wan22_vae(*, z_dim: int = 48) -> AutoencoderKLWan:
+        means = [round(-0.4 + 0.02 * i, 4) for i in range(z_dim)]
+        stds = [round(1.1 + 0.03 * i, 4) for i in range(z_dim)]
+        return (
+            AutoencoderKLWan(
+                base_dim=8,
+                z_dim=z_dim,
+                dim_mult=[1, 2, 2, 2],
+                num_res_blocks=1,
+                temperal_downsample=[False, True, True],
+                latents_mean=means,
+                latents_std=stds,
+                in_channels=12,
+                out_channels=12,
+                patch_size=2,
+                scale_factor_spatial=16,
+                scale_factor_temporal=4,
             )
-        res = {
-            "input_ids": all_ids if batch else all_ids[0],
-        }
-        if return_attention_mask:
-            res["attention_mask"] = all_masks if batch else all_masks[0]
-        if return_offsets_mapping:
-            res["offset_mapping"] = all_offsets if batch else all_offsets[0]
-        return res
-
-
-class _TinyUMT5Encoder(torch.nn.Module):
-    """Minimal frozen UMT5-compatible text encoder returning ``last_hidden_state``."""
-
-    def __init__(self, vocab_size: int = 32, text_dim: int = 16) -> None:
-        super().__init__()
-        self.embed = torch.nn.Embedding(vocab_size, text_dim)
-        self.proj = torch.nn.Linear(text_dim, text_dim, bias=False)
-        self.norm = torch.nn.LayerNorm(text_dim)
-
-    @property
-    def device(self) -> torch.device:
-        return self.proj.weight.device
-
-    @property
-    def dtype(self) -> torch.dtype:
-        return self.proj.weight.dtype
-
-    def forward(self, input_ids: torch.Tensor, attention_mask=None):
-        h = self.norm(self.proj(self.embed(input_ids)))
-        return SimpleNamespace(last_hidden_state=h)
-
-
-def _tiny_wan22_transformer(
-    *,
-    num_layers: int = 2,
-    heads: int = 2,
-    head_dim: int = 8,
-    in_channels: int = 48,
-    text_dim: int = 16,
-    dtype: torch.dtype = torch.float32,
-) -> WanTransformer3DModel:
-    model = WanTransformer3DModel(
-        num_attention_heads=heads,
-        attention_head_dim=head_dim,
-        in_channels=in_channels,
-        out_channels=in_channels,
-        text_dim=text_dim,
-        freq_dim=8,
-        ffn_dim=heads * head_dim * 2,
-        num_layers=num_layers,
-        patch_size=(1, 2, 2),
-        qk_norm="rms_norm_across_heads",
-        cross_attn_norm=True,
-    )
-    if dtype != torch.float32:
-        model = model.to(dtype=dtype)
-    return model.eval().requires_grad_(False)
-
-
-def _tiny_wan22_vae(*, z_dim: int = 48) -> AutoencoderKLWan:
-    means = [round(-0.4 + 0.02 * i, 4) for i in range(z_dim)]
-    stds = [round(1.1 + 0.03 * i, 4) for i in range(z_dim)]
-    return (
-        AutoencoderKLWan(
-            base_dim=8,
-            z_dim=z_dim,
-            dim_mult=[1, 2, 2, 2],
-            num_res_blocks=1,
-            temperal_downsample=[False, True, True],
-            latents_mean=means,
-            latents_std=stds,
-            in_channels=12,
-            out_channels=12,
-            patch_size=2,
-            scale_factor_spatial=16,
-            scale_factor_temporal=4,
+            .eval()
+            .requires_grad_(False)
         )
-        .eval()
-        .requires_grad_(False)
-    )
 
-
-def _tiny_wan21_vae(*, z_dim: int = 16) -> AutoencoderKLWan:
-    means = [round(-0.3 + 0.04 * i, 4) for i in range(z_dim)]
-    stds = [round(1.2 + 0.05 * i, 4) for i in range(z_dim)]
-    return (
-        AutoencoderKLWan(
-            base_dim=8,
-            z_dim=z_dim,
-            dim_mult=[1, 2, 2, 2],
-            num_res_blocks=1,
-            temperal_downsample=[False, True, True],
-            latents_mean=means,
-            latents_std=stds,
-            in_channels=3,
-            out_channels=3,
-            patch_size=None,
-            scale_factor_spatial=8,
-            scale_factor_temporal=4,
+    def _tiny_wan21_vae(*, z_dim: int = 16) -> AutoencoderKLWan:
+        means = [round(-0.3 + 0.04 * i, 4) for i in range(z_dim)]
+        stds = [round(1.2 + 0.05 * i, 4) for i in range(z_dim)]
+        return (
+            AutoencoderKLWan(
+                base_dim=8,
+                z_dim=z_dim,
+                dim_mult=[1, 2, 2, 2],
+                num_res_blocks=1,
+                temperal_downsample=[False, True, True],
+                latents_mean=means,
+                latents_std=stds,
+                in_channels=3,
+                out_channels=3,
+                patch_size=None,
+                scale_factor_spatial=8,
+                scale_factor_temporal=4,
+            )
+            .eval()
+            .requires_grad_(False)
         )
-        .eval()
-        .requires_grad_(False)
-    )
 
+    def _tiny_wan_scheduler() -> UniPCMultistepScheduler:
+        return UniPCMultistepScheduler(
+            prediction_type="flow_prediction",
+            use_flow_sigmas=True,
+            flow_shift=5.0,
+            predict_x0=True,
+            solver_order=2,
+            solver_type="bh2",
+            timestep_spacing="linspace",
+        )
 
-def _tiny_wan_scheduler() -> UniPCMultistepScheduler:
-    return UniPCMultistepScheduler(
-        prediction_type="flow_prediction",
-        use_flow_sigmas=True,
-        flow_shift=5.0,
-        predict_x0=True,
-        solver_order=2,
-        solver_type="bh2",
-        timestep_spacing="linspace",
-    )
+    def _make_wan22_pipe(
+        *,
+        num_layers: int = 2,
+        in_channels: int = 48,
+        text_dim: int = 16,
+        expand_timesteps: bool = True,
+        with_vae: bool = False,
+        dtype: torch.dtype = torch.float32,
+    ) -> WanPipeline:
+        vocab = (
+            "a",
+            "red",
+            "lantern",
+            "glows",
+            "over",
+            "calm",
+            "water",
+            "blurry",
+            "dark",
+            "blue",
+            "car",
+        )
+        tokenizer = _TinyWordTokenizer(vocab)
+        text_encoder = (
+            _TinyUMT5Encoder(tokenizer.vocab_size, text_dim)
+            .eval()
+            .requires_grad_(False)
+        )
+        transformer = _tiny_wan22_transformer(
+            num_layers=num_layers,
+            in_channels=in_channels,
+            text_dim=text_dim,
+            dtype=dtype,
+        )
+        vae = _tiny_wan22_vae(z_dim=in_channels) if with_vae else None
+        pipe = WanPipeline(
+            tokenizer=tokenizer,
+            text_encoder=text_encoder,
+            vae=vae,
+            transformer=transformer,
+            scheduler=_tiny_wan_scheduler(),
+            expand_timesteps=expand_timesteps,
+        )
+        pipe.set_progress_bar_config(disable=True)
+        return pipe
 
+    class _TrackedWanVAE(torch.nn.Module):
+        """Wraps a real tiny ``AutoencoderKLWan`` to track CPU/CUDA phase transitions offline."""
 
-def _make_wan22_pipe(
-    *,
-    num_layers: int = 2,
-    in_channels: int = 48,
-    text_dim: int = 16,
-    expand_timesteps: bool = True,
-    with_vae: bool = False,
-    dtype: torch.dtype = torch.float32,
-) -> WanPipeline:
-    vocab = (
-        "a",
-        "red",
-        "lantern",
-        "glows",
-        "over",
-        "calm",
-        "water",
-        "blurry",
-        "dark",
-        "blue",
-        "car",
-    )
-    tokenizer = _TinyWordTokenizer(vocab)
-    text_encoder = (
-        _TinyUMT5Encoder(tokenizer.vocab_size, text_dim).eval().requires_grad_(False)
-    )
-    transformer = _tiny_wan22_transformer(
-        num_layers=num_layers,
-        in_channels=in_channels,
-        text_dim=text_dim,
-        dtype=dtype,
-    )
-    vae = _tiny_wan22_vae(z_dim=in_channels) if with_vae else None
-    pipe = WanPipeline(
-        tokenizer=tokenizer,
-        text_encoder=text_encoder,
-        vae=vae,
-        transformer=transformer,
-        scheduler=_tiny_wan_scheduler(),
-        expand_timesteps=expand_timesteps,
-    )
-    pipe.set_progress_bar_config(disable=True)
-    return pipe
+        def __init__(
+            self, inner: AutoencoderKLWan, initial_device: str = "cuda:0"
+        ) -> None:
+            super().__init__()
+            self.inner = inner
+            self.encoder = inner.encoder
+            self.quant_conv = inner.quant_conv
+            self.post_quant_conv = inner.post_quant_conv
+            self.decoder = inner.decoder
+            self.config = inner.config
+            self._logical_device = torch.device(initial_device)
+            self.moves: list[torch.device] = []
+            self.events: list[str] = []
 
+        @property
+        def device(self) -> torch.device:
+            return self._logical_device
 
-class _TrackedWanVAE(torch.nn.Module):
-    """Wraps a real tiny ``AutoencoderKLWan`` to track CPU/CUDA phase transitions offline."""
+        @property
+        def dtype(self) -> torch.dtype:
+            return torch.float32
 
-    def __init__(self, inner: AutoencoderKLWan, initial_device: str = "cuda:0") -> None:
-        super().__init__()
-        self.inner = inner
-        self.encoder = inner.encoder
-        self.quant_conv = inner.quant_conv
-        self.post_quant_conv = inner.post_quant_conv
-        self.decoder = inner.decoder
-        self.config = inner.config
-        self._logical_device = torch.device(initial_device)
-        self.moves: list[torch.device] = []
-        self.events: list[str] = []
+        def to(self, *args, **kwargs):
+            target = kwargs.get("device")
+            if target is None and args and isinstance(args[0], (str, torch.device)):
+                target = args[0]
+            if target is not None:
+                dev = torch.device(target)
+                if dev.type == "cuda" and dev.index is None:
+                    dev = torch.device("cuda:0")
+                self._logical_device = dev
+                self.moves.append(dev)
+                self.events.append(f"video_vae.to({dev.type})")
+            return self
 
-    @property
-    def device(self) -> torch.device:
-        return self._logical_device
+        def encode(self, x: torch.Tensor):
+            return self.inner.encode(x)
 
-    @property
-    def dtype(self) -> torch.dtype:
-        return torch.float32
-
-    def to(self, *args, **kwargs):
-        target = kwargs.get("device")
-        if target is None and args and isinstance(args[0], (str, torch.device)):
-            target = args[0]
-        if target is not None:
-            dev = torch.device(target)
-            if dev.type == "cuda" and dev.index is None:
-                dev = torch.device("cuda:0")
-            self._logical_device = dev
-            self.moves.append(dev)
-            self.events.append(f"video_vae.to({dev.type})")
-        return self
-
-    def encode(self, x: torch.Tensor):
-        return self.inner.encode(x)
-
-    def decode(self, z: torch.Tensor, return_dict: bool = True):
-        return self.inner.decode(z, return_dict=return_dict)
+        def decode(self, z: torch.Tensor, return_dict: bool = True):
+            return self.inner.decode(z, return_dict=return_dict)
 
 
 @unittest.skipUnless(HAS_WAN, "requires torch, diffusers, and transformers")
@@ -1933,46 +1928,962 @@ class WanOffloadIntegrationTests(unittest.TestCase):
             _weights_digest(transformer, text_encoder, inner_vae), before_sha
         )
 
-    def test_load_wan_pipeline_casts_vae_fp32_freezes_and_attaches_offload(
+    def test_load_wan_pipeline_loads_fp32_vae_directly_freezes_and_attaches_offload(
         self,
     ) -> None:
-        fake_pipe = _make_wan22_pipe(in_channels=48, with_vae=True)
-        # Simulate BF16 from_pretrained load before load_wan_pipeline casts VAE to FP32
-        fake_pipe.vae.to(dtype=torch.bfloat16)
-        fake_pipe.transformer.requires_grad_(True).train()
-        fake_pipe.vae.requires_grad_(True).train()
+        had_wan22 = WAN22_KEY in MODELS
+        if had_wan22:
+            unregister_model(WAN22_KEY)
+        try:
+            fake_pipe = _make_wan22_pipe(in_channels=48, with_vae=True)
+            fp32_vae = fake_pipe.vae
+            fake_pipe.transformer.requires_grad_(True).train()
+            fp32_vae.requires_grad_(True).train()
+
+            with (
+                patch.object(
+                    AutoencoderKLWan, "from_pretrained", return_value=fp32_vae
+                ) as mock_vae_load,
+                patch.object(
+                    WanPipeline, "from_pretrained", return_value=fake_pipe
+                ) as mock_load,
+                patch("lsp.adapters.wan.attach_hybrid_offload") as mock_offload,
+            ):
+                loaded = load_wan_pipeline(
+                    WAN22_TI2V_MODEL, offload=True, device="cuda:0"
+                )
+
+            self.assertIs(loaded, fake_pipe)
+            mock_vae_load.assert_called_once_with(
+                WAN22_REPO,
+                subfolder="vae",
+                revision=WAN22_REVISION,
+                torch_dtype=torch.float32,
+                use_safetensors=True,
+            )
+            mock_load.assert_called_once_with(
+                WAN22_REPO,
+                revision=WAN22_REVISION,
+                vae=fp32_vae,
+                torch_dtype=torch.bfloat16,
+                use_safetensors=True,
+            )
+            self.assertEqual(loaded._lsp_model, WAN22_TI2V_MODEL)
+            self.assertTrue(is_registered_model(WAN22_TI2V_MODEL))
+            self.assertIsInstance(
+                unified_attention.resolve_attention_adapter(loaded), WanAttentionAdapter
+            )
+            self.assertEqual(loaded.vae.dtype, torch.float32)
+            self.assertFalse(loaded.transformer.training)
+            self.assertFalse(loaded.vae.training)
+            self.assertTrue(
+                all(not p.requires_grad for p in loaded.transformer.parameters())
+            )
+            self.assertTrue(all(not p.requires_grad for p in loaded.vae.parameters()))
+            mock_offload.assert_called_once_with(
+                fake_pipe,
+                fake_pipe.transformer,
+                text_encoder=fake_pipe.text_encoder,
+                spec=WAN22_OFFLOAD_SPEC,
+                device="cuda:0",
+                reserve_bytes=None,
+            )
+
+            # Non-Wan and tampered/unpinned models fail closed
+            for bad_model in (
+                MODELS["minimax-h3"],
+                MODELS["qwen-image"],
+                WAN22_TI2V_MODEL.model_copy(update={"revision": "0" * 40}),
+            ):
+                with self.assertRaisesRegex(ValueError, "pinned Wan"):
+                    load_wan_pipeline(bad_model)
+                with self.assertRaisesRegex(ValueError, "pinned Wan"):
+                    WanPipelineAdapter(bad_model)
+        finally:
+            if not had_wan22 and WAN22_KEY in MODELS:
+                unregister_model(WAN22_KEY)
+
+
+@unittest.skipUnless(HAS_WAN, "requires torch, diffusers, and transformers")
+class WanReviewRegressionTests(unittest.TestCase):
+    """Deterministic regressions locking all Round-1 P1 and P2 invariants."""
+
+    def setUp(self) -> None:
+        self.enterContext(torch.random.fork_rng(devices=[]))
+        torch.manual_seed(41)
+        self._had_wan22 = WAN22_KEY in MODELS
+
+    def tearDown(self) -> None:
+        if not self._had_wan22 and WAN22_KEY in MODELS:
+            unregister_model(WAN22_KEY)
+
+    def _run_pipe(
+        self,
+        pipe: WanPipeline,
+        *,
+        prompt: str = "a red lantern glows over calm water",
+        negative_prompt: str = "blurry dark",
+        steps: int = 3,
+        guidance_scale: float = 5.0,
+        seed: int = 42,
+        **extra,
+    ) -> torch.Tensor:
+        return pipe(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            height=32,
+            width=32,
+            num_frames=9,
+            num_inference_steps=steps,
+            guidance_scale=guidance_scale,
+            max_sequence_length=16,
+            output_type="latent",
+            generator=torch.Generator().manual_seed(seed),
+            **extra,
+        ).frames
+
+    def test_p1_1_cross_tagged_pipes_fail_closed_and_generator_layers(self) -> None:
+        register_wan_models()
+        self.assertIs(unified_attention.AttentionEvent, AttentionEvent)
+        self.assertIs(wan_mod.AttentionEvent, AttentionEvent)
+
+        # 48ch Wan 2.2 pipe tagged as 16ch Wan 2.1 -> fails closed!
+        pipe_48 = _make_wan22_pipe(in_channels=48)
+        pipe_48._lsp_model = MODELS["wan"]
+        with self.assertRaises(ValueError):
+            unified_attention.resolve_attention_adapter(pipe_48)
+        with self.assertRaisesRegex(ValueError, "latent_channels"):
+            wan_mod._validate_wan_pipe_core(pipe_48)
+
+        # 16ch Wan 2.1 pipe tagged as 48ch Wan 2.2 -> fails closed!
+        pipe_16 = _make_wan22_pipe(in_channels=16)
+        pipe_16._lsp_model = WAN22_TI2V_MODEL
+        with self.assertRaises(ValueError):
+            unified_attention.resolve_attention_adapter(pipe_16)
+        with self.assertRaisesRegex(ValueError, "latent_channels"):
+            wan_mod._validate_wan_pipe_core(pipe_16)
+
+        # Wan pipe tagged as MiniMax-H3 -> fails closed (never falls back to Wan!)
+        pipe_h3_tag = _make_wan22_pipe(in_channels=48)
+        pipe_h3_tag._lsp_model = MODELS["minimax-h3"]
+        with self.assertRaises(ValueError):
+            unified_attention.resolve_attention_adapter(pipe_h3_tag)
+
+        # Non-Wan object tagged as Wan 2.2 -> fails closed (registered adapter verifies matches_pipe!)
+        fake_h3 = SimpleNamespace(
+            _lsp_model=WAN22_TI2V_MODEL, transformer=object(), scheduler=object()
+        )
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            unified_attention.resolve_attention_adapter(fake_h3)
+
+        # Single-use generator layers are materialized once across all public entrypoints
+        pipe = _make_wan22_pipe(in_channels=4)
+        mask = torch.zeros(3, 2, 2, dtype=torch.bool)
+        mask[0, 0, 0] = mask[1, 1, 1] = True
+        with unified_attention.temporal_attention(
+            pipe, layers=(i for i in (1,)), start=1, stop=2, mask=mask, bias=1.25
+        ) as ev_temp:
+            self._run_pipe(pipe, steps=2)
+        self.assertEqual(ev_temp, [(1, 1), (1, 1)])
+
+        with unified_attention.text_attention(
+            pipe,
+            prompt="a red lantern glows over calm water",
+            phrase="red lantern",
+            layers=(i for i in (1,)),
+            start=1,
+            stop=2,
+            mask=mask,
+            bias=1.25,
+        ) as ev_text:
+            self._run_pipe(pipe, steps=2)
+        self.assertEqual(ev_text, [(1, 1)])
+
+        with unified_attention.trajectory_attention(
+            pipe,
+            layers=(i for i in (1,)),
+            start=1,
+            stop=2,
+            keys=[(0, 0, 0)],
+            path=[(0.1, 0.1), (0.9, 0.9)],
+            sigma_patch=1.0,
+            strength=1.5,
+        ) as ev_traj:
+            self._run_pipe(pipe, steps=2)
+        self.assertEqual(len(ev_traj), 2)
+
+        with unified_attention.boost_text_kv(
+            pipe,
+            prompt="a red lantern glows over calm water",
+            phrase="red lantern",
+            layers=(i for i in (1,)),
+            start=1,
+            stop=2,
+            mask=mask,
+            copies=2.0,
+        ) as ev_kv:
+            self._run_pipe(pipe, steps=2)
+        self.assertEqual(len(ev_kv), 1)
+
+    def test_p1_2_bf16_dit_preserves_fp32_locked_anchors_bit_exact(self) -> None:
+        pipe = _make_wan22_pipe(
+            in_channels=4, expand_timesteps=True, dtype=torch.bfloat16
+        )
+        # Ensure source values cannot be represented exactly in BF16 (truncation would be ~0.003+)
+        source = torch.randn(1, 4, 3, 4, 4, dtype=torch.float32) + 0.1234567
+        self.assertGreater(
+            float((source.bfloat16().float() - source).abs().max().item()), 1e-3
+        )
+        schedule = torch.zeros(3, 4, 4, dtype=torch.float32)
+        schedule[1] = 0.5
+        schedule[2] = 1.0
+        plan = WanSchedulePlan(source=source, schedule=schedule, seed=7)
+
+        for start_step in (0, 1):
+            with self.subTest(start=start_step):
+                info: dict = {}
+                with wan_scheduled_context(pipe, plan, start=start_step, info=info):
+                    out = self._run_pipe(pipe, steps=4, seed=7)
+                self.assertEqual(out.dtype, torch.float32)
+                self.assertTrue(
+                    all(s["locked_cell_diff"] == 0.0 for s in info["steps"])
+                )
+                diff = float((out[:, :, 0:1] - source[:, :, 0:1]).abs().max().item())
+                self.assertEqual(diff, 0.0)
+                self.assertFalse(torch.equal(out[:, :, 2:3], source[:, :, 2:3]))
+
+    def test_p1_3_nested_chaining_and_attn1_attn2_same_slot_composition(self) -> None:
+        pipe = _make_wan22_pipe(in_channels=4, expand_timesteps=True)
+        orig_procs = {
+            (i, name): getattr(block, name).processor
+            for i, block in enumerate(pipe.transformer.blocks)
+            for name in ("attn1", "attn2")
+        }
+        prompt = "a red lantern glows over calm water"
+        mask = torch.zeros(3, 2, 2, dtype=torch.bool)
+        mask[0, 0, 1] = mask[1, 1, 0] = mask[2, 1, 1] = True
+
+        # 1) Same (step=1, layer=1) across attn1 (trajectory) + attn2 (text)
+        with (
+            unified_attention.trajectory_attention(
+                pipe,
+                layers=(1,),
+                start=1,
+                stop=2,
+                keys=[(0, 0, 1)],
+                path=[(0.1, 0.1), (0.9, 0.9)],
+                sigma_patch=1.0,
+                strength=2.0,
+            ) as traj_ev,
+            unified_attention.text_attention(
+                pipe,
+                prompt=prompt,
+                phrase="red lantern",
+                layers=(1,),
+                start=1,
+                stop=2,
+                mask=mask,
+                bias=2.0,
+            ) as text_ev,
+        ):
+            self.assertIn(("attn1", 1, 1), pipe._lsp_attention_slots)
+            self.assertIn(("attn2", 1, 1), pipe._lsp_attention_slots)
+            self._run_pipe(pipe, prompt=prompt, steps=3)
+        self.assertEqual(len(traj_ev), 2)
+        self.assertEqual(len(text_ev), 3)  # shared list: 2 from attn1 + 1 from attn2
+
+        # 2) Same (step=1, layer=1) across attn1 (temporal) + attn2 (boost_text_kv)
+        with (
+            unified_attention.temporal_attention(
+                pipe, layers=(1,), start=1, stop=2, mask=mask, bias=1.5
+            ) as temp_ev,
+            unified_attention.boost_text_kv(
+                pipe,
+                prompt=prompt,
+                phrase="red lantern",
+                layers=(1,),
+                start=1,
+                stop=2,
+                mask=mask,
+                copies=2.0,
+            ) as kv_ev,
+        ):
+            self._run_pipe(pipe, prompt=prompt, steps=3)
+        self.assertEqual(len(kv_ev), 1)
+        self.assertEqual(len(temp_ev), 3)
+
+        # 3) Disjoint step windows [0, 1) and [1, 2) on the SAME attn1 layer (processor chaining!)
+        with (
+            unified_attention.trajectory_attention(
+                pipe,
+                layers=(1,),
+                start=0,
+                stop=1,
+                keys=[(0, 0, 1)],
+                path=[(0.1, 0.1), (0.5, 0.5)],
+                sigma_patch=1.0,
+                strength=1.5,
+            ) as traj_early,
+            unified_attention.trajectory_attention(
+                pipe,
+                layers=(1,),
+                start=1,
+                stop=2,
+                keys=[(0, 0, 1)],
+                path=[(0.5, 0.5), (0.9, 0.9)],
+                sigma_patch=1.0,
+                strength=2.0,
+            ) as traj_late,
+        ):
+            self.assertIsInstance(
+                pipe.transformer.blocks[1].attn1.processor, WanSteerAttnProcessor
+            )
+            self.assertIsInstance(
+                pipe.transformer.blocks[1].attn1.processor._base, WanSteerAttnProcessor
+            )
+            self._run_pipe(pipe, prompt=prompt, steps=3)
+        self.assertEqual([(e.step, e.layer) for e in traj_early], [(0, 1), (0, 1)])
+        self.assertEqual([(e.step, e.layer) for e in traj_late], [(1, 1), (1, 1)])
+
+        # 4) Disjoint step windows [0, 1) and [1, 2) on the SAME attn2 layer (processor chaining!)
+        with (
+            unified_attention.text_attention(
+                pipe,
+                prompt=prompt,
+                phrase="red lantern",
+                layers=(1,),
+                start=0,
+                stop=1,
+                mask=mask,
+                bias=1.5,
+            ),
+            unified_attention.boost_text_kv(
+                pipe,
+                prompt=prompt,
+                phrase="calm water",
+                layers=(1,),
+                start=1,
+                stop=2,
+                mask=mask,
+                copies=2.0,
+            ) as kv_late,
+        ):
+            self._run_pipe(pipe, prompt=prompt, steps=3)
+        self.assertEqual([(e.step, e.layer) for e in kv_late], [(1, 1)])
+
+        # 5) Overlapping same-target (attn1 + attn1 OR attn2 + attn2) still fails closed
+        with (
+            self.assertRaisesRegex(RuntimeError, "already active"),
+            unified_attention.temporal_attention(
+                pipe, layers=(1,), start=1, stop=2, mask=mask, bias=1.5
+            ),
+            unified_attention.trajectory_attention(
+                pipe,
+                layers=(1,),
+                start=1,
+                stop=2,
+                keys=[(0, 0, 1)],
+                path=[(0.1, 0.1), (0.9, 0.9)],
+                sigma_patch=1.0,
+                strength=1.5,
+            ),
+        ):
+            pass
+
+        # Exact processor restoration
+        for (i, name), orig in orig_procs.items():
+            self.assertIs(getattr(pipe.transformer.blocks[i], name).processor, orig)
+        self.assertFalse(hasattr(pipe, "_lsp_attention_slots"))
+        self.assertFalse(hasattr(pipe, "_lsp_attention_events"))
+
+    def test_p1_4_pipeline_adapter_variable_duration_and_first_frame_fail_closed(
+        self,
+    ) -> None:
+        register_wan_models()
+        img = Image.new("RGB", (64, 64), (180, 40, 20))
+        adapter = WanPipelineAdapter(WAN22_TI2V_MODEL, first_frame=img, offload=False)
+
+        req_81 = Request(
+            capability=Capability(
+                schema_id="lsp.capability/v1",
+                id="wan22-81f",
+                version="0.1.0",
+                sdk="0.1.0",
+                model=wan22_model(frames=81, exact=True),
+                steps=2,
+                program={"op": "renoise", "start": 0, "stop": 2, "strength": 0.5},
+            ),
+            inputs=Inputs(
+                prompt="a red lantern glows over calm water",
+                target_region=(0.2, 0.2, 0.8, 0.8),
+                resolution="384x256",
+            ),
+            seed=7,
+            max_inference_steps=4,
+        )
+
+        captured_plan: list[WanSchedulePlan] = []
+        captured_kwargs: dict = {}
+
+        class _StubPipe:
+            def __init__(self, *, image_encoder=None, expand_timesteps=True, vae=True):
+                self.image_encoder = image_encoder
+                self.config = SimpleNamespace(expand_timesteps=expand_timesteps)
+                self.vae = _tiny_wan22_vae(z_dim=48) if vae else None
+                self.transformer = _tiny_wan22_transformer(in_channels=48)
+                self.scheduler = _tiny_wan_scheduler()
+                self._execution_device = torch.device("cpu")
+
+            def __call__(self, **kw):
+                captured_kwargs.update(kw)
+                return SimpleNamespace(frames=[[img]])
+
+        # 1) image_encoder=None MUST NOT drop first_frame; num_frames & plan use 81f (21 latents)!
+        adapter.pipe = _StubPipe(image_encoder=None, expand_timesteps=True, vae=True)
+
+        @contextmanager
+        def _capture_sched(p, plan, start=0):
+            captured_plan.append(plan)
+            yield {}
 
         with (
-            patch.object(
-                WanPipeline, "from_pretrained", return_value=fake_pipe
-            ) as mock_load,
-            patch("lsp.adapters.wan.attach_hybrid_offload") as mock_offload,
+            patch(
+                "lsp.adapters.wan.encode_wan",
+                return_value=torch.zeros(1, 48, 1, 16, 24),
+            ),
+            patch("lsp.adapters.wan.wan_scheduled_context", side_effect=_capture_sched),
         ):
-            loaded = load_wan_pipeline(WAN22_TI2V_MODEL, offload=True, device="cuda:0")
+            frames_out = adapter.generate(req_81, callback=None)
+        self.assertEqual(frames_out, [img])
+        self.assertEqual(captured_kwargs["num_frames"], 81)
+        self.assertEqual(len(captured_plan), 1)
+        self.assertEqual(captured_plan[0].source.shape, (1, 48, 21, 16, 24))
 
-        self.assertIs(loaded, fake_pipe)
-        mock_load.assert_called_once_with(
-            WAN22_REPO,
-            revision=WAN22_REVISION,
-            torch_dtype=torch.bfloat16,
-            use_safetensors=True,
+        # 2) Fail closed when first_frame cannot be routed (image_encoder set, expand=False, or vae=None)
+        for bad_pipe, pattern in (
+            (_StubPipe(image_encoder=object()), "image_encoder"),
+            (_StubPipe(expand_timesteps=False), "expand_timesteps"),
+            (_StubPipe(vae=False), "VAE"),
+        ):
+            adapter.pipe = bad_pipe
+            with self.assertRaisesRegex(ValueError, pattern):
+                adapter.generate(req_81, callback=None)
+
+    def test_p1_5_steer_request_capability_gating_and_multi_selection_accumulation(
+        self,
+    ) -> None:
+        from lsp.contracts import AttentionSelection, TextCue
+
+        custom_key = "synth-steer-test"
+        custom_model = Model(
+            id="SynthOrg/SteerTest",
+            revision="b" * 40,
+            adapter="synth-steer-test@0.1.0",
+            layout="BCTHW",
+            frames=17,
+            scheduler="UniPCMultistepScheduler",
         )
-        self.assertEqual(loaded._lsp_model, WAN22_TI2V_MODEL)
-        self.assertEqual(loaded.vae.dtype, torch.float32)
-        self.assertFalse(loaded.transformer.training)
-        self.assertFalse(loaded.vae.training)
-        self.assertTrue(
-            all(not p.requires_grad for p in loaded.transformer.parameters())
+        custom_codec = CodecSpec(
+            name=custom_key,
+            fps=24,
+            latent_channels=16,
+            spatial_compression=16,
+            temporal_compression=4,
+            patch_size=(1, 2, 2),
+            min_frames=17,
+            max_frames=17,
+            default_frames=17,
+            variable_duration=False,
+            supported_resolutions=((384, 256),),
+            native_resolution=(384, 256),
+            pixel_norm=PixelNormSpec(kind="minus_one_to_one"),
         )
-        self.assertTrue(all(not p.requires_grad for p in loaded.vae.parameters()))
-        mock_offload.assert_called_once_with(
-            fake_pipe,
-            fake_pipe.transformer,
-            text_encoder=fake_pipe.text_encoder,
-            spec=WAN22_OFFLOAD_SPEC,
-            device="cuda:0",
-            reserve_bytes=None,
+
+        # Case A: Custom adapter with custom steer_request MUST still be gated by capabilities!
+        custom_steer_called = False
+
+        class _NoTextCustomSteerAdapter:
+            @property
+            def capabilities(self) -> AttentionCapabilities:
+                return AttentionCapabilities(
+                    temporal_self_attention=True,
+                    text_cross_attention=False,
+                    trajectory_attention=False,
+                    max_layers=4,
+                    max_history=2,
+                )
+
+            def matches_pipe(self, p) -> bool:
+                return True
+
+            def transformer_blocks(self, p):
+                return ()
+
+            def prepare_step(self, p, step, timestep, hidden_states) -> PreparedStep:
+                return PreparedStep(step=step, sigma=0.5)
+
+            @contextmanager
+            def install(self, p, *, layers, start, stop, **options):
+                yield []
+
+            @contextmanager
+            def steer_request(self, p, req):
+                nonlocal custom_steer_called
+                custom_steer_called = True
+                yield []
+
+        register_model(
+            ModelRegistration(
+                key=custom_key,
+                model=custom_model,
+                codec=custom_codec,
+                adapter_factory=lambda m, **kw: SimpleNamespace(model=m),
+                attention=_NoTextCustomSteerAdapter(),
+            ),
+            replace=True,
         )
+        try:
+            fake_pipe = SimpleNamespace(_lsp_model=custom_model)
+            req_with_text = SimpleNamespace(
+                latent_shape=(1, 16, 5, 16, 24),
+                inputs=SimpleNamespace(prompt="a red lantern"),
+                capability=SimpleNamespace(
+                    model=custom_model,
+                    selections=(
+                        TextCue(
+                            phrase="red lantern",
+                            layers=(0,),
+                            start=0,
+                            stop=1,
+                            mask_xyxy=(0, 0, 2, 2),
+                            frames=(0, 5),
+                            bias=1.0,
+                        ),
+                    ),
+                ),
+            )
+            with (
+                self.assertRaisesRegex(ValueError, "text cross-attention"),
+                unified_attention.steer_request(fake_pipe, req_with_text),
+            ):
+                pass
+            self.assertFalse(custom_steer_called)
+
+            # Case B: Generic multi-selection loop accumulates events across distinct lists!
+            per_call_lists: list[list] = []
+
+            class _MultiListAdapter:
+                @property
+                def capabilities(self) -> AttentionCapabilities:
+                    return AttentionCapabilities(
+                        temporal_self_attention=True,
+                        text_cross_attention=True,
+                        trajectory_attention=False,
+                        max_layers=4,
+                        max_history=2,
+                    )
+
+                def matches_pipe(self, p) -> bool:
+                    return True
+
+                def transformer_blocks(self, p):
+                    return ()
+
+                def prepare_step(
+                    self, p, step, timestep, hidden_states
+                ) -> PreparedStep:
+                    return PreparedStep(step=step, sigma=0.5)
+
+                @contextmanager
+                def install(self, p, *, layers, start, stop, **options):
+                    local: list = [(options["mode"], layers[0], "enter")]
+                    per_call_lists.append(local)
+                    yield local
+
+            register_model(
+                ModelRegistration(
+                    key=custom_key,
+                    model=custom_model,
+                    codec=custom_codec,
+                    adapter_factory=lambda m, **kw: SimpleNamespace(model=m),
+                    attention=_MultiListAdapter(),
+                ),
+                replace=True,
+            )
+            req_multi = SimpleNamespace(
+                latent_shape=(1, 16, 5, 16, 24),
+                inputs=SimpleNamespace(prompt="a red lantern"),
+                capability=SimpleNamespace(
+                    model=custom_model,
+                    selections=(
+                        AttentionSelection(
+                            layers=(0,),
+                            start=0,
+                            stop=1,
+                            mask_xyxy=(0, 0, 2, 2),
+                            bias=1.0,
+                        ),
+                        TextCue(
+                            phrase="red lantern",
+                            layers=(1,),
+                            start=0,
+                            stop=1,
+                            mask_xyxy=(0, 0, 2, 2),
+                            frames=(0, 5),
+                            bias=1.0,
+                        ),
+                    ),
+                ),
+            )
+            with unified_attention.steer_request(fake_pipe, req_multi) as ev:
+                # Dynamically record runtime events inside the with block
+                per_call_lists[0].append(("temporal", 0, "step"))
+                per_call_lists[1].append(("text", 1, "step"))
+                # Live view sees ALL selections even inside the with block!
+                self.assertEqual(
+                    list(ev),
+                    [
+                        ("temporal", 0, "enter"),
+                        ("text", 1, "enter"),
+                        ("temporal", 0, "step"),
+                        ("text", 1, "step"),
+                    ],
+                )
+            self.assertEqual(
+                ev,
+                [
+                    ("temporal", 0, "enter"),
+                    ("text", 1, "enter"),
+                    ("temporal", 0, "step"),
+                    ("text", 1, "step"),
+                ],
+            )
+        finally:
+            unregister_model(custom_key)
+
+    def test_p1_6_temporal_attention_honors_clean_rows_and_max_history_30(self) -> None:
+        self.assertEqual(wan_mod._WAN_MAX_HISTORY, 30)
+        self.assertEqual(get_wan_attention_adapter().capabilities.max_history, 30)
+
+        pipe = _make_wan22_pipe(in_channels=4, expand_timesteps=True)
+        with self.assertRaisesRegex(ValueError, "history"):
+            unified_attention.temporal_attention(
+                pipe,
+                layers=(1,),
+                start=0,
+                stop=1,
+                mask=torch.ones(32, 2, 2, dtype=torch.bool),
+                bias=1.0,
+                history=31,
+            )
+
+        # Lock frames 0 and 1, leave frame 2 active -> dense & chunked skip locked frame-1 queries!
+        source = torch.randn(1, 4, 3, 4, 4)
+        schedule = torch.zeros(3, 4, 4, dtype=torch.float32)
+        schedule[2] = 1.0
+        plan = WanSchedulePlan(source=source, schedule=schedule, seed=5)
+
+        mask_mixed = torch.zeros(3, 2, 2, dtype=torch.bool)
+        mask_mixed[0, 0, 0] = True  # key
+        mask_mixed[1, 0, 1] = True  # locked query (must get 0 bias!)
+        mask_mixed[2, 1, 1] = True  # unlocked query (must get bias!)
+
+        seen_dense_masks: list[torch.Tensor] = []
+
+        def capture_mask(attn, args):
+            if args[2] is not None:
+                seen_dense_masks.append(args[2].detach().clone())
+
+        with (
+            wan_scheduled_context(pipe, plan, start=0),
+            unified_attention.temporal_attention(
+                pipe, layers=(1,), start=1, stop=2, mask=mask_mixed, bias=2.0
+            ),
+            pipe.transformer.blocks[1].attn1.register_forward_pre_hook(capture_mask),
+        ):
+            dense_out = self._run_pipe(pipe, steps=3, seed=5)
+        self.assertEqual(len(seen_dense_masks), 2)
+        for m in seen_dense_masks:
+            # Frame 1 row 5 (1*4 + 1) is locked -> strictly 0.0 bias!
+            self.assertEqual(float(m[5].abs().max().item()), 0.0)
+            # Frame 2 row 11 (2*4 + 3) is unlocked -> receives 2.0 bias toward key 0!
+            self.assertAlmostEqual(float(m[11, 0].item()), 2.0, places=5)
+        torch.testing.assert_close(
+            dense_out[:, :, :2], source[:, :, :2], atol=0.0, rtol=0.0
+        )
+
+        # Chunked path matches dense path with locked rows filtered out
+        with (
+            patch.object(wan_mod, "_WAN_DENSE_BIAS_LIMIT", 4),
+            wan_scheduled_context(pipe, plan, start=0),
+            unified_attention.temporal_attention(
+                pipe, layers=(1,), start=1, stop=2, mask=mask_mixed, bias=2.0
+            ),
+        ):
+            chunked_out = self._run_pipe(pipe, steps=3, seed=5)
+        torch.testing.assert_close(dense_out, chunked_out, atol=1e-5, rtol=1e-5)
+
+        # Selecting ONLY locked queries fails closed on both dense and chunked paths!
+        mask_only_locked = torch.zeros(3, 2, 2, dtype=torch.bool)
+        mask_only_locked[0, 0, 0] = True
+        mask_only_locked[1, 0, 1] = True  # only locked frame 1!
+        for limit in (4096, 4):
+            with (
+                self.subTest(dense_limit=limit),
+                patch.object(wan_mod, "_WAN_DENSE_BIAS_LIMIT", limit),
+                self.assertRaisesRegex(ValueError, "only locked Wan patches"),
+                wan_scheduled_context(pipe, plan, start=0),
+                unified_attention.temporal_attention(
+                    pipe, layers=(1,), start=1, stop=2, mask=mask_only_locked, bias=2.0
+                ),
+            ):
+                self._run_pipe(pipe, steps=3, seed=5)
+
+    def test_p1_7_encode_wan_require_grad_inside_inference_mode(self) -> None:
+        vae = _tiny_wan22_vae(z_dim=48)
+        before_sha = _weights_digest(vae)
+        leaf_rgb = torch.rand(1, 3, 5, 32, 32, dtype=torch.float32, requires_grad=True)
+
+        with torch.inference_mode():
+            z = encode_wan(vae, leaf_rgb, require_grad=True)
+            self.assertTrue(z.requires_grad)
+
+        (grad,) = torch.autograd.grad(z.square().mean(), leaf_rgb)
+        self.assertEqual(grad.shape, leaf_rgb.shape)
+        self.assertTrue(torch.isfinite(grad).all())
+        self.assertGreater(float(grad.abs().max().item()), 0.0)
+        for param in vae.parameters():
+            self.assertFalse(param.requires_grad)
+            self.assertIsNone(param.grad)
+        self.assertEqual(_weights_digest(vae), before_sha)
+
+    def test_p1_8_sequential_cfg_b2_and_ambiguous_batched_b2_fail_closed(self) -> None:
+        pipe = _make_wan22_pipe(in_channels=4, expand_timesteps=True)
+        prompt = "a red lantern glows over calm water"
+        neg = "blurry dark"
+        mask = torch.zeros(3, 2, 2, dtype=torch.bool)
+        mask[1, 0, 1] = True
+
+        # 1) Sequential CFG with num_videos_per_prompt=2 (B=2 under cache_context("cond"/"uncond"))
+        def run_seq_b2():
+            pipe._guidance_scale = 5.0
+            pos_emb, neg_emb = pipe.encode_prompt(
+                prompt=prompt,
+                negative_prompt=neg,
+                do_classifier_free_guidance=True,
+                num_videos_per_prompt=2,
+                max_sequence_length=16,
+                device=torch.device("cpu"),
+            )
+            pipe.scheduler.set_timesteps(2)
+            latents = torch.randn(
+                2, 4, 3, 4, 4, generator=torch.Generator().manual_seed(29)
+            )
+            cond_outs, uncond_outs = [], []
+            for t in pipe.scheduler.timesteps:
+                t2d = torch.full((2, 12), float(t.item()))
+                with pipe.transformer.cache_context("cond"):
+                    c = pipe.transformer(
+                        hidden_states=latents,
+                        timestep=t2d,
+                        encoder_hidden_states=pos_emb,
+                        return_dict=False,
+                    )[0]
+                with pipe.transformer.cache_context("uncond"):
+                    u = pipe.transformer(
+                        hidden_states=latents,
+                        timestep=t2d,
+                        encoder_hidden_states=neg_emb,
+                        return_dict=False,
+                    )[0]
+                cond_outs.append(c.detach().clone())
+                uncond_outs.append(u.detach().clone())
+                latents = pipe.scheduler.step(
+                    u + 5.0 * (c - u), t, latents, return_dict=False
+                )[0]
+            return cond_outs, uncond_outs
+
+        base_c, base_u = run_seq_b2()
+        with unified_attention.text_attention(
+            pipe,
+            prompt=prompt,
+            phrase="red lantern",
+            layers=(1,),
+            start=1,
+            stop=2,
+            mask=mask,
+            bias=2.0,
+        ):
+            steered_c, steered_u = run_seq_b2()
+        # Both batch items in "uncond" pass MUST remain bit-exact; BOTH in "cond" steered!
+        self.assertTrue(torch.equal(base_u[1], steered_u[1]))
+        self.assertFalse(torch.equal(base_c[1][0], steered_c[1][0]))
+        self.assertFalse(torch.equal(base_c[1][1], steered_c[1][1]))
+
+        # 2) Ambiguous batched B=2 without cache_context (identical embeddings) -> fails closed!
+        with (
+            self.assertRaisesRegex(ValueError, "ambiguous batched Wan CFG"),
+            unified_attention.text_attention(
+                pipe,
+                prompt=prompt,
+                phrase="red lantern",
+                layers=(1,),
+                start=1,
+                stop=2,
+                mask=mask,
+                bias=2.0,
+            ),
+        ):
+            pipe._guidance_scale = 5.0
+            pos_emb, _ = pipe.encode_prompt(
+                prompt=prompt,
+                negative_prompt=prompt,
+                do_classifier_free_guidance=True,
+                max_sequence_length=16,
+                device=torch.device("cpu"),
+            )
+            pipe.scheduler.set_timesteps(2)
+            lat = torch.randn(2, 4, 3, 4, 4)
+            pipe.scheduler.step(
+                torch.zeros(1, 4, 3, 4, 4),
+                pipe.scheduler.timesteps[0],
+                lat[:1],
+                return_dict=False,
+            )
+            t2d_1 = torch.full((2, 12), float(pipe.scheduler.timesteps[1].item()))
+            pipe.transformer(
+                hidden_states=lat,
+                timestep=t2d_1,
+                encoder_hidden_states=torch.cat([pos_emb, pos_emb], dim=0),
+                return_dict=False,
+            )
+
+    def test_p1_9_scheduled_context_early_stop_fails_closed_and_cleans_up(self) -> None:
+        pipe = _make_wan22_pipe(in_channels=4, expand_timesteps=True)
+        source = torch.randn(1, 4, 3, 4, 4)
+        schedule = torch.zeros(3, 4, 4, dtype=torch.float32)
+        schedule[2] = 1.0
+        plan = WanSchedulePlan(source=source, schedule=schedule, seed=3)
+
+        with (
+            self.assertRaisesRegex(ValueError, "final denoising step"),
+            wan_scheduled_context(pipe, plan, start=0, stop=2),
+        ):
+            self._run_pipe(pipe, steps=4, seed=3)
+        self.assertFalse(hasattr(pipe, "_lsp_clean_rows"))
+        self.assertFalse(hasattr(pipe, "_lsp_expected_times"))
+        self.assertFalse(hasattr(pipe, "_lsp_wan_schedule_active"))
+
+    def test_p2_fused_projections_attn2_mask_rejection_and_step_loop_cleanup(
+        self,
+    ) -> None:
+        # 1) fused_projections=True works across temporal, trajectory, and text attention
+        pipe = _make_wan22_pipe(in_channels=4, expand_timesteps=True)
+        pipe.transformer.fuse_qkv_projections()
+        self.assertTrue(pipe.transformer.blocks[1].attn1.fused_projections)
+        self.assertTrue(pipe.transformer.blocks[1].attn2.fused_projections)
+        mask = torch.zeros(3, 2, 2, dtype=torch.bool)
+        mask[0, 0, 0] = mask[1, 1, 1] = True
+        with (
+            unified_attention.trajectory_attention(
+                pipe,
+                layers=(1,),
+                start=1,
+                stop=2,
+                keys=[(0, 0, 0)],
+                path=[(0.1, 0.1), (0.9, 0.9)],
+                sigma_patch=1.0,
+                strength=1.5,
+            ),
+            unified_attention.text_attention(
+                pipe,
+                prompt="a red lantern glows over calm water",
+                phrase="red lantern",
+                layers=(1,),
+                start=1,
+                stop=2,
+                mask=mask,
+                bias=1.5,
+            ),
+        ):
+            out = self._run_pipe(pipe, steps=2)
+        self.assertTrue(torch.isfinite(out).all())
+
+        # 2) Chunked WanSteerAttnProcessor avoids full-sequence to_q on unfused attn2
+        pipe_unfused = _make_wan22_pipe(in_channels=4, expand_timesteps=True)
+        q_shapes: list[tuple[int, ...]] = []
+        attn2 = pipe_unfused.transformer.blocks[1].attn2
+
+        def record_q(mod, args):
+            q_shapes.append(tuple(args[0].shape))
+
+        single_row_mask = torch.zeros(3, 2, 2, dtype=torch.bool)
+        single_row_mask[1, 0, 1] = True  # only 1 active query out of 12!
+        with (
+            attn2.to_q.register_forward_pre_hook(record_q),
+            unified_attention.text_attention(
+                pipe_unfused,
+                prompt="a red lantern glows over calm water",
+                phrase="red lantern",
+                layers=(1,),
+                start=1,
+                stop=2,
+                mask=single_row_mask,
+                bias=2.0,
+            ),
+        ):
+            self._run_pipe(pipe_unfused, steps=2)
+        # Step 1 cond pass calls base_out (12) + single chunk (1), NOT an extra discarded 12!
+        # Across 2 steps * 2 CFG passes: 4 base calls of len 12 + 1 chunked call of len 1 = 5 total
+        self.assertEqual(q_shapes.count((1, 12, 16)), 4)
+        self.assertEqual(q_shapes.count((1, 1, 16)), 1)
+
+        # 3) attention_mask is not None rejected in attn2 steer paths
+        def inject_bad_mask(attn, args):
+            x, enc, _, rot = args
+            return x, enc, x.new_zeros((1, 1, x.shape[1], enc.shape[1])), rot
+
+        with (
+            self.assertRaisesRegex(ValueError, "unsupported Wan cross-attention call"),
+            attn2.register_forward_pre_hook(inject_bad_mask),
+            unified_attention.text_attention(
+                pipe_unfused,
+                prompt="a red lantern glows over calm water",
+                phrase="red lantern",
+                layers=(1,),
+                start=1,
+                stop=2,
+                mask=single_row_mask,
+                bias=2.0,
+            ),
+        ):
+            self._run_pipe(pipe_unfused, steps=2)
+
+        # 4) _wan_step_loop clears pipe._current_timestep on exception
+        def boom(*args):
+            raise RuntimeError("step boom")
+
+        pos_emb, neg_emb = pipe_unfused.encode_prompt(
+            prompt="a red lantern glows over calm water",
+            negative_prompt="blurry dark",
+            do_classifier_free_guidance=True,
+            max_sequence_length=16,
+            device=torch.device("cpu"),
+        )
+        with self.assertRaisesRegex(RuntimeError, "step boom"):
+            wan_mod._wan_step_loop(
+                pipe_unfused,
+                latents=torch.randn(1, 4, 3, 4, 4),
+                prompt_embeds=pos_emb,
+                negative_prompt_embeds=neg_emb,
+                start_step=0,
+                stop_step=2,
+                num_inference_steps=2,
+                guidance_scale=5.0,
+                expand_timesteps=True,
+                callback_on_step_end=boom,
+            )
+        self.assertIsNone(pipe_unfused._current_timestep)
 
 
 if __name__ == "__main__":

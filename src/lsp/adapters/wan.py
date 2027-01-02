@@ -44,16 +44,15 @@ from diffusers.models.transformers.transformer_wan import (
     WanAttention,
     WanAttnProcessor,
     _get_added_kv_projections,
-    _get_qkv_projections,
 )
 from diffusers.pipelines.wan.pipeline_wan import prompt_clean
 from safetensors.torch import load as load_safetensors
 from safetensors.torch import save as save_safetensors
 
+from ..attention import AttentionEvent
 from ..audio import read_regular_bytes, write_private_exclusive
-from ..contracts import Contract, Model, TextCue
+from ..contracts import MODELS, Contract, Model, TextCue
 from ..h3_attention import (
-    AttentionEvent,
     _extract_raw_path,
     _is_real_number,
     _max_group_bias,
@@ -93,7 +92,7 @@ WAN22_LICENSE = "Apache-2.0"
 _WAN_MAX_PATCH_TOKENS = 31 * 22 * 40
 _WAN_DENSE_BIAS_LIMIT = 4096
 _WAN_QUERY_CHUNK_SIZE = 64
-_WAN_MAX_HISTORY = 31
+_WAN_MAX_HISTORY = 30
 
 WAN22_TI2V_CODEC = CodecSpec(
     name=WAN22_KEY,
@@ -473,6 +472,10 @@ def _extract_timestep_scalar(timestep: Any) -> float:
     raise TypeError(f"unsupported Wan timestep type {type(timestep).__name__}")
 
 
+def _is_pinned_wan_model(model: object) -> bool:
+    return is_wan22(model) or model == MODELS["wan"]
+
+
 def _validate_wan_pipe_core(pipe: Any) -> tuple[WanTransformer3DModel, Any]:
     model = getattr(pipe, "transformer", None)
     scheduler = getattr(pipe, "scheduler", None)
@@ -486,6 +489,17 @@ def _validate_wan_pipe_core(pipe: Any) -> tuple[WanTransformer3DModel, Any]:
         raise ValueError("expected a single Wan transformer with flow UniPC scheduler")
     if getattr(scheduler.config, "prediction_type", None) != "flow_prediction":
         raise ValueError("Wan requires UniPCMultistepScheduler with flow_prediction")
+    tagged = getattr(pipe, "_lsp_model", None)
+    if tagged is not None:
+        if not _is_pinned_wan_model(tagged):
+            raise ValueError("pipeline _lsp_model is not a pinned Wan model")
+        codec = WAN22_TI2V_CODEC if is_wan22(tagged) else get_codec(tagged)
+        in_ch = getattr(model.config, "in_channels", None)
+        if in_ch != codec.latent_channels:
+            raise ValueError(
+                f"Wan transformer in_channels={in_ch} does not match tagged model "
+                f"codec latent_channels={codec.latent_channels}"
+            )
     return model, scheduler
 
 
@@ -764,7 +778,6 @@ def wan_scheduled_context(
     locked_cells: torch.Tensor | None = None
     locked_patches: torch.Tensor | None = None
     align_mask_5d: torch.Tensor | None = None
-    prev_grid: torch.Tensor | None = None
     primed_initial: torch.Tensor | None = None
     active_step: int | None = None
     step_use_expand = False
@@ -774,7 +787,7 @@ def wan_scheduled_context(
     def prepare(module, args, kwargs):
         nonlocal noise, src, cell_g_5d, patch_g_flat
         nonlocal locked_cells, locked_patches, align_mask_5d
-        nonlocal prev_grid, primed_initial, active_step
+        nonlocal primed_initial, active_step
         nonlocal step_use_expand, last_timestep_shape, initialized
 
         has_kw_x = "hidden_states" in kwargs
@@ -789,13 +802,24 @@ def wan_scheduled_context(
             )
 
         i = scheduler.step_index or 0
-        if scheduler.sigmas is None or i >= len(scheduler.sigmas) - 1:
+        if (
+            scheduler.timesteps is None
+            or scheduler.sigmas is None
+            or i >= len(scheduler.sigmas) - 1
+        ):
             raise ValueError("scheduler sigmas not initialized for Wan scheduled step")
+        total_steps = len(scheduler.timesteps)
+        if stop is not None and stop != total_steps:
+            raise ValueError(
+                "Wan scheduled context window must end at the final denoising step"
+            )
+        if start >= total_steps:
+            raise ValueError("Wan scheduled context start exceeds scheduler timesteps")
 
         if i == 0 and noise is None:
-            noise = x[0:1].detach().clone()
+            noise = x[0:1].detach().to(dtype=torch.float32).clone()
 
-        if i < start or (stop is not None and i >= stop):
+        if i < start:
             active_step = None
             if hasattr(pipe, "_lsp_expected_times"):
                 delattr(pipe, "_lsp_expected_times")
@@ -809,10 +833,13 @@ def wan_scheduled_context(
                 noise = torch.randn(
                     shape,
                     device=x.device,
-                    dtype=x.dtype,
+                    dtype=torch.float32,
                     generator=torch.Generator(device=x.device).manual_seed(plan.seed),
                 )
-            src = checked(x[0:1], plan.source.to(device=x.device, dtype=x.dtype))
+            src = checked(
+                x[0:1].float(),
+                plan.source.to(device=x.device, dtype=torch.float32),
+            )
             cell_g_5d = plan.cell_schedule.to(device=x.device, dtype=torch.float32)[
                 None, None
             ]
@@ -824,21 +851,15 @@ def wan_scheduled_context(
             if plan._align_mask_3d is not None:
                 align_mask_5d = plan._align_mask_3d.to(device=x.device)[None, None]
             pipe._lsp_clean_rows = locked_patches
-            mixed = torch.lerp(src.float(), noise.float(), cell_g_5d * sigma).to(
-                x.dtype
-            )
+            mixed = torch.lerp(src, noise, cell_g_5d * sigma)
             anchor_init = (
-                src
-                if use_expand or sigma == 0.0
-                else torch.lerp(src.float(), noise.float(), sigma).to(x.dtype)
+                src if use_expand or sigma == 0.0 else torch.lerp(src, noise, sigma)
             )
-            primed_initial = checked(
-                x[0:1], torch.where(locked_cells, anchor_init, mixed)
-            )
+            primed_initial = checked(src, torch.where(locked_cells, anchor_init, mixed))
             target_info.update(
                 step=i,
                 sigma=sigma,
-                delta=float((primed_initial.float() - x[0:1].float()).abs().mean()),
+                delta=float((primed_initial - x[0:1].float()).abs().mean()),
                 locked_patches=int(locked_patches.sum()),
                 partial_patches=int(((patch_g_flat > 0) & (patch_g_flat < 1)).sum()),
                 active_patches=int((patch_g_flat == 1).sum()),
@@ -853,10 +874,9 @@ def wan_scheduled_context(
         # Ensure BOTH cond and uncond CFG passes at step == start receive the primed input.
         x_out = x
         if i == start:
-            x_out = primed_initial.expand_as(x).to(device=x.device, dtype=x.dtype)
+            x_out = primed_initial.to(device=x.device, dtype=x.dtype).expand_as(x)
 
         if active_step != i:
-            prev_grid = x_out[0:1].detach().clone()
             active_step = i
             step_use_expand = use_expand
 
@@ -905,7 +925,7 @@ def wan_scheduled_context(
             sample_in = primed_initial.to(device=sample.device, dtype=sample.dtype)
             prev_f = sample_in.float()
         else:
-            prev_f = prev_grid.to(device=sample.device, dtype=torch.float32)
+            prev_f = sample.float()
 
         result = orig_step(model_output, timestep, sample_in, *args, **kwargs)
         if scheduler.step_index != step_now + 1:
@@ -917,47 +937,44 @@ def wan_scheduled_context(
 
         next_sigma = float(scheduler.sigmas[step_now + 1].item())
         cur_sigma = float(scheduler.sigmas[step_now].item())
-        src_dev = src.to(device=z_model_next.device, dtype=z_model_next.dtype)
-        noise_dev = noise.to(device=z_model_next.device, dtype=z_model_next.dtype)
+        src_f = src.to(device=z_model_next.device, dtype=torch.float32)
+        noise_f = noise.to(device=z_model_next.device, dtype=torch.float32)
         g_dev = cell_g_5d.to(device=z_model_next.device, dtype=torch.float32)
         locked_dev = locked_cells.to(device=z_model_next.device)
 
         model_f = z_model_next.float()
-        z_next = (prev_f + g_dev * (model_f - prev_f)).to(z_model_next.dtype)
-        anchor_val = (
-            src_dev
+        z_next_f = prev_f + g_dev * (model_f - prev_f)
+        anchor_val_f = (
+            src_f
             if step_use_expand or next_sigma == 0.0
-            else torch.lerp(src_dev.float(), noise_dev.float(), next_sigma).to(
-                z_model_next.dtype
-            )
+            else torch.lerp(src_f, noise_f, next_sigma)
         )
 
         if plan.align_drift:
             if next_sigma == 0.0:
-                draft_ref = src_dev
+                draft_ref_f = src_f
             else:
-                draft_mix = torch.lerp(
-                    src_dev.float(), noise_dev.float(), g_dev * next_sigma
-                ).to(z_model_next.dtype)
-                draft_ref = torch.where(locked_dev, anchor_val, draft_mix)
-            probe = torch.where(locked_dev, z_model_next, z_next)
+                draft_mix_f = torch.lerp(src_f, noise_f, g_dev * next_sigma)
+                draft_ref_f = torch.where(locked_dev, anchor_val_f, draft_mix_f)
+            probe_f = torch.where(locked_dev, model_f, z_next_f)
             mask = (
                 align_mask_5d.to(device=z_model_next.device)
                 if align_mask_5d is not None
                 else (locked_dev if locked_dev.any() else None)
             )
             if mask is not None:
-                z_next = _align_affine_from_probe(
-                    z_next,
-                    probe,
-                    draft_ref,
+                z_next_f = _align_affine_from_probe(
+                    z_next_f,
+                    probe_f,
+                    draft_ref_f,
                     mask=mask,
                     mode=plan.align_mode,
                     strength=plan.align_strength,
                     per_frame=plan.align_per_frame,
                 )
 
-        z_next = torch.where(locked_dev, anchor_val, z_next)
+        z_next_f = torch.where(locked_dev, anchor_val_f, z_next_f)
+        z_next = z_next_f.to(dtype=z_model_next.dtype)
         checked(z_model_next, z_next)
 
         step_delta = float((z_next.float() - model_f).abs().mean())
@@ -966,7 +983,7 @@ def wan_scheduled_context(
 
         locked_diff = (
             float(
-                (z_next.float() - anchor_val.float())
+                (z_next.float() - anchor_val_f)
                 .abs()
                 .masked_select(locked_dev)
                 .max()
@@ -1100,21 +1117,24 @@ def encode_wan(
         getattr(vae, "encode", None)
     ):
         raise TypeError("expected an AutoencoderKLWan module")
-    ensure_vae_onloaded(vae, backward=require_grad)
+    want_grad = bool(
+        require_grad or (isinstance(frames, torch.Tensor) and frames.requires_grad)
+    )
+    ensure_vae_onloaded(vae, backward=want_grad)
     vae.eval().requires_grad_(False)
     vae_device, vae_dtype = _vae_device_and_dtype(vae)
 
+    stacked: torch.Tensor | None = None
     if isinstance(frames, torch.Tensor):
         if frames.ndim != 5 or frames.shape[1] != 3:
             raise ValueError(
                 f"expected 5D (B, 3, T, H, W) tensor, got shape {tuple(frames.shape)}"
             )
         if frames.dtype == torch.uint8:
-            pixels = frames.to(device=vae_device, dtype=vae_dtype) / 127.5 - 1.0
+            pass
         elif frames.is_floating_point():
             if not torch.isfinite(frames).all():
                 raise ValueError("non-finite RGB input tensor")
-            pixels = frames.to(device=vae_device, dtype=vae_dtype) * 2.0 - 1.0
         else:
             raise ValueError("frames tensor must be uint8 or floating-point RGB")
     else:
@@ -1129,12 +1149,17 @@ def encode_wan(
         stacked = torch.stack(
             [pil_to_tensor(f.convert("RGB")) for f in frame_list], dim=1
         ).unsqueeze(0)
-        pixels = stacked.to(device=vae_device, dtype=vae_dtype) / 127.5 - 1.0
 
-    want_grad = require_grad or pixels.requires_grad
     outer_ctx = torch.inference_mode(False) if want_grad else torch.no_grad()
     grad_ctx = torch.enable_grad() if want_grad else torch.no_grad()
     with outer_ctx, grad_ctx:
+        if isinstance(frames, torch.Tensor):
+            if frames.dtype == torch.uint8:
+                pixels = frames.to(device=vae_device, dtype=vae_dtype) / 127.5 - 1.0
+            else:
+                pixels = frames.to(device=vae_device, dtype=vae_dtype) * 2.0 - 1.0
+        else:
+            pixels = stacked.to(device=vae_device, dtype=vae_dtype) / 127.5 - 1.0
         posterior = vae.encode(pixels).latent_dist
         z = posterior.mode()
         mean, std, _ = _wan_vae_stats(vae, z.device, z.dtype)
@@ -1285,51 +1310,53 @@ def _wan_step_loop(
     seq_len = latents.shape[2] * (latents.shape[3] // 2) * (latents.shape[4] // 2)
     mask = torch.ones((1, seq_len), dtype=torch.float32, device=device)
 
-    for i in range(start_step, stop_step):
-        t = timesteps[i]
-        pipe._current_timestep = t
-        latent_model_input = latents.to(transformer_dtype)
-        if expand_timesteps:
-            timestep = (mask * t).expand(latents.shape[0], -1)
-        else:
-            timestep = t.expand(latents.shape[0])
-        ctx_kwargs = {
-            "step_index": i,
-            "timestep": t,
-            "sigma": float(scheduler.sigmas[i].item()),
-            "num_inference_steps": num_inference_steps,
-        }
-        with transformer.cache_context("cond", **ctx_kwargs):
-            noise_pred = transformer(
-                hidden_states=latent_model_input,
-                timestep=timestep,
-                encoder_hidden_states=prompt_embeds.to(
-                    device=device, dtype=transformer_dtype
-                ),
-                return_dict=False,
-            )[0]
-        if do_cfg:
-            with transformer.cache_context("uncond", **ctx_kwargs):
-                noise_uncond = transformer(
+    try:
+        for i in range(start_step, stop_step):
+            t = timesteps[i]
+            pipe._current_timestep = t
+            latent_model_input = latents.to(transformer_dtype)
+            if expand_timesteps:
+                timestep = (mask * t).expand(latents.shape[0], -1)
+            else:
+                timestep = t.expand(latents.shape[0])
+            ctx_kwargs = {
+                "step_index": i,
+                "timestep": t,
+                "sigma": float(scheduler.sigmas[i].item()),
+                "num_inference_steps": num_inference_steps,
+            }
+            with transformer.cache_context("cond", **ctx_kwargs):
+                noise_pred = transformer(
                     hidden_states=latent_model_input,
                     timestep=timestep,
-                    encoder_hidden_states=negative_prompt_embeds.to(
+                    encoder_hidden_states=prompt_embeds.to(
                         device=device, dtype=transformer_dtype
                     ),
                     return_dict=False,
                 )[0]
-            noise_pred = noise_uncond + guidance_scale * (noise_pred - noise_uncond)
+            if do_cfg:
+                with transformer.cache_context("uncond", **ctx_kwargs):
+                    noise_uncond = transformer(
+                        hidden_states=latent_model_input,
+                        timestep=timestep,
+                        encoder_hidden_states=negative_prompt_embeds.to(
+                            device=device, dtype=transformer_dtype
+                        ),
+                        return_dict=False,
+                    )[0]
+                noise_pred = noise_uncond + guidance_scale * (noise_pred - noise_uncond)
 
-        latents = scheduler.step(noise_pred, t, latents, return_dict=False)[0]
-        if callback_on_step_end is not None:
-            outputs = callback_on_step_end(pipe, i, t, {"latents": latents})
-            if isinstance(outputs, Mapping) and "latents" in outputs:
-                new_latents = outputs["latents"]
-                delta = float((new_latents.float() - latents.float()).abs().mean())
-                latents = new_latents
-                if delta > 0.0:
-                    reset_unipc_state(scheduler)
-    pipe._current_timestep = None
+            latents = scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+            if callback_on_step_end is not None:
+                outputs = callback_on_step_end(pipe, i, t, {"latents": latents})
+                if isinstance(outputs, Mapping) and "latents" in outputs:
+                    new_latents = outputs["latents"]
+                    delta = float((new_latents.float() - latents.float()).abs().mean())
+                    latents = new_latents
+                    if delta > 0.0:
+                        reset_unipc_state(scheduler)
+    finally:
+        pipe._current_timestep = None
     return latents
 
 
@@ -1576,21 +1603,51 @@ def _project_wan_q(attn: WanAttention, hidden_states: torch.Tensor) -> torch.Ten
     return attn.to_q(hidden_states)
 
 
+def _project_wan_kv(
+    attn: WanAttention,
+    hidden_states: torch.Tensor,
+    encoder_hidden_states: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if encoder_hidden_states is None:
+        encoder_hidden_states = hidden_states
+    if attn.fused_projections:
+        if not attn.is_cross_attention:
+            _, key, value = attn.to_qkv(hidden_states).chunk(3, dim=-1)
+            return key, value
+        key, value = attn.to_kv(encoder_hidden_states).chunk(2, dim=-1)
+        return key, value
+    return attn.to_k(encoder_hidden_states), attn.to_v(encoder_hidden_states)
+
+
+def _unwrap_native_wan_processor(processor: Any) -> WanAttnProcessor:
+    root = processor
+    while isinstance(root, WanSteerAttnProcessor):
+        root = root._base
+    if type(root) is not WanAttnProcessor:
+        raise ValueError("expected a native Diffusers WanAttnProcessor")
+    return root
+
+
 class WanSteerAttnProcessor:
     """Diffusers 0.44 ``WanAttnProcessor`` wrapper supporting scoped self/cross steering.
 
-    Delegates directly to the wrapped ``WanAttnProcessor`` on neutral passes (outside
-    ``[start, stop)``, below ``min_sigma``, or on the unconditional CFG pass for
-    ``attn2``) for bit-exact parity with Diffusers 0.44.
+    Delegates directly to the wrapped ``WanAttnProcessor`` (or outer
+    ``WanSteerAttnProcessor`` chain) on neutral passes (outside ``[start, stop)``,
+    below ``min_sigma``, or on the unconditional CFG pass for ``attn2``) for bit-exact
+    parity with Diffusers 0.44.
     """
 
-    def __init__(self, base_processor: WanAttnProcessor, steer_fn=None) -> None:
-        if type(base_processor) is not WanAttnProcessor:
-            raise ValueError("expected a native Diffusers WanAttnProcessor")
+    def __init__(
+        self,
+        base_processor: WanAttnProcessor | WanSteerAttnProcessor,
+        steer_fn=None,
+    ) -> None:
+        root = _unwrap_native_wan_processor(base_processor)
         self._base = base_processor
+        self._root = root
         self._steer_fn = steer_fn
-        self._attention_backend = base_processor._attention_backend
-        self._parallel_config = base_processor._parallel_config
+        self._attention_backend = root._attention_backend
+        self._parallel_config = root._parallel_config
 
     def __call__(
         self,
@@ -1674,12 +1731,15 @@ class WanSteerAttnProcessor:
             rot_work = rotary_emb
 
         encoder_hidden_states_img = None
-        if attn.add_k_proj is not None and enc_work is not None:
+        if (
+            attn.add_k_proj is not None
+            or getattr(attn, "to_added_kv", None) is not None
+        ) and enc_work is not None:
             image_context_length = enc_work.shape[1] - 512
             encoder_hidden_states_img = enc_work[:, :image_context_length]
             enc_work = enc_work[:, image_context_length:]
 
-        _, key, value = _get_qkv_projections(attn, hs_work, enc_work)
+        key, value = _project_wan_kv(attn, hs_work, enc_work)
         key = attn.norm_k(key)
         key = key.unflatten(2, (attn.heads, -1))
         value = value.unflatten(2, (attn.heads, -1))
@@ -1813,12 +1873,11 @@ def _install_wan_processors(attn_modules: Mapping[WanAttention, int], steer_fn):
     try:
         for attn in attn_modules:
             orig = attn.processor
-            if type(orig) is not WanAttnProcessor:
-                raise ValueError("expected native WanAttnProcessor on Wan block")
-            if orig._parallel_config is not None:
+            root = _unwrap_native_wan_processor(orig)
+            if root._parallel_config is not None:
                 raise ValueError("unsupported parallel WanAttnProcessor")
             active_backend = (
-                orig._attention_backend
+                root._attention_backend
                 or _AttentionBackendRegistry.get_active_backend()[0]
             )
             if active_backend != "native":
@@ -1835,7 +1894,7 @@ def _install_wan_processors(attn_modules: Mapping[WanAttention, int], steer_fn):
 
 
 def _claim_wan_attention_slots(
-    hooks: ExitStack, pipe: Any, expected: set[tuple[int, int]]
+    hooks: ExitStack, pipe: Any, expected: set[tuple[str, int, int]]
 ):
     if not hasattr(pipe, "_lsp_attention_events"):
         pipe._lsp_attention_events = []
@@ -1863,7 +1922,15 @@ def _validate_wan_layers_and_steps(
         raise ValueError("select distinct Wan block indices")
     if type(start) is not int or type(stop) is not int or not 0 <= start < stop <= 50:
         raise ValueError("invalid step interval")
-    attn_dtype = model.blocks[layers_t[0]].attn1.to_q.weight.dtype
+    attn1 = model.blocks[layers_t[0]].attn1
+    proj = (
+        attn1.to_qkv
+        if getattr(attn1, "fused_projections", False)
+        and not getattr(attn1, "is_cross_attention", False)
+        and hasattr(attn1, "to_qkv")
+        else attn1.to_q
+    )
+    attn_dtype = proj.weight.dtype
     return model, scheduler, layers_t, attn_dtype, torch.finfo(attn_dtype)
 
 
@@ -2133,6 +2200,11 @@ def _classify_cfg_pass(
     pass_idx: int,
 ) -> tuple[bool, int | None]:
     """Return ``(should_steer, batch_idx)`` strictly gating cross-attention to conditional passes."""
+    if ctx_name == "uncond":
+        return False, None
+    if ctx_name == "cond":
+        return True, None
+
     if enc is not None and enc.ndim == 3 and enc.shape[0] == 2:
         # Batched CFG (B=2): locate the conditional batch element only.
         if cond_prefix is not None:
@@ -2145,12 +2217,11 @@ def _classify_cfg_pass(
                     return True, 0
                 if m1 and not m0:
                     return True, 1
-        return True, 1 if ctx_name == "uncond_first" else 0
-
-    if ctx_name == "uncond":
-        return False, None
-    if ctx_name == "cond":
-        return True, None
+        if ctx_name == "uncond_first":
+            return True, 1
+        raise ValueError(
+            "ambiguous batched Wan CFG pass: cannot distinguish conditional from unconditional embeddings"
+        )
 
     if enc is not None and cond_prefix is not None and enc.shape[0] == 1:
         p_len = cond_prefix.shape[0]
@@ -2200,7 +2271,16 @@ class WanAttentionAdapter:
         if getattr(pipe, "transformer_2", None) is not None:
             return False
         scheduler = getattr(pipe, "scheduler", None)
-        return scheduler is None or type(scheduler) is UniPCMultistepScheduler
+        if scheduler is not None and type(scheduler) is not UniPCMultistepScheduler:
+            return False
+        tagged = getattr(pipe, "_lsp_model", None)
+        if tagged is not None:
+            if not _is_pinned_wan_model(tagged):
+                return False
+            codec = WAN22_TI2V_CODEC if is_wan22(tagged) else get_codec(tagged)
+            if getattr(model.config, "in_channels", None) != codec.latent_channels:
+                return False
+        return True
 
     def transformer_blocks(self, pipe: Any) -> Sequence[torch.nn.Module]:
         model = getattr(pipe, "transformer", None)
@@ -2245,8 +2325,8 @@ class WanAttentionAdapter:
         history: int = 1,
     ):
         """Boost masked later queries toward masked reference keys in ``blocks[i].attn1``."""
-        model, scheduler, layers_t, attn_dtype, limits = _validate_wan_layers_and_steps(
-            pipe, layers, start, stop
+        model, scheduler, layers_t, _attn_dtype, limits = (
+            _validate_wan_layers_and_steps(pipe, layers, start, stop)
         )
         if type(bias) not in (float, int) or not limits.tiny <= bias <= limits.max:
             raise ValueError(
@@ -2263,8 +2343,14 @@ class WanAttentionAdapter:
                 f"expected a boolean THW mask with reference and target tokens, "
                 f"up to {_WAN_MAX_PATCH_TOKENS} tokens"
             )
-        if type(history) is not int or not 1 <= history < mask.shape[0]:
-            raise ValueError("history must select at least 1 frame and leave a target")
+        if (
+            type(history) is not int
+            or not 1 <= history <= _WAN_MAX_HISTORY
+            or history >= mask.shape[0]
+        ):
+            raise ValueError(
+                f"history must be an integer between 1 and {_WAN_MAX_HISTORY} and leave a target"
+            )
         if not mask[:history].any() or not mask[history:].any():
             raise ValueError(
                 "expected a boolean THW mask with reference and target tokens"
@@ -2284,14 +2370,19 @@ class WanAttentionAdapter:
             if type(attn) is not WanAttention or attn.is_cross_attention:
                 raise ValueError("expected Wan self-attention")
 
-        expected = {(i, layer) for i in range(start, stop) for layer in layers_t}
+        expected_pairs = {(i, layer) for i in range(start, stop) for layer in layers_t}
+        expected_slots = {("attn1", i, layer) for i, layer in expected_pairs}
+        local_events: list[tuple[int, int]] = []
         scores = None
+        scores_locked = None
         step = None
         active_rows_dev = None
+        rows_locked = None
         key_indices_dev = None
 
         def prepare(module, args, kwargs):
-            nonlocal step, scores, active_rows_dev, key_indices_dev
+            nonlocal step, scores, scores_locked, active_rows_dev, rows_locked
+            nonlocal key_indices_dev
             x = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
             t = kwargs["timestep"] if "timestep" in kwargs else args[1]
             if (
@@ -2303,16 +2394,41 @@ class WanAttentionAdapter:
             step = scheduler.step_index or 0
             _validate_wan_timestep(pipe, scheduler, step, stop, t, x.shape[0], seq_len)
             if start <= step < stop:
+                locked = getattr(pipe, "_lsp_clean_rows", None)
                 if use_dense:
-                    if scores is None or scores.device != x.device:
-                        q = queries_mask.to(device=x.device, dtype=attn_dtype).reshape(
-                            -1, 1
-                        )
+                    if (
+                        scores is None
+                        or scores.device != x.device
+                        or scores.dtype != x.dtype
+                        or scores_locked is not locked
+                    ):
+                        eff_q = queries_mask.to(x.device).reshape(-1)
+                        if locked is not None:
+                            eff_q = eff_q & ~locked.to(x.device)
+                            if not eff_q.any():
+                                raise ValueError(
+                                    "attention selects only locked Wan patches"
+                                )
+                        q = eff_q.to(dtype=x.dtype).reshape(-1, 1)
                         scores = (q * bias) * keys_mask.to(x.device).reshape(1, -1)
+                        scores_locked = locked
                 else:
-                    if active_rows_dev is None or active_rows_dev.device != x.device:
-                        active_rows_dev = query_indices_cpu.to(x.device)
+                    if (
+                        active_rows_dev is None
+                        or active_rows_dev.device != x.device
+                        or rows_locked is not locked
+                    ):
+                        sel_idx = query_indices_cpu.to(x.device)
+                        if locked is not None:
+                            keep = ~locked.to(x.device)[sel_idx]
+                            if not keep.any():
+                                raise ValueError(
+                                    "attention selects only locked Wan patches"
+                                )
+                            sel_idx = sel_idx[keep]
+                        active_rows_dev = sel_idx
                         key_indices_dev = key_indices_cpu.to(x.device)
+                        rows_locked = locked
 
         def inject_dense_mask(attn, args):
             if step is None or not start <= step < stop:
@@ -2324,8 +2440,11 @@ class WanAttentionAdapter:
                 or x.shape[:2] != (1, seq_len)
             ):
                 raise ValueError("unsupported Wan self-attention call")
-            events.append((step, selected[attn]))
-            return x, None, scores, rotary
+            slot = (step, selected[attn])
+            events.append(slot)
+            local_events.append(slot)
+            mask_out = scores if scores.dtype == x.dtype else scores.to(dtype=x.dtype)
+            return x, None, mask_out, rotary
 
         def steer_chunked(
             attn, hidden_states, encoder_hidden_states, attention_mask, rotary_emb
@@ -2338,7 +2457,9 @@ class WanAttentionAdapter:
                 or hidden_states.shape[:2] != (1, seq_len)
             ):
                 raise ValueError("unsupported Wan self-attention call")
-            events.append((step, selected[attn]))
+            slot = (step, selected[attn])
+            events.append(slot)
+            local_events.append(slot)
             bias_val = float(bias)
 
             def _build(offset, end, k_len, device, dtype):
@@ -2353,8 +2474,7 @@ class WanAttentionAdapter:
             }
 
         with ExitStack() as hooks:
-            events, _ = _claim_wan_attention_slots(hooks, pipe, expected)
-            offset = len(events)
+            events, _ = _claim_wan_attention_slots(hooks, pipe, expected_slots)
             hooks.enter_context(
                 _install_wan_processors(
                     selected, steer_fn=None if use_dense else steer_chunked
@@ -2369,13 +2489,12 @@ class WanAttentionAdapter:
                         attn.register_forward_pre_hook(inject_dense_mask)
                     )
             yield events
-        local_events = [e for e in events[offset:] if e in expected]
         passes = (
             2
             if local_events and getattr(pipe, "do_classifier_free_guidance", False)
             else 1
         )
-        if Counter(local_events) != {slot: passes for slot in expected}:
+        if Counter(local_events) != {slot: passes for slot in expected_pairs}:
             raise RuntimeError("missing or repeated Wan attention calls")
 
     @contextmanager
@@ -2488,6 +2607,7 @@ class WanAttentionAdapter:
             if type(attn) is not WanAttention or attn.is_cross_attention:
                 raise ValueError("expected Wan self-attention")
         expected = {(i, layer) for i in range(start, stop) for layer in layers_t}
+        expected_slots = {("attn1", i, layer) for i, layer in expected}
 
         detailed_events: list[AttentionEvent] = []
         step: int | None = None
@@ -2503,7 +2623,7 @@ class WanAttentionAdapter:
 
         with ExitStack() as hooks:
             pipe_events, active_slots = _claim_wan_attention_slots(
-                hooks, pipe, expected
+                hooks, pipe, expected_slots
             )
             ctx_hook = hooks.enter_context(_install_cache_context_observer(model))
 
@@ -2531,15 +2651,18 @@ class WanAttentionAdapter:
                 )
                 p_idx = step_pass_counts.get(step, 0)
                 step_pass_counts[step] = p_idx + 1
-                do_cfg = bool(getattr(pipe, "do_classifier_free_guidance", False))
-                pass_is_cond, pass_batch_idx = _classify_cfg_pass(
-                    ctx_name=ctx_hook.context_name,
-                    enc=enc,
-                    cond_prefix=None,
-                    uncond_prefix=None,
-                    do_cfg=do_cfg,
-                    pass_idx=p_idx,
-                )
+                if cond_only:
+                    do_cfg = bool(getattr(pipe, "do_classifier_free_guidance", False))
+                    pass_is_cond, pass_batch_idx = _classify_cfg_pass(
+                        ctx_name=ctx_hook.context_name,
+                        enc=enc,
+                        cond_prefix=None,
+                        uncond_prefix=None,
+                        do_cfg=do_cfg,
+                        pass_idx=p_idx,
+                    )
+                else:
+                    pass_is_cond, pass_batch_idx = True, None
 
                 if plan is None:
                     plan = _compile_wan_trajectory_plan(
@@ -2602,7 +2725,7 @@ class WanAttentionAdapter:
                 if cond_only and not pass_is_cond:
                     return None
                 if not step_active:
-                    active_slots.discard(slot)
+                    active_slots.discard(("attn1", step, layer_idx))
                     detailed_events.append(
                         AttentionEvent(step, layer_idx, 0, 0.0, current_sigma)
                     )
@@ -2711,6 +2834,7 @@ class WanAttentionAdapter:
             if type(attn) is not WanAttention or not attn.is_cross_attention:
                 raise ValueError("expected Wan cross-attention (attn2)")
         expected = {(i, layer) for i in range(start, stop) for layer in layers_t}
+        expected_slots = {("attn2", i, layer) for i, layer in expected}
 
         seen_slots: set[tuple[int, int]] = set()
         step: int | None = None
@@ -2763,7 +2887,9 @@ class WanAttentionAdapter:
             uncond_prefix = hidden[0, :uncond_len].detach().cpu().clone()
 
         with ExitStack() as hooks:
-            events, active_slots = _claim_wan_attention_slots(hooks, pipe, expected)
+            events, active_slots = _claim_wan_attention_slots(
+                hooks, pipe, expected_slots
+            )
             ctx_hook = hooks.enter_context(_install_cache_context_observer(model))
 
             def prepare(module, args, kwargs):
@@ -2838,7 +2964,11 @@ class WanAttentionAdapter:
                 if not pass_is_cond:
                     # Strictly never alter the unconditional negative-prompt CFG pass.
                     return None
-                if encoder_hidden_states is None or hidden_states.shape[1] != seq_len:
+                if (
+                    encoder_hidden_states is None
+                    or attention_mask is not None
+                    or hidden_states.shape[1] != seq_len
+                ):
                     raise ValueError("unsupported Wan cross-attention call")
                 layer_idx = selected[attn]
                 slot = (step, layer_idx)
@@ -2846,7 +2976,7 @@ class WanAttentionAdapter:
                     raise RuntimeError("missing or repeated Wan text attention calls")
                 seen_slots.add(slot)
                 if not step_active:
-                    active_slots.discard(slot)
+                    active_slots.discard(("attn2", step, layer_idx))
                     return None
                 bias_val = float(bias)
                 p_keys = phrase_keys_dev
@@ -2990,6 +3120,7 @@ class WanAttentionAdapter:
             if type(attn) is not WanAttention or not attn.is_cross_attention:
                 raise ValueError("expected Wan cross-attention (attn2)")
         expected = {(i, layer) for i in range(start, stop) for layer in layers_t}
+        expected_slots = {("attn2", i, layer) for i, layer in expected}
 
         detailed_events: list[AttentionEvent] = []
         seen_slots: set[tuple[int, int]] = set()
@@ -3046,7 +3177,7 @@ class WanAttentionAdapter:
 
         with ExitStack() as hooks:
             pipe_events, active_slots = _claim_wan_attention_slots(
-                hooks, pipe, expected
+                hooks, pipe, expected_slots
             )
             ctx_hook = hooks.enter_context(_install_cache_context_observer(model))
 
@@ -3141,7 +3272,11 @@ class WanAttentionAdapter:
                 if not pass_is_cond:
                     # Strictly never alter the unconditional negative-prompt CFG pass.
                     return None
-                if encoder_hidden_states is None or hidden_states.shape[1] != seq_len:
+                if (
+                    encoder_hidden_states is None
+                    or attention_mask is not None
+                    or hidden_states.shape[1] != seq_len
+                ):
                     raise ValueError("unsupported Wan cross-attention call")
                 layer_idx = selected[attn]
                 slot = (step, layer_idx)
@@ -3149,7 +3284,7 @@ class WanAttentionAdapter:
                     if slot in seen_slots:
                         raise RuntimeError("missing or repeated Wan attention calls")
                     seen_slots.add(slot)
-                    active_slots.discard(slot)
+                    active_slots.discard(("attn2", step, layer_idx))
                     detailed_events.append(
                         AttentionEvent(step, layer_idx, 0, 0.0, current_sigma)
                     )
@@ -3293,16 +3428,33 @@ def load_wan_pipeline(
     target_model = model if model is not None else WAN22_TI2V_MODEL
     if not isinstance(target_model, Model):
         raise TypeError("expected a Model contract")
+    if not _is_pinned_wan_model(target_model):
+        raise ValueError(
+            f"expected pinned Wan 2.2 TI2V-5B or Wan 2.1 T2V-1.3B model, got {target_model.id!r}"
+        )
     if type(offload) is not bool:
         raise TypeError("offload must be a boolean")
+    if is_wan22(target_model) and not is_registered_model(target_model):
+        register_wan_models(include_wan22=True)
 
+    vae = AutoencoderKLWan.from_pretrained(
+        target_model.id,
+        subfolder="vae",
+        revision=target_model.revision,
+        torch_dtype=torch.float32,
+        use_safetensors=True,
+    )
     pipe = WanPipeline.from_pretrained(
         target_model.id,
         revision=target_model.revision,
+        vae=vae,
         torch_dtype=torch.bfloat16,
         use_safetensors=True,
     )
-    if getattr(pipe, "vae", None) is not None:
+    if (
+        getattr(pipe, "vae", None) is not None
+        and getattr(pipe.vae, "dtype", None) != torch.float32
+    ):
         pipe.vae.to(dtype=torch.float32)
 
     components = getattr(pipe, "components", None)
@@ -3357,6 +3509,12 @@ class WanPipelineAdapter:
     ) -> None:
         if not isinstance(model, Model):
             raise TypeError("expected a Model contract")
+        if not _is_pinned_wan_model(model):
+            raise ValueError(
+                f"expected pinned Wan 2.2 TI2V-5B or Wan 2.1 T2V-1.3B model, got {model.id!r}"
+            )
+        if is_wan22(model) and not is_registered_model(model):
+            register_wan_models(include_wan22=True)
         if type(int8_offload) is not bool or int8_offload:
             raise ValueError("INT8 offload is not supported for Wan")
         if audio is not None:
@@ -3424,8 +3582,18 @@ class WanPipelineAdapter:
     def generate(self, request: Any, callback: Any, *, audio_latents: bool = False):
         if audio_latents:
             raise ValueError("Wan does not produce audio latents")
+        req_model = request.capability.model
+        if not _is_pinned_wan_model(req_model) or (
+            is_wan22(req_model) != is_wan22(self.model)
+        ):
+            raise ValueError(
+                f"request model {req_model.id!r} does not match WanPipelineAdapter model {self.model.id!r}"
+            )
+        codec = get_codec(req_model)
+        req_frames = req_model.frames
+        if not codec.is_valid_frames(req_frames):
+            raise ValueError(f"unsupported frame count {req_frames} for {codec.name}")
         pipe = self.load()
-        codec = get_codec(self.model)
         width, height = request.inputs.size
         if (width, height) not in codec.supported_resolutions:
             raise ValueError(
@@ -3461,7 +3629,7 @@ class WanPipelineAdapter:
             "output_type": "pil",
             "height": height,
             "width": width,
-            "num_frames": self.model.frames,
+            "num_frames": req_frames,
             "num_inference_steps": request.capability.steps,
             "guidance_scale": self.guidance_scale,
             "generator": gen,
@@ -3469,11 +3637,25 @@ class WanPipelineAdapter:
             "callback_on_step_end_tensor_inputs": ["latents"],
         }
 
-        if first_frame is not None and not hasattr(pipe, "image_encoder"):
+        if first_frame is not None:
+            if getattr(pipe, "image_encoder", None) is not None:
+                raise ValueError(
+                    "first_frame TI2V conditioning is not supported on pipelines with image_encoder"
+                )
+            if not bool(
+                getattr(getattr(pipe, "config", None), "expand_timesteps", False)
+            ):
+                raise ValueError(
+                    "first_frame TI2V conditioning requires a Wan pipeline with expand_timesteps=True"
+                )
+            if getattr(pipe, "vae", None) is None:
+                raise ValueError(
+                    "first_frame TI2V conditioning requires a loaded Wan VAE"
+                )
             # Native Wan 2.2 TI2V first-frame conditioning via expand_timesteps t_0 = 0.
             resized = first_frame.resize((width, height))
             first_lat = encode_wan(pipe.vae, [resized])
-            t_lat = codec.video_latents(self.model.frames)
+            t_lat = codec.video_latents(req_frames)
             source_grid = first_lat.new_zeros(
                 (1, first_lat.shape[1], t_lat, first_lat.shape[3], first_lat.shape[4])
             )
