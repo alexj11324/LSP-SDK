@@ -4,38 +4,47 @@ import re
 from typing import get_args
 
 from .community import community_only, community_source
-from .contracts import MODELS, Inputs, Program, Request, ShotProgram, is_h3
+from .contracts import Model, Program, Request, ShotProgram, is_h3
+from .specs import get_codec, get_registration
 
 
 def capabilities(model, *, backend="local"):
     """Describe SDK routes, not hardware availability or observed output quality."""
-    if isinstance(model, str):
-        model = MODELS.get(model)
-    h3 = is_h3(model)
-    if (model not in MODELS.values() and not h3) or backend not in ("local", "runpod"):
+    if backend not in ("local", "runpod"):
         raise ValueError("unknown model or backend")
+    try:
+        reg = get_registration(model)
+    except (TypeError, ValueError):
+        raise ValueError("unknown model or backend") from None
+    resolved_model = model if isinstance(model, Model) else reg.model
     local = backend == "local"
-    sizes = get_args(Inputs.model_fields["resolution"].annotation)
-    return {
+    codec = reg.codec
+    has_audio = codec.audio is not None
+    info = {
         "backend": backend,
-        "model": model.model_dump(mode="json"),
-        "resolutions": list(sizes if h3 else sizes[:1]),
+        "model": resolved_model.model_dump(mode="json"),
+        "resolutions": [f"{w}x{h}" for w, h in codec.supported_resolutions],
+        "variable_duration": codec.variable_duration,
         "operations": list(get_args(Program.model_fields["op"].annotation)),
-        "source_operations": list(get_args(ShotProgram.model_fields["op"].annotation))
-        if local and h3
-        else [],
-        "keyframes": ["first_frame", "last_frame"] if h3 else [],
-        "semantic_pictures": h3 and local,
-        "native_reference_images": 9 if h3 and local else 0,
-        "calibrated_views": h3 and local,
-        "resume_workflows": ["t2va-text-only"] if h3 and local else [],
-        "int8_offload": h3 and local,
-        "audio": h3,
-        "audio_hooks": h3 and local,
+        "source_operations": [],
+        "keyframes": [],
+        "semantic_pictures": False,
+        "native_reference_images": 0,
+        "calibrated_views": False,
+        "resume_workflows": [],
+        "int8_offload": False,
+        "audio": has_audio,
+        "audio_hooks": has_audio and local,
         "python_hooks": local,
         "capture": local,
         "max_output_bytes": None if local else 6_000_000,
     }
+    if reg.capabilities_fn is not None:
+        overrides = reg.capabilities_fn(resolved_model, backend=backend)
+        if not isinstance(overrides, dict):
+            raise TypeError("capabilities_fn must return a dict")
+        info.update(overrides)
+    return info
 
 
 def preflight(
@@ -60,14 +69,19 @@ def preflight(
     # Pydantic model_copy(update=...) trusts its caller, including a changed budget.
     request = Request.model_validate(request.model_dump())
     cap = request.capability
+    reg = get_registration(cap.model)
+    codec = reg.codec
     h3 = is_h3(cap.model)
+    has_audio = codec.audio is not None
     if audio is not None:
         if type(audio) is not bool:
             raise TypeError("expected boolean input flags")
-        if not h3:
-            raise ValueError("audio control is only supported on MiniMax H3")
+        if not has_audio:
+            raise ValueError(
+                "audio control is only supported on audio-capable models (e.g. MiniMax H3)"
+            )
     else:
-        audio = h3
+        audio = has_audio
     if not all(
         type(v) is bool
         for v in (
@@ -90,7 +104,9 @@ def preflight(
     if int8_offload and not support["int8_offload"]:
         raise ValueError("INT8 offload requires local MiniMax H3")
     if audio and not support["audio"]:
-        raise ValueError("audio control is only supported on MiniMax H3")
+        raise ValueError(
+            "audio control is only supported on audio-capable models (e.g. MiniMax H3)"
+        )
     if audio_hook and (not audio or not support["audio_hooks"] or shot):
         raise ValueError("audio hooks require local H3 generation with audio enabled")
     timed = [
@@ -128,7 +144,7 @@ def preflight(
             )
         if (cap.attention.require_first_frame or last_frame) and not first_frame:
             raise ValueError("attention requires a first frame for this run")
-    workflow = "image" if cap.model.frames == 1 else "t2v"
+    workflow = "image" if cap.model.frames == 1 else ("t2va" if has_audio else "t2v")
     if h3:
         # Diffusers numbers semantic pictures first, followed by timed keyframes.
         for role, number in re.findall(
@@ -144,27 +160,47 @@ def preflight(
             workflow = "vae"
         else:
             workflow = "fl2va" if timed else "t2va"
+    elif timed:
+        workflow = "fl2va" if has_audio else "fl2v"
+    elif not cap.steps:
+        workflow = "vae"
     effective_int8 = bool(
         (int8_offload or (h3 and backend == "local" and community_only()))
         and workflow != "vae"
     )
     quality_warnings: list[str] = []
-    if h3:
-        if request.inputs.resolution == "384x256":
+    native_res = f"{codec.native_resolution[0]}x{codec.native_resolution[1]}"
+    if request.inputs.size != codec.native_resolution:
+        if h3:
             quality_warnings.append(
-                "H3 resolution '384x256' is a smoke/wiring canvas, not native '1344x768' acceptance resolution"
+                f"H3 resolution '{request.inputs.resolution}' is a smoke/wiring canvas, "
+                f"not native '{native_res}' acceptance resolution"
             )
-        if 0 < cap.steps < 16:
+        else:
+            quality_warnings.append(
+                f"{codec.name} resolution '{request.inputs.resolution}' is not native "
+                f"'{native_res}' acceptance resolution"
+            )
+    if (
+        not reg.distilled
+        and reg.min_acceptance_steps > 0
+        and 0 < cap.steps < reg.min_acceptance_steps
+    ):
+        if h3:
             terminal_sigma = 12.0 / (cap.steps + 11.0)
             quality_warnings.append(
-                f"un-distilled H3 steps={cap.steps} (< 16) produces a large terminal Euler jump "
-                f"(sigma={terminal_sigma:.2f} -> 0.0); use steps >= 16 for visual acceptance"
+                f"un-distilled H3 steps={cap.steps} (< {reg.min_acceptance_steps}) "
+                f"produces a large terminal Euler jump "
+                f"(sigma={terminal_sigma:.2f} -> 0.0); "
+                f"use steps >= {reg.min_acceptance_steps} for visual acceptance"
             )
-    quality_tier = (
-        "smoke"
-        if h3 and (request.inputs.resolution == "384x256" or 0 < cap.steps < 16)
-        else "acceptance"
-    )
+        else:
+            quality_warnings.append(
+                f"un-distilled {codec.name} steps={cap.steps} "
+                f"(< {reg.min_acceptance_steps}); "
+                f"use steps >= {reg.min_acceptance_steps} for visual acceptance"
+            )
+    quality_tier = "smoke" if quality_warnings else "acceptance"
     plan = {
         "backend": backend,
         "workflow": workflow,
@@ -213,12 +249,14 @@ def adapter_plan(
     int8_offload=False,
 ):
     model = getattr(adapter, "model", None)
-    if (
-        model is not None
-        and model != request.capability.model
-        and not (is_h3(model) and is_h3(request.capability.model))
-    ):
-        raise ValueError("adapter mismatch")
+    if model is not None and model != request.capability.model:
+        try:
+            adapter_reg = get_registration(model)
+            req_reg = get_registration(request.capability.model)
+        except (TypeError, ValueError):
+            raise ValueError("adapter mismatch") from None
+        if adapter_reg.key != req_reg.key or not adapter_reg.codec.variable_duration:
+            raise ValueError("adapter mismatch")
     if hook is not None and not callable(hook):
         raise TypeError("hook must be a trusted local callable")
     if audio_hook is not None and not callable(audio_hook):
@@ -241,7 +279,8 @@ def adapter_plan(
             )
     keys = getattr(adapter, "keyframes", {})
     adapter_audio = getattr(adapter, "audio", None)
-    if not is_h3(request.capability.model) and adapter_audio is False:
+    req_codec = get_codec(request.capability.model)
+    if req_codec.audio is None and adapter_audio is False:
         adapter_audio = None
     return preflight(
         request,

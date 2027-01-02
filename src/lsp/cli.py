@@ -3,8 +3,15 @@ import json
 import os
 from pathlib import Path
 
-from .contracts import MODELS, Capability, Request, ShotProgram, h3_model, is_h3
+from .contracts import Capability, Request, ShotProgram, is_h3
 from .runtime import Runtime, _sdk_digest
+from .specs import (
+    get_codec,
+    get_model,
+    get_registration,
+    list_registered_models,
+    model_with_frames,
+)
 from .support import capabilities, preflight
 
 
@@ -15,10 +22,13 @@ def _apply_duration(cap, args, parser):
         return cap
     if frames is not None and seconds is not None:
         parser.error("specify either --frames or --seconds, not both")
-    if not is_h3(cap.model):
-        parser.error("--frames and --seconds require MiniMax H3")
+    codec = get_codec(cap.model)
+    if not codec.variable_duration:
+        parser.error(
+            f"--frames and --seconds require a variable-duration model, not {codec.name}"
+        )
     try:
-        model = h3_model(frames=frames, seconds=seconds)
+        model = model_with_frames(cap.model, frames=frames, seconds=seconds)
         return Capability.model_validate(cap.model_dump() | {"model": model})
     except (TypeError, ValueError) as exc:
         parser.error(str(exc))
@@ -44,7 +54,8 @@ def _runtime(model, args):
         for name in ("first_frame", "last_frame")
         if (path := getattr(args, name))
     }
-    if is_h3(model) and model.frames != MODELS["minimax-h3"].frames:
+    reg = get_registration(model)
+    if reg.codec.variable_duration and model.frames != reg.model.frames:
         options["frames"] = model.frames
     if args.picture:
         options["pictures"] = [read(path) for path in args.picture]
@@ -147,11 +158,12 @@ def _options(sub, name):
 def main():
     parser = argparse.ArgumentParser(prog="lsp")
     commands = parser.add_subparsers(dest="command", required=True)
+    model_names = list_registered_models()
     models = commands.add_parser("models").add_subparsers(dest="action", required=True)
     models.add_parser("list")
-    models.add_parser("inspect").add_argument("name", choices=MODELS)
+    models.add_parser("inspect").add_argument("name", choices=model_names)
     support = models.add_parser("support")
-    support.add_argument("name", choices=MODELS)
+    support.add_argument("name", choices=model_names)
     support.add_argument("--backend", choices=("local", "runpod"), default="local")
     plan = commands.add_parser("plan")
     plan.add_argument("path", type=Path)
@@ -219,9 +231,9 @@ def main():
             print(json.dumps(capabilities(args.name, backend=args.backend), indent=2))
             return
         print(
-            "\n".join(MODELS)
+            "\n".join(list_registered_models())
             if args.action == "list"
-            else MODELS[args.name].model_dump_json(indent=2)
+            else get_model(args.name).model_dump_json(indent=2)
         )
         return
     if cmd == "observe":
@@ -365,6 +377,7 @@ def main():
             parser.error(str(exc))
 
         h3 = is_h3(model)
+        has_audio = get_codec(model).audio is not None
         community = h3 and community_only()
 
         if "weights_source" in report and not _is_weights_source(
@@ -453,11 +466,11 @@ def main():
             if (
                 recorded_audio_source == "silent"
                 and current_audio
-                and h3
+                and has_audio
                 and not isinstance(req.capability.program, ShotProgram)
             ):
                 parser.error("replay requires the audio mode recorded by the run")
-        elif ("audio" in report and not current_audio) or (args.no_audio and h3):
+        elif ("audio" in report and not current_audio) or (args.no_audio and has_audio):
             parser.error("replay requires the audio mode recorded by the run")
     print(
         runtime.execute(req, capture=args.capture, source=args.source).save(args.output)

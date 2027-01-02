@@ -4,7 +4,8 @@ import base64
 import json
 from pathlib import Path
 
-from .contracts import Request, ShotProgram, is_h3
+from .contracts import Request, ShotProgram
+from .specs import get_codec
 from .support import preflight
 
 
@@ -70,8 +71,10 @@ def parse_request(payload, *, with_frames, audio=None):
     req = Request.model_validate_json(raw)
     if isinstance(req.capability.program, ShotProgram):
         raise TypeError("source clips must run locally on the GPU host")
-    if effective_audio is not None and not is_h3(req.capability.model):
-        raise ValueError("audio control is only supported on MiniMax H3")
+    if effective_audio is not None and get_codec(req.capability.model).audio is None:
+        raise ValueError(
+            "audio control is only supported on audio-capable models (e.g. MiniMax H3)"
+        )
     if not with_frames:
         _check_frames(req, {}, audio=effective_audio)
     return req

@@ -182,9 +182,22 @@ def _align_release_to_patches(levels: torch.Tensor) -> torch.Tensor:
     return torch.where(cell_locked, torch.zeros_like(levels), levels)
 
 
-def time_at(index, frames, *, clock: Literal["auto", "uniform", "h3_latent"] = "auto"):
+def time_at(
+    index,
+    frames,
+    *,
+    clock: Literal["auto", "uniform", "h3_latent"] = "auto",
+    codec=None,
+):
     if clock not in ("auto", "uniform", "h3_latent"):
         raise ValueError("clock must be 'auto', 'uniform', or 'h3_latent'")
+    if codec is not None:
+        from .specs import CodecSpec
+
+        if not isinstance(codec, CodecSpec):
+            raise TypeError("codec must be a CodecSpec")
+        if clock == "auto":
+            return codec.time_at(index, frames)
     if clock == "uniform":
         return index / max(frames - 1, 1)
     if clock == "h3_latent":
