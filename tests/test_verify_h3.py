@@ -530,6 +530,142 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         self.assertIsNone(vert_goal.min_span_x)
         vert_goal.require_path(vert_path, frames=24, size=(1344, 768))
 
+    def test_verify_h3_stamps_acceptance_ready_false_when_checks_met_false_at_hd_16_steps(
+        self,
+    ):
+        import json
+
+        from PIL import Image
+
+        from lsp import MODELS
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out_dir = tmp / "out"
+        fake_imgs = [Image.new("RGB", (1344, 768), (120, 120, 120)) for _ in range(124)]
+        h3 = MODELS["minimax-h3"]
+        fake_vae = SimpleNamespace(
+            _lsp_weights_source={"repo": h3.id, "revision": h3.revision}
+        )
+
+        def fake_camera_check(scene, folder, get_runtime, get_vae, *, steps, prompt):
+            render_dir = folder / "render"
+            render_dir.mkdir(parents=True, exist_ok=True)
+            (render_dir / "video.mp4").write_bytes(b"placeholder")
+            return {
+                "checks_met": False,
+                "steps": steps,
+                "integrity": {"passed": True, "event_count": steps},
+                "audio_source": "silent",
+            }
+
+        with (
+            patch.object(
+                verify_h3,
+                "_probe_streams",
+                return_value={"probed": True, "has_audio": False},
+            ),
+            patch.object(
+                verify_h3,
+                "read_clip",
+                return_value=(None, fake_imgs, {"sha256": "a" * 64}),
+            ),
+            patch.object(verify_h3, "Scene", return_value=SimpleNamespace()),
+            patch.object(verify_h3, "_camera_check", side_effect=fake_camera_check),
+            patch.object(
+                verify_h3,
+                "_media_quality_gate",
+                return_value={"passed": True, "reasons": []},
+            ),
+        ):
+            summary = verify_h3.main(
+                [
+                    "--source",
+                    str(HARBOR),
+                    "--box",
+                    "0.1",
+                    "0.1",
+                    "0.2",
+                    "0.2",
+                    "--output",
+                    str(out_dir),
+                    "--only",
+                    "camera",
+                    "--steps",
+                    "16",
+                ],
+                vae=fake_vae,
+            )
+
+        self.assertEqual(summary["camera"], "failed")
+        report = json.loads((out_dir / "camera" / "check.json").read_text())
+        self.assertEqual(report["quality_tier"], "smoke")
+        self.assertFalse(report["acceptance_ready"])
+        self.assertTrue(
+            any("verification checks failed" in r for r in report["acceptance_reasons"])
+        )
+
+        # Unpinned weights_source at 1344x768, 16 steps MUST also fail acceptance_ready!
+        out_dir2 = tmp / "out_unpinned"
+        fake_vae_unpinned = SimpleNamespace(
+            _lsp_weights_source={"repo": "untrusted/fork", "revision": "0" * 40}
+        )
+
+        def fake_camera_ok(scene, folder, get_runtime, get_vae, *, steps, prompt):
+            render_dir = folder / "render"
+            render_dir.mkdir(parents=True, exist_ok=True)
+            (render_dir / "video.mp4").write_bytes(b"placeholder")
+            return {
+                "checks_met": True,
+                "steps": steps,
+                "integrity": {"passed": True, "event_count": steps},
+                "audio_source": "silent",
+            }
+
+        with (
+            patch.object(
+                verify_h3,
+                "_probe_streams",
+                return_value={"probed": True, "has_audio": False},
+            ),
+            patch.object(
+                verify_h3,
+                "read_clip",
+                return_value=(None, fake_imgs, {"sha256": "a" * 64}),
+            ),
+            patch.object(verify_h3, "Scene", return_value=SimpleNamespace()),
+            patch.object(verify_h3, "_camera_check", side_effect=fake_camera_ok),
+            patch.object(
+                verify_h3,
+                "_media_quality_gate",
+                return_value={"passed": True, "reasons": []},
+            ),
+        ):
+            summary2 = verify_h3.main(
+                [
+                    "--source",
+                    str(HARBOR),
+                    "--box",
+                    "0.1",
+                    "0.1",
+                    "0.2",
+                    "0.2",
+                    "--output",
+                    str(out_dir2),
+                    "--only",
+                    "camera",
+                    "--steps",
+                    "16",
+                ],
+                vae=fake_vae_unpinned,
+            )
+        self.assertEqual(summary2["camera"], "measured")
+        report2 = json.loads((out_dir2 / "camera" / "check.json").read_text())
+        self.assertEqual(report2["quality_tier"], "smoke")
+        self.assertFalse(report2["acceptance_ready"])
+        self.assertTrue(
+            any("weights source" in r for r in report2["acceptance_reasons"])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

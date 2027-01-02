@@ -1,5 +1,6 @@
 """Shot-local subject tracking and camera measurements on RGB frame arrays."""
 
+import math
 import warnings
 from collections.abc import Mapping
 from contextlib import closing, nullcontext
@@ -181,6 +182,161 @@ def _intervals(visible):
     return tuple(zip(edges[::2], edges[1::2]))
 
 
+def detect_mask_leaks(
+    matte,
+    centers,
+    *,
+    bindings=(),
+    alpha=0.25,
+    max_ratio=2.4,
+    jump_ratio=1.8,
+    jump_dist=0.03,
+    min_baseline_pixels=64,
+):
+    """Detect sudden SAM2 / tracker mask area explosions per shot.
+
+    Uses a trusted-only running area baseline plus a gently decaying high-water
+    mark anchored at each shot's prompt frame (or first visible frame) so smooth
+    rapid perspective approach and brief occlusions are preserved while abrupt
+    occlusion-triggered mask leakage is flagged.
+    """
+    total = len(matte)
+    areas = (matte >= 0.5).sum(axis=(1, 2))
+    leaked = np.zeros(total, dtype=bool)
+    raw_spans = [
+        (int(b["start"]), int(b["stop"]), b.get("frame"), b.get("shot"))
+        for b in bindings
+        if "start" in b and "stop" in b
+    ]
+    if not raw_spans:
+        raw_spans = [(0, total, None, None)]
+    max_seen_ratio = 1.0
+    baseline_area = None
+
+    def _walk(indices, start_area, start_center):
+        nonlocal max_seen_ratio
+        trusted_area = float(start_area)
+        high_water_area = float(start_area)
+        prev_trusted_area = trusted_area
+        trusted_center = start_center
+        had_gap = False
+        for idx in indices:
+            center = centers[idx]
+            area = int(areas[idx])
+            if center is None or area <= 0:
+                had_gap = True
+                continue
+            ref_area = max(trusted_area, high_water_area)
+            if ref_area < min_baseline_pixels:
+                extreme = max(min_baseline_pixels * 2.5, ref_area * 4.0)
+                if area >= extreme:
+                    ratio = float(area) / max(ref_area, 1.0)
+                    max_seen_ratio = max(max_seen_ratio, ratio)
+                    leaked[idx] = True
+                    continue
+                trusted_area = float(area)
+                high_water_area = max(high_water_area * 0.985, trusted_area)
+                prev_trusted_area = float(area)
+                trusted_center = center
+                had_gap = False
+                continue
+            ratio = float(area) / ref_area
+            step_ratio = float(area) / max(prev_trusted_area, 1.0)
+            dist = math.hypot(
+                center[0] - trusted_center[0], center[1] - trusted_center[1]
+            )
+            max_seen_ratio = max(max_seen_ratio, ratio)
+            if had_gap:
+                is_leak = ratio >= max_ratio
+            else:
+                is_leak = (
+                    ratio >= max_ratio
+                    or (ratio >= jump_ratio and dist >= jump_dist)
+                    or (step_ratio >= 1.9 and ratio >= jump_ratio)
+                )
+            if is_leak:
+                leaked[idx] = True
+            else:
+                clamped = min(float(area), trusted_area * 1.25)
+                trusted_area = (1.0 - alpha) * trusted_area + alpha * clamped
+                high_water_area = max(high_water_area * 0.985, trusted_area)
+                prev_trusted_area = float(area)
+                trusted_center = center
+                had_gap = False
+
+    for start, stop, anchor, _ in raw_spans:
+        lo = max(0, start)
+        hi = min(total, stop)
+        if lo >= hi:
+            continue
+        seed = None
+        if (
+            type(anchor) is int
+            and lo <= anchor < hi
+            and centers[anchor] is not None
+            and int(areas[anchor]) > 0
+        ):
+            seed = anchor
+        else:
+            for idx in range(lo, hi):
+                if centers[idx] is not None and int(areas[idx]) > 0:
+                    seed = idx
+                    break
+        if seed is None:
+            continue
+        seed_area = float(areas[seed])
+        if baseline_area is None:
+            baseline_area = seed_area
+        _walk(range(seed + 1, hi), seed_area, centers[seed])
+        _walk(range(seed - 1, lo - 1, -1), seed_area, centers[seed])
+
+    present = np.array([c is not None for c in centers], dtype=bool)
+    visible_areas = areas[present]
+    trusted = present & ~leaked
+
+    # Split trusted intervals at shot boundaries so no interval straddles a hard cut.
+    sorted_spans = sorted(
+        ((max(0, s), min(total, e), shot) for s, e, _, shot in raw_spans if s < e),
+        key=lambda item: (item[0], item[1]),
+    )
+    if sorted_spans and all(type(shot) is int for _, _, shot in sorted_spans):
+        merged_shots: list[tuple[int, int, int]] = []
+        for lo, hi, shot in sorted_spans:
+            if (
+                merged_shots
+                and merged_shots[-1][2] == shot
+                and lo <= merged_shots[-1][1]
+            ):
+                prev_lo, prev_hi, prev_shot = merged_shots[-1]
+                merged_shots[-1] = (prev_lo, max(prev_hi, hi), prev_shot)
+            else:
+                merged_shots.append((lo, hi, shot))
+        cuts = sorted(
+            {pt for lo, hi, _ in merged_shots for pt in (lo, hi) if 0 < pt < total}
+        )
+    else:
+        cuts = sorted(
+            {pt for lo, hi, _ in sorted_spans for pt in (lo, hi) if 0 < pt < total}
+        )
+
+    trusted_intervals: list[tuple[int, int]] = []
+    for seg_lo, seg_hi in pairwise((0, *cuts, total)):
+        for a, b in _intervals(trusted[seg_lo:seg_hi]):
+            trusted_intervals.append((seg_lo + a, seg_lo + b))
+
+    return {
+        "leaked_mask": leaked,
+        "leaked_frames": np.flatnonzero(leaked).tolist(),
+        "leaked_intervals": _intervals(leaked),
+        "trusted_intervals": tuple(trusted_intervals),
+        "leak_detected": bool(leaked.any()),
+        "baseline_area": baseline_area,
+        "area_min": int(visible_areas.min()) if visible_areas.size else 0,
+        "area_max": int(visible_areas.max()) if visible_areas.size else 0,
+        "max_area_ratio": round(float(max_seen_ratio), 4),
+    }
+
+
 class Track:
     """A named subject. Missing frames have no center, even between detections."""
 
@@ -197,6 +353,49 @@ class Track:
         if not present.any():
             raise ValueError(f"no visible frames for {name}")
         self.visible, self.lost = _intervals(present), _intervals(~present)
+        diag = detect_mask_leaks(self.matte, self.centers, bindings=self.bindings)
+        self._leaked_mask = diag.pop("leaked_mask")
+        self.leaked = diag["leaked_intervals"]
+        self.trusted = diag["trusted_intervals"]
+        self.diagnostics = diag
+
+    @staticmethod
+    def _is_tracker_binding(binding):
+        return (
+            binding.get("source") in ("box", "text")
+            or binding.get("tracker") is not None
+        )
+
+    @property
+    def tracker_sourced(self):
+        return any(self._is_tracker_binding(b) for b in self.bindings)
+
+    def tracker_sourced_in(self, start=0, stop=None):
+        """Return True iff any binding overlapping [start, stop) is tracker-sourced."""
+        total = len(self._leaked_mask)
+        lo = max(0, start)
+        hi = total if stop is None else min(total, max(0, stop))
+        if lo >= hi:
+            return False
+        for binding in self.bindings:
+            if not self._is_tracker_binding(binding):
+                continue
+            b_start = int(binding["start"]) if "start" in binding else 0
+            b_stop = int(binding["stop"]) if "stop" in binding else total
+            if b_start < hi and b_stop > lo:
+                return True
+        return False
+
+    def leaked_in(self, start=0, stop=None):
+        """Return leaked frame intervals clipped to [start, stop)."""
+        total = len(self._leaked_mask)
+        lo = max(0, start)
+        hi = total if stop is None else min(total, max(0, stop))
+        if lo >= hi:
+            return ()
+        clipped = np.zeros(total, dtype=bool)
+        clipped[lo:hi] = self._leaked_mask[lo:hi]
+        return _intervals(clipped)
 
     def describe(self):
         """Detection scores are not cross-shot identity evidence."""
@@ -204,6 +403,10 @@ class Track:
             "name": self.name,
             "cross_shot_verified": False,
             "bindings": self.bindings,
+            "leaked": self.leaked,
+            "trusted": self.trusted,
+            "leak_detected": bool(self.leaked),
+            "max_area_ratio": self.diagnostics["max_area_ratio"],
         }
 
     @cached_property
