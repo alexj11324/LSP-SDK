@@ -50,6 +50,22 @@ from lsp.shot import read_clip
 
 MODULES = ("scene", "camera", "object", "motion", "appearance", "repair", "memory")
 MIN_ACCEPTANCE_STEPS = DEFAULT_MIN_ACCEPTANCE_STEPS
+_DEFAULT_PROMPTS = {
+    "camera": (
+        "Natural cinema shot with coherent lighting, continuous scenery, and "
+        "uninterrupted background geometry."
+    ),
+    "object": (
+        "Clean continuous surface with unbroken background markings and geometry in "
+        "the vacated area, and a natural directional contact shadow matching the "
+        "scene lighting beneath the moved subject."
+    ),
+    "motion": (
+        "Clean continuous surface with unbroken background markings and geometry in "
+        "the vacated area, and a natural directional contact shadow matching the "
+        "scene lighting beneath the moved subject."
+    ),
+}
 
 # Preserve module-level aliases backed by the canonical lsp.quality implementation.
 _is_sha256_hex = is_sha256_hex
@@ -724,6 +740,193 @@ def _plan_motion(
     }
 
 
+def _shift_mask_2d(mask: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """Translate a 2D boolean mask by integer pixel offsets without border wrap-around."""
+    if dy == 0 and dx == 0:
+        return mask
+    h, w = mask.shape
+    out = np.zeros_like(mask)
+    sy0, sy1 = max(0, -dy), min(h, h - dy)
+    sx0, sx1 = max(0, -dx), min(w, w - dx)
+    if sy0 < sy1 and sx0 < sx1:
+        out[sy0 + dy : sy1 + dy, sx0 + dx : sx1 + dx] = mask[sy0:sy1, sx0:sx1]
+    return out
+
+
+def _dilate_mask_2d(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Exact O(H*W) square max-dilation via cropped separable 1D cumsum passes."""
+    if radius <= 0 or not mask.any():
+        return mask.astype(bool, copy=False)
+    h, w = mask.shape
+    ys = np.flatnonzero(mask.any(axis=1))
+    xs = np.flatnonzero(mask.any(axis=0))
+    y0 = max(0, int(ys[0]) - radius)
+    y1 = min(h, int(ys[-1]) + radius + 1)
+    x0 = max(0, int(xs[0]) - radius)
+    x1 = min(w, int(xs[-1]) + radius + 1)
+    sub = mask[y0:y1, x0:x1]
+    sh, sw = sub.shape
+
+    hp = np.zeros((sh, sw + 2 * radius + 1), dtype=np.int32)
+    hp[:, radius + 1 : radius + 1 + sw] = sub
+    hc = np.cumsum(hp, axis=1)
+    h_dil = (hc[:, 2 * radius + 1 :] - hc[:, :sw]) > 0
+
+    vp = np.zeros((sh + 2 * radius + 1, sw), dtype=np.int32)
+    vp[radius + 1 : radius + 1 + sh, :] = h_dil
+    vc = np.cumsum(vp, axis=0)
+    v_dil = (vc[2 * radius + 1 :, :] - vc[:sh, :]) > 0
+
+    out = np.zeros((h, w), dtype=bool)
+    out[y0:y1, x0:x1] = v_dil
+    return out
+
+
+def _check_vacated_anomalies(
+    source_frames,
+    edited_frames,
+    original_matte,
+    moved_matte,
+) -> dict:
+    """Detect spurious bright glare plumes and dark blobs in the vacated shadow halo."""
+    orig_m = np.asarray(original_matte)
+    if (
+        orig_m.ndim != 3
+        or not orig_m.size
+        or not (orig_m.dtype == np.bool_ or np.isfinite(orig_m).all())
+    ):
+        raise ValueError("expected nonempty finite THW original matte")
+    n, h, w = orig_m.shape
+    if len(source_frames) != n or len(edited_frames) != n:
+        raise ValueError("source and edited frame counts must match matte length")
+
+    if isinstance(moved_matte, (np.ndarray, torch.Tensor)):
+        moved_arr = np.asarray(moved_matte)
+        if moved_arr.shape != (n, h, w) or not (
+            moved_arr.dtype == np.bool_ or np.isfinite(moved_arr).all()
+        ):
+            raise ValueError("expected aligned finite THW moved matte")
+        moved_iter = iter(moved_arr)
+    else:
+        if hasattr(moved_matte, "__len__") and len(moved_matte) != n:
+            raise ValueError("moved matte length must match original matte")
+        moved_iter = iter(moved_matte)
+
+    min_px = max(16, round(40 * (h * w) / (1344 * 768)))
+    moved_frames = 0
+    glare_frames = 0
+    dark_frames = 0
+    bad_frames = 0
+    max_glare_delta = 0.0
+    max_glare_pixels = 0
+    max_dark_delta = 0.0
+    max_dark_pixels = 0
+
+    for i in range(n):
+        try:
+            moved_plane = np.asarray(next(moved_iter))
+        except StopIteration as exc:
+            raise ValueError("moved matte length must match original matte") from exc
+        if moved_plane.shape != (h, w) or not (
+            moved_plane.dtype == np.bool_ or np.isfinite(moved_plane).all()
+        ):
+            raise ValueError("expected aligned finite HW moved matte per frame")
+
+        src_raw = np.asarray(source_frames[i])
+        edt_raw = np.asarray(edited_frames[i])
+        for arr in (src_raw, edt_raw):
+            if arr.shape != (h, w, 3):
+                raise ValueError("expected aligned HWC RGB frames matching matte shape")
+            if arr.dtype != np.uint8 and not (
+                np.issubdtype(arr.dtype, np.floating)
+                and np.isfinite(arr).all()
+                and float(arr.min()) >= 0.0
+                and float(arr.max()) <= 255.0
+            ):
+                raise ValueError("expected uint8 or finite [0, 255] HWC RGB frames")
+
+        orig_bool = orig_m[i] >= 0.5
+        moved_bool = moved_plane >= 0.5
+        if np.array_equal(orig_bool, moved_bool):
+            continue
+        moved_frames += 1
+
+        orig_dil_36 = _dilate_mask_2d(orig_bool, 36)
+        moved_dil_20 = _dilate_mask_2d(moved_bool, 20)
+        vacated_ring = orig_dil_36 & ~orig_bool & ~moved_dil_20
+        if not vacated_ring.any():
+            continue
+
+        orig_dil_56 = _dilate_mask_2d(orig_bool, 56)
+        bg_ring = orig_dil_56 & ~orig_dil_36 & ~moved_dil_20
+        if not bg_ring.any():
+            bg_ring = ~orig_dil_36 & ~moved_dil_20
+        if not bg_ring.any():
+            bg_ring = ~orig_bool & ~moved_bool
+
+        src_f = src_raw.astype(np.float32)
+        edt_f = edt_raw.astype(np.float32)
+        orig_luma = (
+            0.2126 * src_f[..., 0] + 0.7152 * src_f[..., 1] + 0.0722 * src_f[..., 2]
+        )
+        edit_luma = (
+            0.2126 * edt_f[..., 0] + 0.7152 * edt_f[..., 1] + 0.0722 * edt_f[..., 2]
+        )
+        bg_samples = orig_luma[bg_ring] if bg_ring.any() else orig_luma.ravel()
+        bg_p10, bg_p90 = np.percentile(bg_samples, (10.0, 90.0))
+
+        delta = edit_luma - orig_luma
+        glare = (
+            vacated_ring
+            & (delta > 70.0)
+            & (edit_luma > 130.0)
+            & (edit_luma > bg_p90 + 40.0)
+        )
+        dark = (
+            vacated_ring
+            & (delta < -70.0)
+            & (edit_luma < 50.0)
+            & (edit_luma < bg_p10 - 35.0)
+        )
+        glare_px = int(glare.sum())
+        dark_px = int(dark.sum())
+        frame_bad = False
+        if glare_px > 0:
+            max_glare_pixels = max(max_glare_pixels, glare_px)
+            max_glare_delta = max(max_glare_delta, float(delta[glare].max()))
+            if glare_px >= min_px:
+                glare_frames += 1
+                frame_bad = True
+        if dark_px > 0:
+            max_dark_pixels = max(max_dark_pixels, dark_px)
+            max_dark_delta = max(max_dark_delta, float((-delta[dark]).max()))
+            if dark_px >= min_px:
+                dark_frames += 1
+                frame_bad = True
+        if frame_bad:
+            bad_frames += 1
+
+    if next(moved_iter, None) is not None:
+        raise ValueError("moved matte length must match original matte")
+
+    max_bad_frames = (
+        max(3, min(14, int(0.12 * moved_frames))) if moved_frames > 0 else 0
+    )
+    vacated_ok = True if moved_frames == 0 else bool(bad_frames <= max_bad_frames)
+    return {
+        "vacated_glare_frames": glare_frames,
+        "vacated_glare_max_delta": round(max_glare_delta, 3),
+        "vacated_glare_max_pixels": max_glare_pixels,
+        "vacated_dark_frames": dark_frames,
+        "vacated_dark_max_delta": round(max_dark_delta, 3),
+        "vacated_dark_max_pixels": max_dark_pixels,
+        "vacated_moved_frames": moved_frames,
+        "vacated_min_pixels": min_px,
+        "vacated_max_bad_frames": max_bad_frames,
+        "vacated_ok": vacated_ok,
+    }
+
+
 def _motion_check(
     scene,
     lead,
@@ -753,11 +956,12 @@ def _motion_check(
     direction = planned["direction"]
     tick = planned["tick"]
     shadow_halo = 1
+    redraw_strength = 0.65
     kwargs = {"vae": get_vae()}
     if steps > 0:
         kwargs["redraw"] = Redraw(
             prompt=prompt,
-            strength=1.0,
+            strength=redraw_strength,
             steps=steps,
             shadow_halo=shadow_halo,
         )
@@ -781,11 +985,21 @@ def _motion_check(
         if isinstance(redraw_meta, dict) and "shadow_halo" in redraw_meta
         else (shadow_halo if steps > 0 else 0)
     )
+    effective_halo_strength = (
+        redraw_meta["halo_strength"]
+        if isinstance(redraw_meta, dict) and "halo_strength" in redraw_meta
+        else (
+            min(float(redraw_strength), 0.65)
+            if steps > 0 and effective_halo > 0
+            else None
+        )
+    )
     report = {
         "checks_met": bool(evaluation["passed"] and integrity["passed"]),
         "preview_image": planned["preview_image"],
         "steps": steps,
         "shadow_halo": effective_halo,
+        "halo_strength": effective_halo_strength,
         "guided_cells": result.metrics.get("guided_cells"),
         "integrity": integrity,
         "path_mode": "rebound" if rebound else path_mode,
@@ -794,6 +1008,42 @@ def _motion_check(
         "planned": measured["plan"],
         "measured": evaluation,
     }
+    first, stop = planned["first"], planned["stop"]
+    decoded_edit = None
+    edited_window = None
+    if Path(media).is_file():
+        _, decoded_edit, _ = read_clip(media, size, frames=len(scene.frames))
+        edited_window = decoded_edit[first:stop]
+    else:
+        raw_frames = getattr(result, "frames", None)
+        if raw_frames is not None and len(raw_frames) >= stop:
+            edited_window = raw_frames[first:stop]
+    if edited_window is not None:
+        target_xy = (
+            np.asarray(measured["observed"], dtype=np.float64)
+            if measured["complete"]
+            else np.asarray([(x, y) for _, x, y in plan.path], dtype=np.float64)
+        )
+        moved_iter = (
+            _shift_mask_2d(
+                lead.matte[i] >= 0.5,
+                round((target_xy[i, 1] - xy[i, 1]) * size[1]),
+                round((target_xy[i, 0] - xy[i, 0]) * size[0]),
+            )
+            for i in range(stop - first)
+        )
+        anomalies = _check_vacated_anomalies(
+            scene.frames[first:stop],
+            edited_window,
+            lead.matte,
+            moved_iter,
+        )
+        del edited_window, decoded_edit
+        report.update(anomalies)
+        report["checks_met"] &= steps == 0 or anomalies["vacated_ok"]
+    elif steps > 0:
+        report["vacated_ok"] = False
+        report["checks_met"] = False
     if measured["complete"]:
         actual = np.asarray(measured["observed"], dtype=np.float64)
         planned_xy = np.asarray([(x, y) for _, x, y in plan.path], dtype=np.float64)
@@ -1024,8 +1274,8 @@ def main(
     )
     parser.add_argument(
         "--prompt",
-        default="Natural cinema shot with coherent lighting, contact shadows, and continuous scenery.",
-        help="Denoising prompt when --steps > 0",
+        default=None,
+        help="Denoising prompt when --steps > 0 (defaults to module-specific scene-preserving prompt)",
     )
     parser.add_argument("--contact-frame", type=int)
     parser.add_argument(
@@ -1192,7 +1442,9 @@ def main(
                             get_runtime,
                             get_vae,
                             steps=args.steps,
-                            prompt=args.prompt,
+                            prompt=args.prompt
+                            if args.prompt is not None
+                            else _DEFAULT_PROMPTS["camera"],
                         )
                     )
                 elif name in ("object", "motion"):
@@ -1207,7 +1459,9 @@ def main(
                             path_mode=args.path_mode,
                             contact=args.contact_frame,
                             steps=args.steps,
-                            prompt=args.prompt,
+                            prompt=args.prompt
+                            if args.prompt is not None
+                            else _DEFAULT_PROMPTS[name],
                             tracker=tracker,
                             device=device,
                         )

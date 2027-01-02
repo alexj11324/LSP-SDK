@@ -1,5 +1,6 @@
 """Transform tracked foreground features over static or aligned H3 backgrounds."""
 
+import math
 from collections.abc import Sequence
 from functools import partial
 from numbers import Real
@@ -370,11 +371,43 @@ def motion_support(
 
 
 def motion_release(
-    support, target, protected, start, frame_count, strength, *, shadow_halo=1
+    support,
+    target,
+    protected,
+    start,
+    frame_count,
+    strength,
+    *,
+    shadow_halo=1,
+    halo_strength=None,
 ):
     """Denoise vacated and contact-shadow halos while anchoring target and protected patches."""
+    if (
+        type(strength) not in (int, float)
+        or not math.isfinite(strength)
+        or not 0 < strength <= 1
+    ):
+        raise ValueError("expected strength in (0, 1]")
     if type(shadow_halo) is not int or not 0 <= shadow_halo <= 4:
         raise ValueError("shadow_halo must be an integer in [0, 4]")
+    if halo_strength is not None:
+        if (
+            type(halo_strength) not in (int, float)
+            or not math.isfinite(halo_strength)
+            or not 0 < halo_strength <= 1
+        ):
+            raise ValueError("expected halo_strength in (0, 1]")
+        if shadow_halo == 0:
+            raise ValueError("halo_strength requires shadow_halo > 0")
+    effective_halo = (
+        None
+        if shadow_halo == 0
+        else (
+            min(float(strength), 0.65)
+            if halo_strength is None
+            else float(halo_strength)
+        )
+    )
 
     def cells(region):
         full = torch.zeros((frame_count, *region.shape[1:]), dtype=torch.float32)
@@ -385,7 +418,17 @@ def motion_release(
     if protected is not None:
         locked = locked | cells(_support(protected))
     patch_locked = _expand_to_patches(locked)
+    support_cells = cells(support)
     radius = 2 * shadow_halo if shadow_halo > 0 else 1
-    editable = F.max_pool2d(cells(support).float(), 2 * radius + 1, 1, radius).bool()
+    editable = F.max_pool2d(support_cells.float(), 2 * radius + 1, 1, radius).bool()
     editable = _expand_to_patches(editable) & ~patch_locked
-    return editable.float() * strength
+    if effective_halo is None:
+        return editable.float() * float(strength)
+    core_patches = _expand_to_patches(support_cells) & ~patch_locked
+    halo_only_patches = editable & ~core_patches
+    release = core_patches.float() * float(strength)
+    return torch.where(
+        halo_only_patches,
+        torch.full_like(release, effective_halo),
+        release,
+    )

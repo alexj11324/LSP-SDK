@@ -199,30 +199,76 @@ class ObjectShot(unittest.TestCase):
             self.assertFalse(rel[:, 6:8, 16:18].any())
             self.assertFalse(rel[:, 4:6, 16:18].any())
 
-        # shadow_halo=1 unlocks FULL 1-patch (2-cell / 32px) ring on all 4 sides + diagonals
-        # around BOTH vacated (6:8, 4:6) -> (4:10, 2:8) AND destination (6:8, 16:18) -> (4:10, 14:20) \ locked!
-        self.assertTrue((rel1[5:8, 4:10, 2:8] == 0.75).all())
-        self.assertTrue((rel1[5:8, 4:6, 14:16] == 0.75).all())
-        self.assertTrue((rel1[5:8, 4:6, 18:20] == 0.75).all())
-        self.assertTrue((rel1[5:8, 6:8, 14:16] == 0.75).all())
-        self.assertTrue((rel1[5:8, 6:8, 18:20] == 0.75).all())
-        self.assertTrue((rel1[5:8, 8:10, 14:20] == 0.75).all())
+        # shadow_halo=1 gives strength=0.75 on core vacated patch (6:8, 4:6) and structure-preserving
+        # halo_strength=min(0.75, 0.65)=0.65 on the outer 1-patch vacated ring AND destination contact ring!
+        self.assertTrue(torch.allclose(rel1[5:8, 6:8, 4:6], torch.tensor(0.75)))
+        self.assertTrue(torch.allclose(rel1[5:8, 4:6, 2:8], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[5:8, 8:10, 2:8], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[5:8, 6:8, 2:4], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[5:8, 6:8, 6:8], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[5:8, 4:6, 14:16], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[5:8, 4:6, 18:20], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[5:8, 6:8, 14:16], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[5:8, 6:8, 18:20], torch.tensor(0.65)))
+        self.assertTrue(torch.allclose(rel1[5:8, 8:10, 14:20], torch.tensor(0.65)))
         # Far background outside the 1-patch ring remains locked.
         self.assertFalse(rel1[:, 0:4, :].any())
         self.assertFalse(rel1[:, 10:, :].any())
         self.assertFalse(rel1[:, :, 8:14].any())
 
-        # shadow_halo=0 preserves legacy 3x3 cell dilation (does NOT reach lower/right rings (8:10, *) or (*, 18:20)).
+        # strength=0.5 uses min(0.5, 0.65)=0.5 on both core and halo; explicit halo_strength overrides cleanly.
+        rel_low = motion_release(support, dst, lock, 17, 124, 0.5)
+        self.assertTrue(torch.allclose(rel_low[5:8, 6:8, 4:6], torch.tensor(0.5)))
+        self.assertTrue(torch.allclose(rel_low[5:8, 4:6, 2:8], torch.tensor(0.5)))
+        self.assertTrue(torch.allclose(rel_low[5:8, 8:10, 14:20], torch.tensor(0.5)))
+
+        rel_custom = motion_release(
+            support, dst, lock, 17, 124, 0.75, shadow_halo=1, halo_strength=0.4
+        )
+        self.assertTrue(torch.allclose(rel_custom[5:8, 6:8, 4:6], torch.tensor(0.75)))
+        self.assertTrue(torch.allclose(rel_custom[5:8, 4:6, 2:8], torch.tensor(0.4)))
+        self.assertTrue(torch.allclose(rel_custom[5:8, 8:10, 14:20], torch.tensor(0.4)))
+
+        # shadow_halo=0 preserves legacy 3x3 cell dilation at full strength (does NOT reach lower/right rings).
+        self.assertTrue(torch.allclose(rel0[5:8, 6:8, 4:6], torch.tensor(0.75)))
         self.assertFalse(rel0[:, 8:10, 2:8].any())
         self.assertFalse(rel0[:, 8:10, 14:20].any())
         self.assertFalse(rel0[:, 6:8, 18:20].any())
         self.assertGreater(int((rel1 > 0).sum()), int((rel0 > 0).sum()))
         self.assertGreater(int((rel2 > 0).sum()), int((rel1 > 0).sum()))
 
-        # Invalid shadow_halo fails closed.
+        # Invalid strength, shadow_halo, and halo_strength fail closed.
+        for bad_s in (
+            0,
+            0.0,
+            -0.1,
+            1.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+        ):
+            with self.assertRaisesRegex(ValueError, "strength"):
+                motion_release(support, dst, lock, 17, 124, bad_s)
+            with self.assertRaisesRegex(ValueError, "halo_strength"):
+                motion_release(
+                    support,
+                    dst,
+                    lock,
+                    17,
+                    124,
+                    0.75,
+                    shadow_halo=1,
+                    halo_strength=bad_s,
+                )
         for bad in (-1, 5, 99, True, False, 1.5, None):
             with self.assertRaisesRegex(ValueError, "shadow_halo"):
                 motion_release(support, dst, lock, 17, 124, 0.75, shadow_halo=bad)
+        with self.assertRaisesRegex(ValueError, "shadow_halo > 0"):
+            motion_release(
+                support, dst, lock, 17, 124, 0.75, shadow_halo=0, halo_strength=0.5
+            )
 
     def test_specks_do_not_drag_the_background(self):
         track = np.zeros((4, 64, 96), np.float32)
