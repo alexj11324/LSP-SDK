@@ -507,19 +507,31 @@ class WanDenoiserAdapter:
     """Wan 2.2 / Wan 2.1 implementation of the ``specs.DenoiserHookAdapter`` protocol."""
 
     def validate_scheduler(self, pipe: Any, model: Model) -> None:
-        transformer, scheduler = _validate_wan_pipe_core(pipe)
-        if type(scheduler).__name__ != model.scheduler:
-            raise ValueError(
-                f"expected scheduler {model.scheduler!r}, got {type(scheduler).__name__!r}"
-            )
-        if is_registered_model(model):
-            codec = get_codec(model)
-            in_ch = getattr(transformer.config, "in_channels", None)
-            if in_ch is not None and in_ch != codec.latent_channels:
+        transformer = getattr(pipe, "transformer", None)
+        if type(transformer) is WanTransformer3DModel:
+            transformer, scheduler = _validate_wan_pipe_core(pipe)
+            if type(scheduler).__name__ != model.scheduler:
                 raise ValueError(
-                    f"Wan transformer in_channels={in_ch} does not match codec "
-                    f"latent_channels={codec.latent_channels}"
+                    f"expected scheduler {model.scheduler!r}, got {type(scheduler).__name__!r}"
                 )
+            if is_registered_model(model):
+                codec = get_codec(model)
+                in_ch = getattr(transformer.config, "in_channels", None)
+                if in_ch is not None and in_ch != codec.latent_channels:
+                    raise ValueError(
+                        f"Wan transformer in_channels={in_ch} does not match codec "
+                        f"latent_channels={codec.latent_channels}"
+                    )
+            return
+        scheduler = getattr(pipe, "scheduler", None)
+        cfg = getattr(scheduler, "config", None)
+        pred = getattr(cfg, "prediction_type", None)
+        if (
+            type(scheduler).__name__ != model.scheduler
+            or not getattr(cfg, "use_flow_sigmas", False)
+            or pred not in (None, "flow_prediction")
+        ):
+            raise ValueError("unsupported scheduler")
 
     def unpack_latents(
         self, latents: torch.Tensor, request: Any = None
@@ -539,7 +551,7 @@ class WanDenoiserAdapter:
             )
         if request is not None:
             expected = getattr(request, "latent_shape", None)
-            if expected is not None and tuple(latents.shape) != tuple(expected):
+            if expected is not None and tuple(latents.shape[2:]) != tuple(expected[2:]):
                 raise ValueError(
                     f"Wan latents shape {tuple(latents.shape)} does not match "
                     f"request latent_shape {tuple(expected)}"
@@ -594,7 +606,10 @@ class WanDenoiserAdapter:
         sigmas = getattr(scheduler, "sigmas", None)
         timesteps = getattr(scheduler, "timesteps", None)
         has_active_schedule = (
-            getattr(scheduler, "num_inference_steps", None) is not None
+            (
+                getattr(scheduler, "num_inference_steps", None) is not None
+                or getattr(scheduler, "step_index", None) is not None
+            )
             and sigmas is not None
             and step_index < len(sigmas)
         )
@@ -602,15 +617,20 @@ class WanDenoiserAdapter:
         t_scalar = _extract_timestep_scalar(timestep) if timestep is not None else None
 
         if has_active_schedule:
-            sigma = float(sigmas[step_index].item())
+            post_step = (
+                isinstance(values, Mapping)
+                and "latents" in values
+                and getattr(scheduler, "step_index", None) == step_index + 1
+                and step_index + 1 < len(sigmas)
+            )
+            sigma_idx = step_index + 1 if post_step else step_index
+            sigma = float(sigmas[sigma_idx])
             next_sigma = (
-                float(sigmas[step_index + 1].item())
-                if step_index + 1 < len(sigmas)
-                else None
+                float(sigmas[sigma_idx + 1]) if sigma_idx + 1 < len(sigmas) else None
             )
             if t_scalar is None:
                 if timesteps is not None and step_index < len(timesteps):
-                    t_scalar = float(timesteps[step_index].item())
+                    t_scalar = float(timesteps[step_index])
                 else:
                     t_scalar = sigma * num_train
             if total_steps is None:
@@ -3520,8 +3540,9 @@ class WanPipelineAdapter:
         if audio is not None:
             if type(audio) is not bool:
                 raise TypeError("audio must be a boolean")
-            if audio:
-                raise ValueError("Wan is a video-only model and does not support audio")
+            raise ValueError(
+                "audio control is only supported on audio-capable models (e.g. MiniMax H3)"
+            )
         if last_frame is not None:
             raise ValueError("Wan does not support last_frame keyframe conditioning")
         if pictures is not None:
@@ -3716,6 +3737,7 @@ def register_wan_models(*, include_wan22: bool = True) -> tuple[str, ...]:
                 min_acceptance_steps=20,
             ),
             replace=True,
+            force=True,
         )
         registered.append(WAN22_KEY)
     return tuple(registered)

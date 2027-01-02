@@ -1933,7 +1933,7 @@ class WanOffloadIntegrationTests(unittest.TestCase):
     ) -> None:
         had_wan22 = WAN22_KEY in MODELS
         if had_wan22:
-            unregister_model(WAN22_KEY)
+            unregister_model(WAN22_KEY, force=True)
         try:
             fake_pipe = _make_wan22_pipe(in_channels=48, with_vae=True)
             fp32_vae = fake_pipe.vae
@@ -2000,8 +2000,10 @@ class WanOffloadIntegrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "pinned Wan"):
                     WanPipelineAdapter(bad_model)
         finally:
-            if not had_wan22 and WAN22_KEY in MODELS:
-                unregister_model(WAN22_KEY)
+            if had_wan22 and WAN22_KEY not in MODELS:
+                register_wan_models(include_wan22=True)
+            elif not had_wan22 and WAN22_KEY in MODELS:
+                unregister_model(WAN22_KEY, force=True)
 
 
 @unittest.skipUnless(HAS_WAN, "requires torch, diffusers, and transformers")

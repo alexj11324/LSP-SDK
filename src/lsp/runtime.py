@@ -111,6 +111,35 @@ def _stamp_pipe_model(pipe, model):
     return pipe
 
 
+def _expected_external_attention_counts(pipe, reg) -> Counter:
+    """Normalize 2-tuple ``(step, layer)`` and 3-tuple ``(target, step, layer)`` slots."""
+    cfg_capable = reg.key in ("wan", "wan22-ti2v-5b")
+    if not cfg_capable and (
+        reg.attention is not None or reg.attention_factory is not None
+    ):
+        from .specs import get_attention_adapter
+
+        attn = get_attention_adapter(reg.key)
+        cfg_capable = bool(attn is not None and attn.capabilities.supports_cfg_passes)
+    cfg = cfg_capable and bool(getattr(pipe, "do_classifier_free_guidance", False))
+    expected: Counter = Counter()
+    for slot in pipe._lsp_attention_slots:
+        if isinstance(slot, tuple) and len(slot) == 3 and isinstance(slot[0], str):
+            target, step, layer = slot
+            if target == "attn2":
+                passes = 1
+            elif target == "attn1":
+                passes = 2 if cfg else 1
+            else:
+                raise RuntimeError(
+                    f"unsupported external attention slot target: {target!r}"
+                )
+            expected[(step, layer)] += passes
+        else:
+            expected[slot] += 2 if cfg else 1
+    return expected
+
+
 class DiffusersAdapter:
     def __init__(
         self,
@@ -1002,19 +1031,11 @@ class Runtime:
                 else:
                     frames = self.adapter.generate(request, callback)
                 current = attention[first:] if attention is not None else []
-                if external is not None:
-                    # External contexts exit only after the caller receives the result.
-                    cfg = (
-                        cap.model == MODELS.get("wan")
-                        and pipe.do_classifier_free_guidance
-                    )
-                    passes = 2 if cfg else 1
-                    if Counter(current) != {
-                        slot: passes for slot in pipe._lsp_attention_slots
-                    }:
-                        raise RuntimeError(
-                            "missing or repeated external attention calls"
-                        )
+                # External contexts exit only after the caller receives the result.
+                if external is not None and Counter(
+                    current
+                ) != _expected_external_attention_counts(pipe, reg):
+                    raise RuntimeError("missing or repeated external attention calls")
         except BaseException as exc:
             in_flight = exc
             raise
