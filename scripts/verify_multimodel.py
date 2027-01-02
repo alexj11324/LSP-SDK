@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import imageio_ffmpeg
+import numpy as np
 import torch
 
 from lsp.adapters.wan import (
@@ -45,6 +46,7 @@ from lsp.dataset import (
 )
 from lsp.iteration import Attempt, Evaluation, Iteration
 from lsp.memory import LatentDelta, apply_delta, extract_delta
+from lsp.offload import ensure_vae_onloaded
 from lsp.quality import assess_media
 from lsp.refine import RefineStage, refine_stages
 from lsp.runtime import Result, _sdk_digest, weights
@@ -54,9 +56,13 @@ from lsp.specs import get_registration
 STAGES = ("baseline", "holes", "attention", "refine")
 MIN_ACCEPTANCE_STEPS = 20
 DEFAULT_PROMPT = (
-    "A glowing red lantern drifting smoothly across calm dark water at twilight"
+    "A bright red sports car driving forward away from the camera down a sunlit "
+    "coastal highway beside a sparkling blue ocean, steady rear tracking camera, "
+    "crisp daylight, cinematic 24fps film"
 )
 DEFAULT_NEGATIVE_PROMPT = "blurry dark"
+MIN_HOLE_CONTRAST_RATIO = 0.50
+MAX_BOUNDARY_SEAM_MAE = 25.0
 
 
 def _save_json(path: Path, data: dict[str, Any]) -> None:
@@ -114,9 +120,10 @@ def _select_hole_span(t_lat: int) -> tuple[int, int]:
 
 def _select_phrase(prompt: str) -> str:
     lower = prompt.lower()
-    if lower.count("red lantern") == 1:
-        pos = lower.index("red lantern")
-        return prompt[pos : pos + len("red lantern")]
+    for preferred in ("red sports car", "sports car", "red lantern"):
+        if lower.count(preferred) == 1:
+            pos = lower.index(preferred)
+            return prompt[pos : pos + len(preferred)]
     words = prompt.split()
     for span in (2, 1):
         for i in range(len(words) - span + 1):
@@ -124,6 +131,52 @@ def _select_phrase(prompt: str) -> str:
             if prompt.count(cand) == 1:
                 return cand
     raise ValueError("could not identify a unique phrase in --prompt for boost_text_kv")
+
+
+def _assess_hole_contrast(
+    frames: Sequence[Any], hole: tuple[int, int]
+) -> dict[str, Any]:
+    """Verify hole frames preserve contrast (>= 0.50x anchor luma std) without a >25 seam cliff."""
+    windows = WAN22_TI2V_CODEC.latent_windows(len(frames))
+    hole_start_f = windows[hole[0]].start
+    hole_stop_f = windows[hole[1] - 1].stop
+    lumas = []
+    for frame in frames:
+        arr = np.asarray(frame.convert("RGB"), dtype=np.float32)
+        lumas.append(0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2])
+    anchor_stds = [
+        float(lumas[i].std())
+        for i in range(len(lumas))
+        if i < hole_start_f or i >= hole_stop_f
+    ]
+    hole_stds = [float(lumas[i].std()) for i in range(hole_start_f, hole_stop_f)]
+    if not anchor_stds or not hole_stds:
+        raise ValueError("hole span must leave both anchor and hole pixel frames")
+    anchor_std = float(np.median(anchor_stds))
+    hole_std = float(np.median(hole_stds))
+    contrast_ratio = hole_std / max(anchor_std, 1e-6)
+    seams: list[float] = []
+    if hole_start_f > 0:
+        seams.append(
+            float(np.abs(lumas[hole_start_f] - lumas[hole_start_f - 1]).mean())
+        )
+    if hole_stop_f < len(lumas):
+        seams.append(float(np.abs(lumas[hole_stop_f] - lumas[hole_stop_f - 1]).mean()))
+    boundary_seam_mae = max(seams, default=0.0)
+    passed = (
+        contrast_ratio >= MIN_HOLE_CONTRAST_RATIO
+        and boundary_seam_mae <= MAX_BOUNDARY_SEAM_MAE
+    )
+    return {
+        "passed": passed,
+        "hole_pixel_span": [hole_start_f, hole_stop_f],
+        "anchor_luma_std": round(anchor_std, 3),
+        "hole_luma_std": round(hole_std, 3),
+        "contrast_ratio": round(contrast_ratio, 4),
+        "min_contrast_ratio": MIN_HOLE_CONTRAST_RATIO,
+        "boundary_seam_mae_max": round(boundary_seam_mae, 3),
+        "max_boundary_seam_mae": MAX_BOUNDARY_SEAM_MAE,
+    }
 
 
 def _make_comparison(baseline_mp4: Path, edited_mp4: Path, out_mp4: Path) -> Path:
@@ -156,7 +209,7 @@ def _make_comparison(baseline_mp4: Path, edited_mp4: Path, out_mp4: Path) -> Pat
         "18",
         "-movflags",
         "+faststart",
-        str(out_mp4),
+        str(out_mp4.resolve()),
     ]
     subprocess.run(cmd, check=True, timeout=180)
     return out_mp4
@@ -253,7 +306,7 @@ def _run_holes(
     weights_before: str,
 ) -> dict[str, Any]:
     hole = _select_hole_span(baseline_sample.grid.shape[2])
-    plan = wan_complete_holes(baseline_sample, hole, seed=seed + 1, align_drift=True)
+    plan = wan_complete_holes(baseline_sample, hole, seed=seed + 1, align_drift=False)
     sched_info: dict[str, Any] = {}
     with wan_scheduled_context(pipe, plan, start=0, info=sched_info):
         latents = _run_pipe(
@@ -265,10 +318,10 @@ def _run_holes(
             seed=seed + 1,
             output_type="latent",
         )
-    step_locked = max(
-        (float(s["locked_cell_diff"]) for s in sched_info.get("steps", ())),
-        default=float("inf"),
-    )
+    step_records = sched_info.get("steps") or ()
+    if not step_records:
+        raise RuntimeError("wan_scheduled_context recorded zero denoising steps")
+    step_locked = max(float(s["locked_cell_diff"]) for s in step_records)
     diff = (latents.detach().cpu().float() - baseline_sample.grid.float()).abs()
     locked_mask = (plan.cell_schedule == 0.0)[None, None].expand_as(diff)
     hole_mask = (plan.cell_schedule > 0.0)[None, None].expand_as(diff)
@@ -277,6 +330,7 @@ def _run_holes(
     expand_used = bool(sched_info.get("expand_timesteps", False))
 
     pil_frames = decode_wan(pipe.vae, latents, output_type="pil")
+    hole_contrast = _assess_hole_contrast(pil_frames, hole)
     _, artifacts, quality, weights_frozen = _finalize_media_stage(
         pipe,
         folder,
@@ -294,6 +348,7 @@ def _run_holes(
         "stage": "holes",
         "checks_met": bool(
             quality["passed"]
+            and hole_contrast["passed"]
             and weights_frozen
             and expand_used
             and locked_cell_diff == 0.0
@@ -304,6 +359,7 @@ def _run_holes(
         "expand_timesteps": expand_used,
         "locked_cell_diff": locked_cell_diff,
         "hole_changed_max": round(hole_changed, 6),
+        "hole_contrast": hole_contrast,
         "quality": quality,
         "artifacts": artifacts,
     }
@@ -433,23 +489,6 @@ def _run_refine(
     vae = pipe.vae
     _, channels, t_lat, h_lat, w_lat = baseline_sample.grid.shape
 
-    leaf = (
-        baseline_sample.grid[:, :, :1]
-        .detach()
-        .to(torch.float32, copy=True)
-        .requires_grad_(True)
-    )
-    probe_rgb = decode_wan(vae, leaf, output_type="tensor", enable_grad=True)
-    probe_rgb.mean().backward()
-    direct_grad_ok = bool(
-        leaf.grad is not None
-        and torch.isfinite(leaf.grad).all()
-        and float(leaf.grad.abs().max()) > 0.0
-    )
-    del probe_rgb, leaf
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
     editable = torch.zeros((t_lat, h_lat, w_lat), dtype=torch.bool)
     t0, t1 = (1, t_lat - 1) if t_lat > 2 else (0, t_lat)
     editable[
@@ -468,10 +507,28 @@ def _run_refine(
     perturbed_grid[:, :, editable] += 0.30 * noise[:, :, editable]
     perturbed = Sample(model, perturbed_grid.to(baseline_sample.grid.dtype))
 
+    ensure_vae_onloaded(vae, backward=True)
     prev_tiling = bool(getattr(vae, "use_tiling", False))
     if hasattr(vae, "enable_tiling") and not prev_tiling:
         vae.enable_tiling()
     try:
+        leaf = (
+            baseline_sample.grid[:, :, :1]
+            .detach()
+            .to(torch.float32, copy=True)
+            .requires_grad_(True)
+        )
+        probe_rgb = decode_wan(vae, leaf, output_type="tensor", enable_grad=True)
+        probe_rgb.mean().backward()
+        direct_grad_ok = bool(
+            leaf.grad is not None
+            and torch.isfinite(leaf.grad).all()
+            and float(leaf.grad.abs().max()) > 0.0
+        )
+        del probe_rgb, leaf
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         refined, refine_info = refine_stages(
             vae,
             perturbed,

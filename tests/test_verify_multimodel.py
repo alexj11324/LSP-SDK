@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 import lsp
 from lsp.contracts import MODELS, Capability, Inputs, Request
 from lsp.specs import (
+    _WAN22_TI2V_PINNED_MODEL,
     WAN22_TI2V_CODEC,
     get_adapter_factory,
     get_attention_adapter,
@@ -48,8 +50,11 @@ if HAS_WAN:
         WanAttentionAdapter,
         WanDenoiserAdapter,
         WanPipelineAdapter,
+        WanSchedulePlan,
         register_wan_models,
         wan22_model,
+        wan_complete_holes,
+        wan_scheduled_context,
     )
     from lsp.attention import boost_text_kv, trajectory_attention
     from lsp.dataset import load_jsonl
@@ -236,9 +241,36 @@ if HAS_WAN:
 
     def _make_fake_wan22_pipe(*, num_layers: int = 2) -> WanPipeline:
         vocab = (
+            "A",
             "a",
+            "bright",
             "glowing",
             "red",
+            "sports",
+            "car",
+            "driving",
+            "forward",
+            "away",
+            "from",
+            "the",
+            "camera",
+            "down",
+            "sunlit",
+            "coastal",
+            "highway",
+            "beside",
+            "sparkling",
+            "blue",
+            "ocean,",
+            "steady",
+            "rear",
+            "tracking",
+            "camera,",
+            "crisp",
+            "daylight,",
+            "cinematic",
+            "24fps",
+            "film",
             "lantern",
             "drifting",
             "smoothly",
@@ -382,6 +414,32 @@ class Wan22BuiltinRegistrationAndPurityTests(unittest.TestCase):
             WanPipelineAdapter,
         )
         self.assertEqual(lsp.MODELS[WAN22_KEY], WAN22_TI2V_MODEL)
+        # Single source of truth: adapters/wan aliases specs definitions directly.
+        self.assertIs(WAN22_TI2V_MODEL, _WAN22_TI2V_PINNED_MODEL)
+        from lsp.adapters import wan as wan_mod
+
+        self.assertIs(wan_mod.WAN22_TI2V_CODEC, WAN22_TI2V_CODEC)
+
+    def test_colab_bundle_includes_nested_adapters_subpackage(self) -> None:
+        colab_spec = importlib.util.spec_from_file_location(
+            "lsp_colab_bundle_test", ROOT / "scripts" / "colab.py"
+        )
+        assert colab_spec is not None and colab_spec.loader is not None
+        colab = importlib.util.module_from_spec(colab_spec)
+        colab_spec.loader.exec_module(colab)
+        with tempfile.TemporaryDirectory() as tmp:
+            archive_path = Path(tmp) / "sdk.zip"
+            colab.bundle(archive_path, root=ROOT)
+            with zipfile.ZipFile(archive_path) as zf:
+                names = set(zf.namelist())
+        for expected in (
+            "src/lsp/adapters/__init__.py",
+            "src/lsp/adapters/base.py",
+            "src/lsp/adapters/h3.py",
+            "src/lsp/adapters/wan.py",
+        ):
+            self.assertIn(expected, names)
+        self.assertFalse(any("__pycache__" in name for name in names))
 
 
 @unittest.skipUnless(HAS_WAN, "requires torch, diffusers, and transformers")
@@ -482,6 +540,93 @@ class RuntimeExternalAttentionSlotNormalizationTests(unittest.TestCase):
         self.assertTrue(res_both.metrics["external_attention"])
         self.assertEqual(res_both.metrics["attention_events"].count((0, 1)), 3)
 
+        # 4. External attn1 (trajectory_attention, cond_only=True) -> 1 pass under CFG
+        with trajectory_attention(
+            self.pipe,
+            layers=(1,),
+            start=0,
+            stop=1,
+            keys=[(0, 4, 6)],
+            path=[(0.25, 0.5), (0.75, 0.5)],
+            sigma_patch=1.5,
+            strength=1.5,
+            cond_only=True,
+        ):
+            res_cond = self.runtime.execute(self.request, hook=noop)
+        self.assertTrue(res_cond.metrics["external_attention"])
+        self.assertEqual(res_cond.metrics["attention_events"], [(0, 1)])
+        self.assertFalse(hasattr(self.pipe, "_lsp_attention_cond_only_slots"))
+
+        # 5. Composed cond_only=True attn1 + attn2 on SAME (step=0, layer=1) -> 1 + 1 = 2 events
+        with (
+            trajectory_attention(
+                self.pipe,
+                layers=(1,),
+                start=0,
+                stop=1,
+                keys=[(0, 4, 6)],
+                path=[(0.25, 0.5), (0.75, 0.5)],
+                sigma_patch=1.5,
+                strength=1.5,
+                cond_only=True,
+            ),
+            boost_text_kv(
+                self.pipe,
+                prompt=self.prompt,
+                phrase="red lantern",
+                layers=(1,),
+                start=0,
+                stop=1,
+                mask=mask,
+                copies=2.0,
+            ),
+        ):
+            res_cond_both = self.runtime.execute(self.request, hook=noop)
+        self.assertTrue(res_cond_both.metrics["external_attention"])
+        self.assertEqual(res_cond_both.metrics["attention_events"].count((0, 1)), 2)
+        self.assertFalse(hasattr(self.pipe, "_lsp_attention_cond_only_slots"))
+
+    def test_wan_denoiser_post_step_clock_and_zero_channel_fail_closed(self) -> None:
+        denoiser = WanDenoiserAdapter()
+        pipe = _make_fake_wan22_pipe(num_layers=2)
+        pipe.scheduler.set_timesteps(4)
+        sample = torch.randn(1, 48, 5, 16, 24)
+
+        # Valid post-step callback progression reaches exact terminal sigma == 0.0.
+        for idx, t in enumerate(pipe.scheduler.timesteps):
+            pipe.scheduler.step(torch.zeros_like(sample), t, sample)
+            clock = denoiser.step_clock(pipe, idx, t, {"latents": sample})
+            self.assertEqual(clock.step, idx)
+            self.assertAlmostEqual(
+                clock.sigma, float(pipe.scheduler.sigmas[idx + 1]), places=6
+            )
+            if idx == len(pipe.scheduler.timesteps) - 1:
+                self.assertEqual(clock.sigma, 0.0)
+                self.assertIsNone(clock.next_sigma)
+
+        # Desynced step_index or unpopulated sigmas in post-step callback must fail closed.
+        pipe.scheduler.set_timesteps(4)
+        with self.assertRaisesRegex(RuntimeError, "unexpected scheduler step index"):
+            denoiser.step_clock(
+                pipe, 0, pipe.scheduler.timesteps[0], {"latents": sample}
+            )
+        pipe.scheduler._step_index = 3
+        with self.assertRaisesRegex(RuntimeError, "unexpected scheduler step index"):
+            denoiser.step_clock(
+                pipe, 0, pipe.scheduler.timesteps[0], {"latents": sample}
+            )
+        fresh = SimpleNamespace(
+            scheduler=UniPCMultistepScheduler(
+                prediction_type="flow_prediction", use_flow_sigmas=True
+            )
+        )
+        with self.assertRaisesRegex(RuntimeError, "unexpected scheduler step index"):
+            denoiser.step_clock(fresh, 0, 500.0, {"latents": sample})
+
+        # Zero-channel latent grid must fail closed in unpack_latents.
+        with self.assertRaisesRegex(ValueError, "C>0"):
+            denoiser.unpack_latents(torch.zeros(1, 0, 5, 16, 24))
+
     def test_expected_slot_counts_rejects_unknown_target(self) -> None:
         fake_pipe = SimpleNamespace(
             do_classifier_free_guidance=True,
@@ -571,6 +716,13 @@ class VerifyMultimodelRunnerTests(unittest.TestCase):
             self.assertTrue(holes_check["expand_timesteps"])
             self.assertEqual(holes_check["locked_cell_diff"], 0.0)
             self.assertGreater(holes_check["hole_changed_max"], 0.0)
+            self.assertTrue(holes_check["hole_contrast"]["passed"])
+            self.assertGreaterEqual(
+                holes_check["hole_contrast"]["contrast_ratio"], 0.50
+            )
+            self.assertLessEqual(
+                holes_check["hole_contrast"]["boundary_seam_mae_max"], 25.0
+            )
             self.assertTrue(holes_check["quality"]["passed"])
             self.assertTrue((out_dir / "holes" / "review" / "compare.mp4").is_file())
 
@@ -613,6 +765,140 @@ class VerifyMultimodelRunnerTests(unittest.TestCase):
             sft_line = json.loads(sft_path.read_text(encoding="utf-8").strip())
             self.assertEqual(len(sft_line["messages"]), 3)
             self.assertGreater(sft_line["reward"], 0.0)
+
+    def test_expand_timesteps_align_drift_preserves_hole_contrast_and_unipc_order(
+        self,
+    ) -> None:
+        from unittest.mock import patch
+
+        pipe = _make_fake_wan22_pipe(num_layers=2)
+        # 9f -> 3 latent frames, 64x64 @ spatial_scale=16 -> 4x4 latents
+        pipe.vae = None
+        source = torch.randn(1, 48, 3, 4, 4) * 2.5 + 0.4
+        target_hole = torch.randn(1, 48, 1, 4, 4) * 2.5 + 0.4
+
+        # 1. Zero-drift perfect flow model (v = -x0 on locked t=0, v = (x - target)/sigma on hole):
+        #    Even with align_drift=True, hole contrast must NOT collapse to 0.37x fog!
+        def perfect_flow(hidden_states, timestep, **kwargs):
+            vel = torch.empty_like(hidden_states)
+            sigma = float(pipe.scheduler.sigmas[pipe.scheduler.step_index or 0].item())
+            # Locked frames 0 and 2 sit at clean t=0 -> flow model predicts v = -x0
+            vel[:, :, 0:1] = -hidden_states[:, :, 0:1]
+            vel[:, :, 2:3] = -hidden_states[:, :, 2:3]
+            # Hole frame 1 at active sigma -> exact target flow velocity (x - x0_target)/sigma
+            denom = max(sigma, 1e-6)
+            vel[:, :, 1:2] = (hidden_states[:, :, 1:2] - target_hole) / denom
+            return (vel,)
+
+        plan_align = wan_complete_holes(source, (1, 2), seed=9, align_drift=True)
+        with (
+            patch.object(pipe.transformer, "forward", side_effect=perfect_flow),
+            wan_scheduled_context(pipe, plan_align, start=0) as info_align,
+        ):
+            out_align = pipe(
+                prompt="A bright red sports car driving forward",
+                negative_prompt="blurry dark",
+                height=64,
+                width=64,
+                num_frames=9,
+                num_inference_steps=10,
+                guidance_scale=1.0,
+                output_type="latent",
+                generator=torch.Generator().manual_seed(9),
+            ).frames
+        self.assertTrue(all(s["locked_cell_diff"] == 0.0 for s in info_align["steps"]))
+        hole_std = float(out_align[:, :, 1:2].std().item())
+        target_std = float(target_hole.std().item())
+        self.assertGreaterEqual(hole_std, 0.98 * target_std)
+
+        # 2. Binary {0, 1} holes preserve 2nd-order UniPC (lower_order_nums > 0, unlocked_delta == 0.0)
+        plan_binary = wan_complete_holes(source, (1, 2), seed=9, align_drift=False)
+        observed_orders: list[int] = []
+
+        def record_order(p, i, t, values):
+            observed_orders.append(int(p.scheduler.lower_order_nums))
+            return {}
+
+        with wan_scheduled_context(pipe, plan_binary, start=0) as info_bin:
+            pipe(
+                prompt="A bright red sports car driving forward",
+                negative_prompt="blurry dark",
+                height=64,
+                width=64,
+                num_frames=9,
+                num_inference_steps=4,
+                guidance_scale=5.0,
+                output_type="latent",
+                generator=torch.Generator().manual_seed(9),
+                callback_on_step_end=record_order,
+                callback_on_step_end_tensor_inputs=["latents"],
+            )
+        self.assertTrue(all(s["unlocked_delta"] == 0.0 for s in info_bin["steps"]))
+        self.assertTrue(all(s["locked_cell_diff"] == 0.0 for s in info_bin["steps"]))
+        self.assertGreater(max(observed_orders), 0)
+
+        # 3. Partial 0 < g < 1 schedule still resets UniPC (unlocked_delta > 0, lower_order_nums == 0)
+        partial_sched = torch.zeros(3, 4, 4, dtype=torch.float32)
+        partial_sched[1] = 0.5
+        partial_sched[2] = 1.0
+        plan_partial = WanSchedulePlan(source=source, schedule=partial_sched, seed=9)
+        partial_orders: list[int] = []
+
+        def record_partial(p, i, t, values):
+            partial_orders.append(int(p.scheduler.lower_order_nums))
+            return {}
+
+        with wan_scheduled_context(pipe, plan_partial, start=0) as info_part:
+            pipe(
+                prompt="A bright red sports car driving forward",
+                negative_prompt="blurry dark",
+                height=64,
+                width=64,
+                num_frames=9,
+                num_inference_steps=4,
+                guidance_scale=5.0,
+                output_type="latent",
+                generator=torch.Generator().manual_seed(9),
+                callback_on_step_end=record_partial,
+                callback_on_step_end_tensor_inputs=["latents"],
+            )
+        self.assertTrue(all(s["unlocked_delta"] > 0.0 for s in info_part["steps"]))
+        self.assertEqual(partial_orders, [0, 0, 0, 0])
+
+    def test_hole_contrast_and_boundary_seam_gate_fails_closed(self) -> None:
+        import numpy as np
+        from PIL import Image
+
+        # Smooth 17-frame clip with high contrast (~55 std) across all frames -> passes
+        xx = np.linspace(20.0, 220.0, 64, dtype=np.float32)[None, :]
+        grad = np.repeat(xx, 64, axis=0)
+        good_frames = [
+            Image.fromarray(
+                np.stack([grad, grad * 0.9, grad * 0.8], axis=-1)
+                .clip(0, 255)
+                .astype(np.uint8)
+            )
+            for _ in range(17)
+        ]
+        good = verify_multimodel._assess_hole_contrast(good_frames, (1, 4))
+        self.assertTrue(good["passed"])
+        self.assertGreaterEqual(good["contrast_ratio"], 0.99)
+
+        # Collapsed 0.37x grey fog inside hole frames (indices 1..12) -> fails closed!
+        fog = (128.0 + 0.35 * (grad - 120.0)).clip(0, 255).astype(np.uint8)
+        fog_img = Image.fromarray(np.stack([fog, fog, fog], axis=-1))
+        fog_frames = [good_frames[0], *[fog_img] * 12, *good_frames[13:]]
+        bad_fog = verify_multimodel._assess_hole_contrast(fog_frames, (1, 4))
+        self.assertFalse(bad_fog["passed"])
+        self.assertLess(bad_fog["contrast_ratio"], 0.50)
+
+        # High contrast but >25 luma jump seam cliff at hole boundary -> fails closed!
+        inverted = (255.0 - grad).clip(0, 255).astype(np.uint8)
+        inv_img = Image.fromarray(np.stack([inverted, inverted, inverted], axis=-1))
+        cliff_frames = [good_frames[0], *[inv_img] * 12, *good_frames[13:]]
+        bad_cliff = verify_multimodel._assess_hole_contrast(cliff_frames, (1, 4))
+        self.assertFalse(bad_cliff["passed"])
+        self.assertGreater(bad_cliff["boundary_seam_mae_max"], 25.0)
 
 
 if __name__ == "__main__":

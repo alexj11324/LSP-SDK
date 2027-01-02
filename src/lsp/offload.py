@@ -770,24 +770,42 @@ def _apply_transformer_offload(
     stager = None
     forward_safe_prefix = resident_blocks
     backward_safe_prefix = resident_blocks
-    if (
-        not _same_device(onload_device, offload_device)
-        and vae_bytes > 0
-        and resident_blocks > 0
-    ):
-        backward_extra = round(DEFAULT_VAE_BACKWARD_EXTRA_GIB * _GIB)
-        forward_coexist_budget = max(0, plan["budget_bytes"] - vae_bytes)
-        if plan["resident_bytes"] + vae_bytes > plan["budget_bytes"]:
-            forward_safe_prefix = _prefix_fitting_budget(
-                non_block_bytes, block_sizes[:resident_blocks], forward_coexist_budget
-            )
-        if plan["resident_bytes"] + vae_bytes + backward_extra > plan["budget_bytes"]:
-            # During FP32 Video-VAE or Audio-VAE autograd backward the transformer is
-            # idle; yielding all resident blocks via the zero-copy CPU reference stager
-            # takes <1 ms and gives full VRAM headroom on tight GPUs while keeping all
-            # resident blocks on GPU during DiT.
+    if not _same_device(onload_device, offload_device) and resident_blocks > 0:
+        if mode == "full_gpu":
+            # Keep all resident blocks on GPU during DiT (zero per-block hooks/overhead),
+            # but always attach a zero-copy CPU-reference stager (backward_safe_prefix=0)
+            # so entering video_vae (especially FP32 720p backward) yields all resident
+            # DiT blocks to CPU (<1 ms) and enter_phase("dit") restores them cleanly.
+            if (
+                vae_bytes > 0
+                and plan["resident_bytes"] + vae_bytes > plan["budget_bytes"]
+            ):
+                forward_coexist_budget = max(0, plan["budget_bytes"] - vae_bytes)
+                forward_safe_prefix = _prefix_fitting_budget(
+                    non_block_bytes,
+                    block_sizes[:resident_blocks],
+                    forward_coexist_budget,
+                )
             backward_safe_prefix = 0
-        backward_safe_prefix = min(backward_safe_prefix, forward_safe_prefix)
+        elif vae_bytes > 0:
+            backward_extra = round(DEFAULT_VAE_BACKWARD_EXTRA_GIB * _GIB)
+            forward_coexist_budget = max(0, plan["budget_bytes"] - vae_bytes)
+            if plan["resident_bytes"] + vae_bytes > plan["budget_bytes"]:
+                forward_safe_prefix = _prefix_fitting_budget(
+                    non_block_bytes,
+                    block_sizes[:resident_blocks],
+                    forward_coexist_budget,
+                )
+            if (
+                plan["resident_bytes"] + vae_bytes + backward_extra
+                > plan["budget_bytes"]
+            ):
+                # During FP32 Video-VAE or Audio-VAE autograd backward the transformer is
+                # idle; yielding all resident blocks via the zero-copy CPU reference stager
+                # takes <1 ms and gives full VRAM headroom on tight GPUs while keeping all
+                # resident blocks on GPU during DiT.
+                backward_safe_prefix = 0
+            backward_safe_prefix = min(backward_safe_prefix, forward_safe_prefix)
         if backward_safe_prefix < resident_blocks:
             stager = _ResidentBlockStager(
                 block_list[backward_safe_prefix:resident_blocks],

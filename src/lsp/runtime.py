@@ -122,6 +122,7 @@ def _expected_external_attention_counts(pipe, reg) -> Counter:
         attn = get_attention_adapter(reg.key)
         cfg_capable = bool(attn is not None and attn.capabilities.supports_cfg_passes)
     cfg = cfg_capable and bool(getattr(pipe, "do_classifier_free_guidance", False))
+    cond_only_slots = getattr(pipe, "_lsp_attention_cond_only_slots", ()) or ()
     expected: Counter = Counter()
     for slot in pipe._lsp_attention_slots:
         if isinstance(slot, tuple) and len(slot) == 3 and isinstance(slot[0], str):
@@ -129,14 +130,14 @@ def _expected_external_attention_counts(pipe, reg) -> Counter:
             if target == "attn2":
                 passes = 1
             elif target == "attn1":
-                passes = 2 if cfg else 1
+                passes = 1 if slot in cond_only_slots else (2 if cfg else 1)
             else:
                 raise RuntimeError(
                     f"unsupported external attention slot target: {target!r}"
                 )
             expected[(step, layer)] += passes
         else:
-            expected[slot] += 2 if cfg else 1
+            expected[slot] += 1 if slot in cond_only_slots else (2 if cfg else 1)
     return expected
 
 

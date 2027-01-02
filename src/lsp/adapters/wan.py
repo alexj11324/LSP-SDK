@@ -72,60 +72,29 @@ from ..regions import (
 )
 from ..scene import Sample
 from ..specs import (
-    MINUS_ONE_TO_ONE_PIXEL_NORM,
+    _WAN22_TI2V_PINNED_MODEL,
+    WAN22_TI2V_CODEC,
     AttentionCapabilities,
-    CodecSpec,
     ModelRegistration,
     PreparedStep,
     StepClock,
+    _wan22_capabilities,
     get_codec,
     is_registered_model,
     model_with_frames,
     register_model,
 )
 
-WAN22_KEY = "wan22-ti2v-5b"
-WAN22_REPO = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
-WAN22_REVISION = "b8fff7315c768468a5333511427288870b2e9635"
-WAN22_LICENSE = "Apache-2.0"
+WAN22_TI2V_MODEL = _WAN22_TI2V_PINNED_MODEL
+WAN22_KEY = WAN22_TI2V_CODEC.name
+WAN22_REPO = WAN22_TI2V_MODEL.id
+WAN22_REVISION = WAN22_TI2V_MODEL.revision
+WAN22_LICENSE = WAN22_TI2V_MODEL.license
 
 _WAN_MAX_PATCH_TOKENS = 31 * 22 * 40
 _WAN_DENSE_BIAS_LIMIT = 4096
 _WAN_QUERY_CHUNK_SIZE = 64
 _WAN_MAX_HISTORY = 30
-
-WAN22_TI2V_CODEC = CodecSpec(
-    name=WAN22_KEY,
-    fps=24,
-    latent_channels=48,
-    spatial_compression=16,
-    temporal_compression=4,
-    patch_size=(1, 2, 2),
-    min_frames=17,
-    max_frames=121,
-    default_frames=49,
-    variable_duration=True,
-    supported_resolutions=((384, 256), (832, 480), (1280, 704)),
-    native_resolution=(1280, 704),
-    pixel_norm=MINUS_ONE_TO_ONE_PIXEL_NORM,
-    vae_channels_attr="z_dim",
-    vae_stats_source="config_mean_std",
-    pixel_unshuffle_factor=1,
-    stem_taps=1,
-    stem_clip_length=None,
-    audio=None,
-    velocity_direction="noise",
-)
-
-WAN22_TI2V_MODEL = Model(
-    id=WAN22_REPO,
-    revision=WAN22_REVISION,
-    adapter="wan22-ti2v-5b@0.1.0",
-    layout="BCTHW",
-    frames=49,
-    scheduler="UniPCMultistepScheduler",
-    license=WAN22_LICENSE,
-)
 
 WAN22_OFFLOAD_SPEC = OffloadSpec(
     phases=("text_encoder", "dit", "video_vae"),
@@ -178,20 +147,6 @@ def wan22_model(
         return model_with_frames(WAN22_KEY, frames=frames, seconds=seconds, exact=exact)
     resolved = WAN22_TI2V_CODEC.snap_frames(frames=frames, seconds=seconds, exact=exact)
     return WAN22_TI2V_MODEL.model_copy(update={"frames": resolved})
-
-
-def _wan22_capabilities(model: Model, *, backend: str = "local") -> dict[str, Any]:
-    local = backend == "local"
-    return {
-        "keyframes": ["first_frame"],
-        "semantic_pictures": False,
-        "native_reference_images": 0,
-        "calibrated_views": False,
-        "resume_workflows": ["t2v-text-only"] if local else [],
-        "int8_offload": False,
-        "audio": False,
-        "audio_hooks": False,
-    }
 
 
 def reset_unipc_state(scheduler: Any) -> None:
@@ -543,11 +498,12 @@ class WanDenoiserAdapter:
         checked(latents, latents)
         if (
             latents.shape[0] != 1
+            or latents.shape[1] <= 0
             or latents.shape[3] % 2 != 0
             or latents.shape[4] % 2 != 0
         ):
             raise ValueError(
-                f"unsupported Wan latent shape {tuple(latents.shape)}; expected B=1 and even H, W"
+                f"unsupported Wan latent shape {tuple(latents.shape)}; expected B=1, C>0, and even H, W"
             )
         if request is not None:
             expected = getattr(request, "latent_shape", None)
@@ -616,17 +572,35 @@ class WanDenoiserAdapter:
 
         t_scalar = _extract_timestep_scalar(timestep) if timestep is not None else None
 
-        if has_active_schedule:
-            post_step = (
-                isinstance(values, Mapping)
-                and "latents" in values
-                and getattr(scheduler, "step_index", None) == step_index + 1
-                and step_index + 1 < len(sigmas)
-            )
-            sigma_idx = step_index + 1 if post_step else step_index
+        is_post_step = isinstance(values, Mapping) and "latents" in values
+        if is_post_step:
+            if (
+                not has_active_schedule
+                or getattr(scheduler, "step_index", None) != step_index + 1
+                or step_index + 1 >= len(sigmas)
+            ):
+                raise RuntimeError("unexpected scheduler step index")
+            sigma_idx = step_index + 1
             sigma = float(sigmas[sigma_idx])
             next_sigma = (
                 float(sigmas[sigma_idx + 1]) if sigma_idx + 1 < len(sigmas) else None
+            )
+            if t_scalar is None:
+                if timesteps is not None and step_index < len(timesteps):
+                    t_scalar = float(timesteps[step_index])
+                else:
+                    t_scalar = sigma * num_train
+            if total_steps is None:
+                if timesteps is not None:
+                    total_steps = len(timesteps)
+                elif getattr(scheduler, "num_inference_steps", None) is not None:
+                    total_steps = int(scheduler.num_inference_steps)
+                else:
+                    total_steps = max(0, len(sigmas) - 1)
+        elif has_active_schedule:
+            sigma = float(sigmas[step_index])
+            next_sigma = (
+                float(sigmas[step_index + 1]) if step_index + 1 < len(sigmas) else None
             )
             if t_scalar is None:
                 if timesteps is not None and step_index < len(timesteps):
@@ -963,7 +937,9 @@ def wan_scheduled_context(
         locked_dev = locked_cells.to(device=z_model_next.device)
 
         model_f = z_model_next.float()
-        z_next_f = prev_f + g_dev * (model_f - prev_f)
+        z_next_f = torch.where(
+            g_dev == 1.0, model_f, prev_f + g_dev * (model_f - prev_f)
+        )
         anchor_val_f = (
             src_f
             if step_use_expand or next_sigma == 0.0
@@ -982,6 +958,15 @@ def wan_scheduled_context(
                 if align_mask_5d is not None
                 else (locked_dev if locked_dev.any() else None)
             )
+            if step_use_expand and mask is not None:
+                # Under expand_timesteps=True, locked cells sit at clean t=0 (x=x0),
+                # where a flow-matching model predicts v(x0, 0) = -x0 and UniPC steps
+                # them to (1 + delta_sigma) * x0 even at zero drift. Never measure
+                # affine drift on locked cells; only align when explicit unlocked cells
+                # are present in align_mask_5d (matching noise level g * next_sigma).
+                mask = mask & ~locked_dev
+                if not mask.any():
+                    mask = None
             if mask is not None:
                 z_next_f = _align_affine_from_probe(
                     z_next_f,
@@ -998,7 +983,19 @@ def wan_scheduled_context(
         checked(z_model_next, z_next)
 
         step_delta = float((z_next.float() - model_f).abs().mean())
-        if step_delta > 0.0:
+        unlocked_dev = ~locked_dev
+        unlocked_delta = (
+            float(
+                (z_next.float() - model_f)
+                .abs()
+                .masked_select(unlocked_dev)
+                .mean()
+                .item()
+            )
+            if unlocked_dev.any()
+            else 0.0
+        )
+        if unlocked_delta > 0.0:
             reset_unipc_state(scheduler)
 
         locked_diff = (
@@ -1020,6 +1017,7 @@ def wan_scheduled_context(
                 "expand_timesteps": step_use_expand,
                 "timestep_shape": last_timestep_shape,
                 "step_delta": step_delta,
+                "unlocked_delta": unlocked_delta,
                 "locked_cell_diff": locked_diff,
             }
         )
@@ -1914,18 +1912,31 @@ def _install_wan_processors(attn_modules: Mapping[WanAttention, int], steer_fn):
 
 
 def _claim_wan_attention_slots(
-    hooks: ExitStack, pipe: Any, expected: set[tuple[str, int, int]]
+    hooks: ExitStack,
+    pipe: Any,
+    expected: set[tuple[str, int, int]],
+    *,
+    cond_only: bool = False,
 ):
     if not hasattr(pipe, "_lsp_attention_events"):
         pipe._lsp_attention_events = []
         pipe._lsp_attention_slots = set()
+        pipe._lsp_attention_cond_only_slots = set()
         hooks.callback(delattr, pipe, "_lsp_attention_events")
         hooks.callback(delattr, pipe, "_lsp_attention_slots")
+        hooks.callback(delattr, pipe, "_lsp_attention_cond_only_slots")
+    elif not hasattr(pipe, "_lsp_attention_cond_only_slots"):
+        pipe._lsp_attention_cond_only_slots = set()
+        hooks.callback(delattr, pipe, "_lsp_attention_cond_only_slots")
     active = getattr(pipe, "_lsp_attention_slots", None)
     if active is None or active & expected:
         raise RuntimeError("attention context already active for this step and layer")
     active.update(expected)
     hooks.callback(active.difference_update, expected)
+    cond_slots = getattr(pipe, "_lsp_attention_cond_only_slots", None)
+    if cond_only and cond_slots is not None:
+        cond_slots.update(expected)
+        hooks.callback(cond_slots.difference_update, expected)
     return pipe._lsp_attention_events, active
 
 
@@ -2643,7 +2654,7 @@ class WanAttentionAdapter:
 
         with ExitStack() as hooks:
             pipe_events, active_slots = _claim_wan_attention_slots(
-                hooks, pipe, expected_slots
+                hooks, pipe, expected_slots, cond_only=cond_only
             )
             ctx_hook = hooks.enter_context(_install_cache_context_observer(model))
 
@@ -3197,7 +3208,7 @@ class WanAttentionAdapter:
 
         with ExitStack() as hooks:
             pipe_events, active_slots = _claim_wan_attention_slots(
-                hooks, pipe, expected_slots
+                hooks, pipe, expected_slots, cond_only=True
             )
             ctx_hook = hooks.enter_context(_install_cache_context_observer(model))
 
