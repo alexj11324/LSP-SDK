@@ -261,3 +261,23 @@ class H3CheckpointTests(unittest.TestCase):
         result = self.runtime.execute(self.request)
         self.assertEqual(len(self.inputs), 4)
         self.assertEqual(len(result.frames), 124)
+
+    def test_resume_uses_stamped_pipe_weights_source_and_int8_over_env(self):
+        import os
+
+        from lsp.community import community_source
+
+        self.fresh_runtime()
+        digest = pause(self.runtime, self.request, self.path, after_step=1)
+        self.fresh_runtime()
+        self.pipe._lsp_weights_source = community_source()
+        self.pipe._lsp_int8_offload = True
+        with patch.dict(os.environ, {"LSP_H3_COMMUNITY_ONLY": "0"}):
+            result = resume(
+                self.runtime,
+                self.request,
+                self.path,
+                expected_digest=digest,
+            )
+        self.assertEqual(result.metrics["weights_source"], community_source())
+        self.assertIs(result.metrics["int8_offload"], True)

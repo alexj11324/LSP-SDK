@@ -1008,24 +1008,30 @@ class VaeParkingTests(unittest.TestCase):
             on_gpu_dit = sum(block_on_gpu.values())
             self.assertEqual(on_gpu_dit, 42)
 
-            # VAE forward (backward=False): yields only forward_blocks, keeps backward_only_blocks on GPU.
+            # VAE forward (backward=False): 4-phase coordinator yields ALL staged blocks
+            # via zero-copy stager.offload(backward=True) so 345f HD forward decode never OOMs.
             vae._lsp_ensure_onloaded(backward=False)
             self.assertEqual(vae.device, torch.device("cuda:0"))
             on_gpu_forward = sum(block_on_gpu.values())
-            self.assertLess(on_gpu_forward, 42)
+            self.assertEqual(on_gpu_forward, 0)
             free_forward = total_vram - (
                 non_block + on_gpu_forward * block_size + vae_bytes
             )
-            self.assertGreaterEqual(free_forward, round(12.0 * _GIB))
+            self.assertGreaterEqual(
+                free_forward,
+                round(
+                    (DEFAULT_VRAM_HEADROOM_GIB + DEFAULT_VAE_BACKWARD_EXTRA_GIB) * _GIB
+                ),
+            )
 
-            # VAE backward (backward=True) EVEN WHEN VAE IS ALREADY ON CUDA:
-            # yields backward_only_blocks and empties cache, guaranteeing >= 20 GiB free beyond vae_bytes!
+            # VAE backward (backward=True) when already yielded & on CUDA is an O(1) no-op
+            # that preserves 0 resident blocks and full >= 20 GiB VRAM headroom.
             caches_before = len(empty_cache_calls)
             vae._lsp_ensure_onloaded(backward=True)
             self.assertEqual(vae.device, torch.device("cuda:0"))
-            self.assertEqual(len(empty_cache_calls), caches_before + 1)
+            self.assertEqual(len(empty_cache_calls), caches_before)
             on_gpu_backward = sum(block_on_gpu.values())
-            self.assertLess(on_gpu_backward, on_gpu_forward)
+            self.assertEqual(on_gpu_backward, 0)
             free_backward = total_vram - (
                 non_block + on_gpu_backward * block_size + vae_bytes
             )
@@ -1035,16 +1041,480 @@ class VaeParkingTests(unittest.TestCase):
                     (DEFAULT_VRAM_HEADROOM_GIB + DEFAULT_VAE_BACKWARD_EXTRA_GIB) * _GIB
                 ),
             )
-            self.assertGreaterEqual(
-                free_backward - free_forward,
-                round((DEFAULT_VAE_BACKWARD_EXTRA_GIB - 0.6) * _GIB),
-            )
 
             # Next DiT step automatically restores ALL 42/50 resident blocks to GPU!
             with torch.no_grad():
                 real_tr(torch.zeros(1, 4))
             self.assertEqual(vae.device, torch.device("cpu"))
             self.assertEqual(sum(block_on_gpu.values()), 42)
+
+    def test_four_phase_coordinator_hooks_all_entry_points_and_is_mutually_exclusive(
+        self,
+    ):
+        vae, vae_state = self._make_tracked_vae()
+        events = []
+
+        class _TrackedAudioVAE(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._dev = torch.device("cuda:0")
+                self.encoder = torch.nn.Conv1d(1, 2, 1)
+                self.dec_in_proj = torch.nn.Conv1d(2, 2, 1)
+                self.decoder = torch.nn.Conv1d(2, 1, 1)
+
+            @property
+            def device(self):
+                return self._dev
+
+            def to(self, *args, **kwargs):
+                target = kwargs.get("device") or (
+                    args[0]
+                    if args and isinstance(args[0], (str, torch.device))
+                    else None
+                )
+                if target is not None:
+                    dev = torch.device(target)
+                    if dev.type == "cuda" and dev.index is None:
+                        dev = torch.device("cuda:0")
+                    self._dev = dev
+                    events.append(f"audio_vae.to({dev.type})")
+                return self
+
+            def forward(self, x):
+                return self.decoder(self.dec_in_proj(self.encoder(x)))
+
+        audio_vae = _TrackedAudioVAE().eval().requires_grad_(False)
+        text_encoder = torch.nn.Linear(4, 4).eval().requires_grad_(False)
+        transformer = torch.nn.Linear(4, 4).eval().requires_grad_(False)
+
+        orig_vae_to = vae.to
+
+        def tracked_vae_to(*args, **kwargs):
+            res = orig_vae_to(*args, **kwargs)
+            events.append(f"video_vae.to({vae_state['device'].type})")
+            return res
+
+        vae.to = tracked_vae_to
+
+        class _FakeStager:
+            def __init__(self):
+                self.on_gpu = True
+
+            def onload(self):
+                if not self.on_gpu:
+                    self.on_gpu = True
+                    events.append("stager.onload")
+                    return True
+                return False
+
+            def offload(self, *, backward=False):
+                if self.on_gpu:
+                    self.on_gpu = False
+                    events.append(f"stager.offload(backward={backward})")
+                    return True
+                return False
+
+        stager = _FakeStager()
+        pipe = SimpleNamespace(
+            vae=vae,
+            audio_vae=audio_vae,
+            text_encoder=text_encoder,
+            transformer=transformer,
+        )
+
+        with patch(
+            "lsp.offload._empty_cuda_cache",
+            side_effect=lambda _d: events.append("empty_cache"),
+        ):
+            _park_vae_during_dit(pipe, transformer, device="cuda:0", stager=stager)
+
+            # Invalid phase fails closed.
+            with self.assertRaises(ValueError):
+                pipe._lsp_enter_phase("bogus")
+
+            # 1. text_encoder forward parks BOTH video_vae and audio_vae and yields ALL staged blocks.
+            with torch.no_grad():
+                text_encoder(torch.zeros(1, 4))
+            self.assertEqual(
+                events,
+                [
+                    "video_vae.to(cpu)",
+                    "audio_vae.to(cpu)",
+                    "stager.offload(backward=True)",
+                    "empty_cache",
+                ],
+            )
+            self.assertEqual(vae.device, torch.device("cpu"))
+            self.assertEqual(audio_vae.device, torch.device("cpu"))
+            self.assertFalse(stager.on_gpu)
+
+            # 2. DiT forward onloads staged blocks while keeping VAEs parked.
+            events.clear()
+            with torch.no_grad():
+                transformer(torch.zeros(1, 4))
+            self.assertEqual(events, ["stager.onload"])
+            self.assertTrue(stager.on_gpu)
+
+            # 3. audio_vae.dec_in_proj triggers audio_vae phase (yields stager, onloads audio_vae).
+            events.clear()
+            with torch.no_grad():
+                audio_vae.dec_in_proj(torch.zeros(1, 2, 4))
+            self.assertEqual(
+                events,
+                [
+                    "stager.offload(backward=True)",
+                    "empty_cache",
+                    "audio_vae.to(cuda)",
+                ],
+            )
+            self.assertEqual(audio_vae.device, torch.device("cuda:0"))
+            self.assertEqual(vae.device, torch.device("cpu"))
+            self.assertFalse(stager.on_gpu)
+
+            # 4. video_vae decode parks audio_vae before onloading video_vae.
+            events.clear()
+            with torch.no_grad():
+                vae.decode(torch.zeros(1, 24, 7, 2, 2), return_dict=False)
+            self.assertEqual(
+                events,
+                [
+                    "audio_vae.to(cpu)",
+                    "empty_cache",
+                    "video_vae.to(cuda)",
+                ],
+            )
+            self.assertEqual(vae.device, torch.device("cuda:0"))
+            self.assertEqual(audio_vae.device, torch.device("cpu"))
+
+            # 5. audio_vae.encoder parks video_vae before onloading audio_vae.
+            events.clear()
+            with torch.no_grad():
+                audio_vae.encoder(torch.zeros(1, 1, 4))
+            self.assertEqual(
+                events,
+                [
+                    "video_vae.to(cpu)",
+                    "empty_cache",
+                    "audio_vae.to(cuda)",
+                ],
+            )
+            self.assertEqual(audio_vae.device, torch.device("cuda:0"))
+            self.assertEqual(vae.device, torch.device("cpu"))
+
+            # 6. DiT forward parks audio_vae and reloads stager.
+            events.clear()
+            with torch.no_grad():
+                transformer(torch.zeros(1, 4))
+            self.assertEqual(
+                events,
+                ["audio_vae.to(cpu)", "empty_cache", "stager.onload"],
+            )
+
+    def test_idempotent_attach_and_detach_h3_offload_clears_hooks_and_cycles(self):
+        import gc
+        import weakref
+
+        from lsp.offload import _ResidentBlockStager, detach_h3_offload
+
+        vae, _ = self._make_tracked_vae()
+        audio_vae = torch.nn.Conv1d(2, 2, 1).eval().requires_grad_(False)
+        text_encoder = torch.nn.Linear(4, 4).eval().requires_grad_(False)
+        transformer = torch.nn.Linear(4, 4).eval().requires_grad_(False)
+        block = torch.nn.Linear(4, 4).eval().requires_grad_(False)
+        stager = _ResidentBlockStager([block], onload_device="cuda:0")
+        pipe = SimpleNamespace(
+            vae=vae,
+            audio_vae=audio_vae,
+            text_encoder=text_encoder,
+            transformer=transformer,
+        )
+
+        # Idempotent attach: calling twice must NEVER duplicate hooks.
+        handles_1 = _park_vae_during_dit(
+            pipe, transformer, device="cuda:0", stager=stager
+        )
+        hook_counts_1 = (
+            len(transformer._forward_pre_hooks),
+            len(text_encoder._forward_pre_hooks),
+            len(vae._forward_pre_hooks),
+            len(audio_vae._forward_pre_hooks),
+        )
+        handles_2 = _park_vae_during_dit(
+            pipe, transformer, device="cuda:0", stager=stager
+        )
+        hook_counts_2 = (
+            len(transformer._forward_pre_hooks),
+            len(text_encoder._forward_pre_hooks),
+            len(vae._forward_pre_hooks),
+            len(audio_vae._forward_pre_hooks),
+        )
+        self.assertEqual(len(handles_1), len(handles_2))
+        self.assertEqual(hook_counts_1, hook_counts_2)
+        self.assertEqual(pipe._lsp_offload_handles, handles_2)
+
+        # Detach removes ALL hooks, clears coordinator attrs, and breaks reference cycles.
+        stager_ref = weakref.ref(stager)
+        detach_h3_offload(pipe)
+        self.assertEqual(len(transformer._forward_pre_hooks), 0)
+        self.assertEqual(len(text_encoder._forward_pre_hooks), 0)
+        self.assertEqual(len(vae._forward_pre_hooks), 0)
+        self.assertEqual(len(audio_vae._forward_pre_hooks), 0)
+        self.assertFalse(hasattr(pipe, "_lsp_enter_phase"))
+        self.assertFalse(hasattr(pipe, "_lsp_stager"))
+        self.assertFalse(hasattr(pipe, "_lsp_offload_handles"))
+        self.assertFalse(hasattr(vae, "_lsp_ensure_onloaded"))
+        self.assertFalse(hasattr(audio_vae, "_lsp_ensure_onloaded"))
+        del stager
+        gc.collect()
+        self.assertIsNone(stager_ref())
+
+    def test_resident_block_stager_atomic_rollback_and_all_tensor_checks(self):
+        from lsp.offload import _ResidentBlockStager
+
+        class _MultiTensorBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w1 = torch.nn.Parameter(torch.ones(4, 4), requires_grad=False)
+                self.w2 = torch.nn.Parameter(
+                    torch.full((4, 4), 2.0), requires_grad=False
+                )
+                self.register_buffer("buf", torch.full((4,), 3.0))
+
+        block = _MultiTensorBlock()
+        stager = _ResidentBlockStager(
+            [block], onload_device="meta", offload_device="cpu"
+        )
+        self.assertFalse(stager.is_on_device())
+
+        # Fail on w2.to("meta") mid-block: w1 MUST roll back cleanly to CPU (atomic per block).
+        real_to = torch.Tensor.to
+        calls = {"n": 0}
+
+        def fail_on_second(tensor, *args, **kwargs):
+            target = args[0] if args else kwargs.get("device")
+            if target is not None and torch.device(target).type == "meta":
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("simulated OOM mid-block")
+            return real_to(tensor, *args, **kwargs)
+
+        with (
+            patch.object(torch.Tensor, "to", fail_on_second),
+            self.assertRaisesRegex(RuntimeError, "simulated OOM"),
+        ):
+            stager.onload()
+
+        # Every parameter and buffer is cleanly back on CPU with intact values.
+        self.assertEqual(block.w1.device.type, "cpu")
+        self.assertEqual(block.w2.device.type, "cpu")
+        self.assertEqual(block.buf.device.type, "cpu")
+        self.assertTrue(torch.equal(block.w1, torch.ones(4, 4)))
+        self.assertFalse(stager.is_on_device())
+
+        # Half-moved block (param 0 on CPU, param 1 on meta) is still detected by offload()!
+        torch.utils.swap_tensors(
+            block.w2,
+            torch.nn.Parameter(torch.empty((4, 4), device="meta"), requires_grad=False),
+        )
+        self.assertFalse(stager.is_on_device())
+        self.assertTrue(stager.offload(backward=True))
+        self.assertEqual(block.w2.device.type, "cpu")
+        self.assertTrue(torch.equal(block.w2, torch.full((4, 4), 2.0)))
+
+        # Clean retry onloads ALL parameters and buffers atomically.
+        self.assertTrue(stager.onload())
+        self.assertTrue(stager.is_on_device())
+        self.assertEqual(block.w1.device.type, "meta")
+        self.assertEqual(block.w2.device.type, "meta")
+        self.assertEqual(block.buf.device.type, "meta")
+        self.assertTrue(stager.offload(backward=True))
+        self.assertEqual(block.w1.device.type, "cpu")
+        self.assertEqual(block.w2.device.type, "cpu")
+        self.assertEqual(block.buf.device.type, "cpu")
+
+    def test_runtime_lifecycle_error_recovery_audio_only_and_atomic_save(self):
+        import json
+        import stat
+
+        from PIL import Image
+
+        from lsp import MODELS, Capability, Inputs, Request, Runtime
+        from lsp.community import community_source
+        from lsp.runtime import Result
+
+        # 1. Runtime.close() & context manager detach offload, clear pipe, and empty CUDA cache.
+        model = MODELS["minimax-h3"]
+        rt = Runtime.local(model.id, model.revision)
+        vae, _ = self._make_tracked_vae()
+        tr = torch.nn.Linear(4, 4).eval().requires_grad_(False)
+        pipe = SimpleNamespace(
+            vae=vae, transformer=tr, components={"vae": vae, "tr": tr}
+        )
+        _park_vae_during_dit(pipe, tr, device="cuda:0")
+        rt.adapter.pipe = pipe
+        emptied = []
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.empty_cache", side_effect=lambda: emptied.append(True)),
+            rt,
+        ):
+            self.assertIs(rt.adapter.pipe, pipe)
+        self.assertIsNone(rt.adapter.pipe)
+        self.assertEqual(len(tr._forward_pre_hooks), 0)
+        self.assertGreaterEqual(len(emptied), 1)
+
+        # 2. Runtime._execute on exception offloads stranded state BEFORE verify and preserves original exc.
+        from diffusers import FlowMatchEulerDiscreteScheduler
+
+        qwen = MODELS["qwen-image"]
+        layer = torch.nn.Linear(2, 2).eval().requires_grad_(False)
+        sched = FlowMatchEulerDiscreteScheduler()
+        order = []
+        fake_pipe = SimpleNamespace(
+            components={"layer": layer},
+            scheduler=sched,
+            _lsp_enter_phase=lambda phase, **kw: order.append(f"phase:{phase}"),
+        )
+
+        class _ErrAdapter:
+            model = qwen
+
+            def load(self):
+                return fake_pipe
+
+            def generate(self, req, cb):
+                raise RuntimeError("original CUDA OOM")
+
+        rt_err = Runtime(_ErrAdapter())
+        cap = Capability(
+            schema_id="lsp.capability/v1",
+            id="err-test",
+            version="0.1.0",
+            sdk="0.1.0",
+            model=qwen,
+            steps=2,
+            program={"op": "renoise", "start": 0, "stop": 2, "strength": 0.5},
+        )
+        req = Request(
+            capability=cap,
+            inputs=Inputs(prompt="test", target_region=(0, 0, 1, 1)),
+            seed=1,
+            max_inference_steps=2,
+        )
+        orig_verify = rt_err._verify_weights
+        verify_calls = {"n": 0}
+
+        def failing_second_verify(p):
+            verify_calls["n"] += 1
+            if verify_calls["n"] == 1:
+                return orig_verify(p)
+            order.append("verify_fail")
+            raise RuntimeError("secondary verification crash")
+
+        with (
+            patch.object(rt_err, "_verify_weights", side_effect=failing_second_verify),
+            self.assertRaisesRegex(RuntimeError, "original CUDA OOM"),
+        ):
+            rt_err.execute(req)
+        self.assertEqual(order, ["phase:text_encoder", "verify_fail"])
+        self.assertTrue(rt_err._tainted)
+        with self.assertRaisesRegex(RuntimeError, "fresh runtime"):
+            rt_err.execute(req)
+
+        # 3. Audio-only hook (hook=None, audio_hook!=None) skips declarative video intervene!
+        from diffusers import MiniMaxH3Scheduler
+
+        h3 = MODELS["minimax-h3"]
+        h3_cap = Capability(
+            schema_id="lsp.capability/v1",
+            id="audio-only",
+            version="0.1.0",
+            sdk="0.1.0",
+            model=h3,
+            steps=2,
+            program={"op": "renoise", "start": 0, "stop": 2, "strength": 1.0},
+        )
+        h3_req = Request(
+            capability=h3_cap,
+            inputs=Inputs(prompt="test", target_region=(0, 0, 1, 1)),
+            seed=7,
+            max_inference_steps=2,
+        )
+        rt_audio = Runtime.local(h3.id, h3.revision, audio=True)
+        h3_sched = MiniMaxH3Scheduler()
+        h3_aud_sched = MiniMaxH3Scheduler(shift=3)
+        h3_pipe = SimpleNamespace(
+            components={"layer": layer},
+            scheduler=h3_sched,
+            audio_scheduler=h3_aud_sched,
+            blocks=SimpleNamespace(sub_blocks={"decode.audio": object()}),
+            _lsp_weights_source=community_source(),
+            _lsp_int8_offload=True,
+        )
+        rt_audio.adapter.pipe = h3_pipe
+        callback_updates = []
+
+        def fake_generate(request, callback, *, audio_latents=False):
+            h3_sched.set_timesteps(3)
+            h3_aud_sched.set_timesteps(3)
+            v = torch.zeros(request.latent_shape)
+            a = torch.zeros(2, 32, 207)
+            for i in range(2):
+                h3_sched._step_index = i + 1
+                h3_aud_sched._step_index = i + 1
+                upd = callback(
+                    h3_pipe,
+                    i,
+                    h3_sched.timesteps[i],
+                    {"latents": v, "audio_latents": a},
+                )
+                callback_updates.append(upd)
+            return (
+                [Image.new("RGB", (384, 256), "black") for _ in range(124)],
+                torch.zeros(2, 165600),
+                32000,
+            )
+
+        with (
+            patch.dict(os.environ, {"LSP_H3_COMMUNITY_ONLY": "0"}),
+            patch.object(rt_audio.adapter, "generate", side_effect=fake_generate),
+            patch(
+                "lsp.ops.intervene",
+                side_effect=AssertionError("must not renoise video"),
+            ),
+        ):
+            res = rt_audio.execute(
+                h3_req, audio_hook=lambda stereo, step, sigma, inputs: stereo + 0.25
+            )
+        self.assertTrue(all("latents" not in u for u in callback_updates))
+        self.assertTrue(all(e["delta"] == 0.0 for e in res.metrics["events"]))
+        self.assertTrue(all(e["delta"] > 0.0 for e in res.metrics["audio_events"]))
+        # Stamped pipe provenance takes precedence over mutated env!
+        self.assertEqual(res.metrics["weights_source"], community_source())
+        self.assertIs(res.metrics["int8_offload"], True)
+
+        # 4. Atomic Result.save: 0o600 run.json, allow_nan=False, and zero partial directory on error.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad = Result(
+                [Image.new("RGB", (16, 16))], {"bad": float("nan")}, h3.revision
+            )
+            bad_dir = root / "nan-run"
+            with self.assertRaises(ValueError):
+                bad.save(bad_dir)
+            self.assertFalse(bad_dir.exists())
+
+            good = Result([Image.new("RGB", (16, 16))], {"ok": 1}, h3.revision)
+            good_dir = root / "good-run"
+            media = good.save(good_dir)
+            self.assertEqual(media, good_dir / "image.png")
+            self.assertTrue(media.is_file())
+            self.assertEqual(
+                stat.S_IMODE((good_dir / "run.json").stat().st_mode), 0o600
+            )
+            self.assertEqual(json.loads((good_dir / "run.json").read_text())["ok"], 1)
+            with self.assertRaises(FileExistsError):
+                good.save(good_dir)
 
 
 class HybridOffloadIntegrationTests(unittest.TestCase):

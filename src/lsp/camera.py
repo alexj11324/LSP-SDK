@@ -227,9 +227,10 @@ def encoder_camera(
             plate = _fill(base, visible)
         else:
             reliable, taps = background
-            recover = reliable & (visible == 0)
+            recover = reliable.to(device=device) & (visible == 0)
             visible = visible + recover
-            plate = _fill(torch.where(recover, taps[delay], base), visible)
+            tap = taps[delay].to(device=device, dtype=torch.float32)
+            plate = _fill(torch.where(recover, tap, base), visible)
         moved = F.grid_sample(plate, coords, padding_mode="border", align_corners=False)
         uncovered = 1 - weight
         for distance, layer in layers:
@@ -367,7 +368,7 @@ def reframe(grid, foreground, disparity, offsets):
             plate, coords, mode="bicubic", padding_mode="border", align_corners=False
         )
         alpha = F.grid_sample(
-            visible.float(), coords, padding_mode="border", align_corners=False
+            visible.float(), coords, padding_mode="zeros", align_corners=False
         )
         result = torch.lerp(result, moved, torch.where(far == index, 1.0, alpha))
     result = torch.lerp(result, source, 0.72 * guard)

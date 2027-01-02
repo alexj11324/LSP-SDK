@@ -342,6 +342,9 @@ def prepare(
             sys.path.remove(old)
         src = str(root / "src")
         sys.path.insert(0, src)
+        for attr in ("last_traceback", "last_value", "last_exc"):
+            if hasattr(sys, attr):
+                setattr(sys, attr, None)
         for name in tuple(sys.modules):
             if name.partition(".")[0] in ("lsp", "lsp_client"):
                 del sys.modules[name]
@@ -408,11 +411,14 @@ def prepare(
         mode,
         community_source()["revision"],
         tuple(
-            hashlib.sha256((root / "src/lsp" / name).read_bytes()).digest()
-            for name in ("h3.py", "offload.py", "community.py")
+            (path.name, hashlib.sha256(path.read_bytes()).digest())
+            for path in sorted((root / "src/lsp").glob("*.py"))
         ),
     )
     if cache.get("key") != key:
+        for attr in ("last_traceback", "last_value", "last_exc"):
+            if hasattr(sys, attr):
+                setattr(sys, attr, None)
         for name in ("lsp_vae", "lsp_runtime"):
             globals().pop(name, None)
         cache.pop("model", None)

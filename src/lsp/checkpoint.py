@@ -321,21 +321,33 @@ def _execute(runtime, checkpoint, capture):
         if not checkpoint.paused:
             from .community import community_only, community_source
 
-            community = community_only()
+            pipe = getattr(runtime.adapter, "pipe", None)
+            stamped_source = getattr(pipe, "_lsp_weights_source", None)
+            stamped_int8 = getattr(pipe, "_lsp_int8_offload", None)
+            if stamped_source is not None:
+                weights_source = dict(stamped_source)
+            else:
+                community = community_only()
+                weights_source = (
+                    community_source()
+                    if community
+                    else {"repo": cap.model.id, "revision": cap.model.revision}
+                )
+            int8_flag = (
+                stamped_int8
+                if isinstance(stamped_int8, bool)
+                else bool(
+                    getattr(runtime.adapter, "int8_offload", False) or community_only()
+                )
+            )
             result.metrics.update(
                 execution_plan=plan,
                 sdk_source_sha256=checkpoint.state.sdk,
                 checkpoint_audio=checkpoint.state.audio,
                 resumed_from_step=checkpoint.next_step,
                 denoising_steps_run=cap.steps - checkpoint.next_step,
-                weights_source=(
-                    community_source()
-                    if community
-                    else {"repo": cap.model.id, "revision": cap.model.revision}
-                ),
-                int8_offload=bool(
-                    getattr(runtime.adapter, "int8_offload", False) or community
-                ),
+                weights_source=weights_source,
+                int8_offload=int8_flag,
             )
         return result
 

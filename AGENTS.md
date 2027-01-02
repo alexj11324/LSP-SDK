@@ -1,5 +1,12 @@
 # LSP SDK
 
+## 第一性原理 · First-principles engineering
+
+- **Delete and rebuild before patching.** Remove obsolete scripts, dead flags, and legacy workarounds instead of wrapping them; fix defects at their root equation or seam, and sweep every sibling call site in the same pass.
+- **Derive from the model's true math, not API labels.** Verify exact normalization (`(rgb - mean) / std`), coordinate spaces, scheduler sigma curves, dual-clock rates, and VRAM budgets against live library code before designing or calling an edit.
+- **Separate smoke checks from acceptance.** Toy resolutions (`384×256`), under-sampled schedules (`steps < 16` on un-distilled H3), and 0-step encoder probes certify tensor wiring only. Visual/auditory acceptance requires native resolution (`1344×768`), sufficient denoising steps (`>= 16`), preserved or verified audio, quantitative temporal-flicker checks, and multi-frame playback + audio review (never certify video from static frames).
+- **Lock every failure class structurally (`structure > lint > rule`).** Pair every diagnosed defect with a deterministic regression test or fail-closed runtime guard, and land changes through CI and the Mergify merge queue.
+
 ## Colab GPU · 网页申请，CLI 开发
 
 - 先在可见的 Colab 浏览器窗口里选择并申请 H100。浏览器只用于申请资源、

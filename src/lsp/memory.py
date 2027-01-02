@@ -18,7 +18,19 @@ import torch
 from pydantic import Field, JsonValue, field_validator
 from torch.nn.functional import adaptive_avg_pool2d, interpolate
 
-from .contracts import MODELS, Capability, Contract, Inputs, Model, Program, ShotProgram
+from .audio import write_private_exclusive
+from .contracts import (
+    MODELS,
+    Capability,
+    Contract,
+    Inputs,
+    Model,
+    Program,
+    ShotProgram,
+    h3_video_latents,
+    is_h3,
+    is_valid_h3_frames,
+)
 from .ops import _regions, checked, frame_end
 from .scene import Sample
 
@@ -42,39 +54,16 @@ class _Manifest(Contract):
     slots: list[_Slot] = Field(min_length=1)
 
 
-def _is_h3_frames(frames: int) -> bool:
-    return type(frames) is int and 124 <= frames <= 345 and (frames - 5) % 17 == 0
-
-
-def _h3_video_latents(frames: int) -> int:
-    return ((frames - 5) // 17) * 5 + 2
-
-
-def _is_h3_model(model: Model) -> bool:
-    base = MODELS["minimax-h3"]
-    return (
-        isinstance(model, Model)
-        and model.id == base.id
-        and model.revision == base.revision
-        and model.adapter == base.adapter
-        and model.layout == base.layout
-        and model.scheduler == base.scheduler
-        and model.license == base.license
-        and model.hook == base.hook
-        and _is_h3_frames(model.frames)
-    )
-
-
 def _is_supported_model(model: Model) -> bool:
-    return model in (MODELS["qwen-image"], MODELS["wan"]) or _is_h3_model(model)
+    return model in (MODELS["qwen-image"], MODELS["wan"]) or is_h3(model)
 
 
 def _expected_grid_shape(model: Model, size: tuple[int, int]) -> tuple[int, ...]:
-    if _is_h3_model(model):
+    if is_h3(model):
         if size not in ((384, 256), (1344, 768)):
             raise ValueError("unsupported model resolution")
         width, height = size
-        return (1, 24, _h3_video_latents(model.frames), height // 16, width // 16)
+        return (1, 24, h3_video_latents(model.frames), height // 16, width // 16)
     return model.grid_shape(size)
 
 
@@ -365,8 +354,9 @@ class SceneMemory:
                     _Slot(name=name, source=source, facts=facts, sha256=_digest(path))
                 )
             manifest = _Manifest(format="lsp-scene-memory", version=1, slots=slots)
-            (Path(scratch) / "memory.json").write_text(
-                manifest.model_dump_json(), encoding="utf-8"
+            write_private_exclusive(
+                Path(scratch) / "memory.json",
+                manifest.model_dump_json().encode("utf-8"),
             )
             Path(scratch).rename(root)
 
@@ -496,7 +486,7 @@ def stitch_shots(first_frames, continuations):
     size = getattr(first_frames[0], "size", None) if len(first_frames) else None
 
     def check_shot(frames):
-        if not _is_h3_frames(len(frames)):
+        if not is_valid_h3_frames(len(frames)):
             raise ValueError("expected one complete H3 shot")
         if isinstance(size, tuple) and any(
             getattr(frame, "size", None) != size for frame in frames
@@ -546,7 +536,7 @@ def _latent_bool_mask(mask, sample: Sample, name: str) -> torch.Tensor:
         raise ValueError(f"expected a boolean THW {name} mask")
     if m.shape == sample.grid.shape[2:]:
         return m.to(device="cpu", copy=True)
-    if _is_h3_model(sample.model) and m.shape == (
+    if is_h3(sample.model) and m.shape == (
         sample.model.frames,
         *sample.size[::-1],
     ):
@@ -649,10 +639,7 @@ class LatentDelta:
             {"delta": self.delta.contiguous()},
             metadata={"meta": meta.model_dump_json()},
         )
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        return hashlib.sha256(data).hexdigest()
+        return write_private_exclusive(dest, data)
 
     @classmethod
     def load(cls, path, *, expected_digest: str | None = None) -> "LatentDelta":

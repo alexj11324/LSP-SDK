@@ -1217,6 +1217,40 @@ class RatePolicyAudioAndTimeMapTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tm.audio_latent_to_sample_span(207)
 
+        # Reconcile TimeMapping.frame_to_audio_latent / audio_latent_to_frame with lsp.sound across all 14 H3 durations.
+        from lsp.contracts import h3_audio_latents
+        from lsp.sound import frame_to_slot, slot_to_frame
+
+        for frames in (17 * n + 5 for n in range(7, 21)):
+            pts = tuple(i / 24.0 for i in range(frames))
+            mapping = TimeMapping(
+                frames=frames,
+                fps=24,
+                source_fps=Fraction(24, 1),
+                rate_policy="exact",
+                speed_ratio=Fraction(1, 1),
+                source_pts=pts,
+                cut_start_s=0.0,
+                cut_end_s=frames / 24.0,
+                sample_rate=32000,
+            )
+            self.assertEqual(mapping.audio_latent_frames, h3_audio_latents(frames))
+            for frame_idx in range(frames):
+                slot = mapping.frame_to_audio_latent(frame_idx)
+                self.assertEqual(
+                    slot,
+                    min(
+                        mapping.audio_latent_frames - 1,
+                        frame_to_slot(frame_idx, fps=24),
+                    ),
+                )
+                self.assertEqual(mapping.audio_latent_to_frame(slot), frame_idx)
+            for slot_idx in range(mapping.audio_latent_frames):
+                self.assertEqual(
+                    mapping.audio_latent_to_frame(slot_idx),
+                    min(frames - 1, slot_to_frame(slot_idx, fps=24)),
+                )
+
 
 class ReferencePlanningTests(unittest.TestCase):
     def _rgb_slot(

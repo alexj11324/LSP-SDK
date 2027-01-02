@@ -54,7 +54,8 @@ with trajectory_attention(
     start=0,
     stop=20,
     keys=[(0, 4, 3), (1, 4, 4)],          # or 2D/3D bool mask, or {group: keys}
-    path=[(0.2, 0.5), (0.8, 0.3)],        # normalized [0, 1], patch coords, timed, callable, or {group: path}
+    path=[(0.2, 0.5), (0.8, 0.3)],        # normalized [0, 1] by default, or patch coords with coord_space="patch"
+    coord_space="normalized",             # "normalized" (cell-center x*W - 0.5), "patch", or "auto"
     sigma_patch=1.5,
     strength=2.0,                         # constant, per-frame sequence, or callable strength(t)
     min_sigma=0.48,                       # only active while scheduler sigma >= min_sigma
@@ -64,6 +65,7 @@ with trajectory_attention(
 ```
 
 - At each active step (`start <= step < stop` and `scheduler.sigmas[step] >= min_sigma`), query patch `(t, y, x)` receives bias `strength(t) * exp(-d^2 / (2 * sigma_patch^2))` against the selected reference `keys`, where `d` is Euclidean patch distance to `path[t]`.
+- `coord_space` defaults to `"normalized"`, mapping `[0, 1]` coordinates to patch cell centers `x * width - 0.5` and failing closed on values outside `[0, 1]`. Pass `coord_space="patch"` for patch indices, or `coord_space="auto"` for unambiguous inference (ambiguous integer `[0, 1]` pairs fail closed). Normalized `[0, 1]` timestamps interpolate along H3's causal clock via `ops.time_at(frame, frames, clock="h3_latent")` on native H3 latent counts (`37..102`).
 - Multi-frame `history > 1` works with or without FL2VA condition keyframes: frame `0` keys resolve from the first-frame condition rows when present (`count > 0`) and frames `1..history-1` resolve from generated rows. Invalid condition alignments fail closed.
 - Only unlocked query rows receiving nonzero bias are recomputed (in chunks of 64 to bound attention-mask memory); text, audio, condition, history, locked clean, and zero-bias rows stay bit-for-bit unchanged.
 - Yields `AttentionEvent(step, layer, active_queries, max_bias, sigma)` records for every `(step, layer)` in `[start, stop) x layers`, recording gated-off steps (`sigma < min_sigma`) with `active_queries=0, max_bias=0.0` and verifying exact call coverage on context exit.

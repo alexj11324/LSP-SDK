@@ -824,3 +824,124 @@ class ShotTests(unittest.TestCase):
             {"repo": h3.id, "revision": h3.revision},
         )
         self.assertIs(res_int8.metrics["int8_offload"], True)
+
+    def test_tracked_refine_return_preserves_components_manager_and_restores_devices(
+        self,
+    ):
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        from lsp.shot import _tracked
+
+        reframe_cap, reframe_inputs = shot("reframe")
+        cap = Capability.model_validate(
+            reframe_cap.model_dump()
+            | {
+                "steps": 4,
+                "program": {"op": "reframe", "repair": 0.5, "refine_return": True},
+            }
+        )
+        req = Request.model_validate_json(
+            json.dumps(
+                {
+                    "capability": cap.model_dump(mode="json"),
+                    "inputs": reframe_inputs
+                    | {
+                        "resolution": "384x256",
+                        "path": [[0, 0.5, 0.5], [0.5, 0.6, 0.5], [1, 0.5, 0.5]],
+                    },
+                    "seed": 1,
+                    "max_inference_steps": 4,
+                }
+            )
+        )
+        h3 = cap.model
+        frames = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+        sample = Sample(h3, torch.zeros(h3.grid_shape((384, 256))))
+        fg = np.zeros((124, 256, 384), dtype=np.float32)
+        depth = np.ones_like(fg)
+        release = torch.ones(37, 16, 24)
+        guided_result = Result(frames, {}, h3.revision, sample)
+
+        # 1. ComponentsManager auto-offload pipe MUST NOT receive raw .to("cpu") calls.
+        class _NoMove(torch.nn.Module):
+            def to(self, *args, **kwargs):
+                raise AssertionError("must not bypass ComponentsManager with raw .to()")
+
+        managed_vae = torch.nn.Conv3d(3, 1, 3).eval().requires_grad_(False)
+        managed_pipe = SimpleNamespace(
+            _components_manager=SimpleNamespace(_auto_offload_enabled=True),
+            transformer=_NoMove(),
+            text_encoder=_NoMove(),
+            vae=managed_vae,
+        )
+        rt_managed = Runtime.local(h3.id, h3.revision)
+        rt_managed.adapter.pipe = managed_pipe
+        with (
+            patch("lsp.shot.analyze", return_value=(fg, depth)),
+            patch("lsp.shot._camera", return_value=(sample, {"edit": "cam"}, release)),
+            patch("lsp.shot._guided", return_value=guided_result),
+            patch("lsp.refine.refine_return", return_value=(sample, {"steps": 1})),
+            patch("lsp.shot.decode", return_value=frames),
+            patch.object(rt_managed.adapter, "load", return_value=managed_pipe),
+        ):
+            res = _tracked(rt_managed, req, sample, frames, torch.zeros(124, 2), False)
+        self.assertEqual(res.metrics["return_refinement"], {"steps": 1})
+
+        # 2. Unmanaged pipe that moves components MUST restore their original devices in finally.
+        moves = []
+
+        class _TrackedMod(torch.nn.Module):
+            def __init__(self, label, initial):
+                super().__init__()
+                self.label = label
+                self._dev = torch.device(initial)
+                self.w = torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+
+            @property
+            def device(self):
+                return self._dev
+
+            def to(self, dev, *args, **kwargs):
+                self._dev = torch.device(dev)
+                moves.append((self.label, self._dev.type))
+                return self
+
+        tr = _TrackedMod("tr", "cuda:0")
+        te = _TrackedMod("te", "cuda:0")
+        plain_vae = _TrackedMod("vae", "cpu")
+        plain_pipe = SimpleNamespace(transformer=tr, text_encoder=te, vae=plain_vae)
+        rt_plain = Runtime.local(h3.id, h3.revision)
+        rt_plain.adapter.pipe = plain_pipe
+
+        def fake_module_device(mod):
+            return getattr(mod, "_dev", torch.device("cpu"))
+
+        with (
+            patch("lsp.shot.analyze", return_value=(fg, depth)),
+            patch("lsp.shot._camera", return_value=(sample, {"edit": "cam"}, release)),
+            patch("lsp.shot._guided", return_value=guided_result),
+            patch("lsp.refine.refine_return", side_effect=RuntimeError("boom")),
+            patch("lsp.shot._module_device", side_effect=fake_module_device),
+            patch("lsp.shot._vae_device", side_effect=fake_module_device),
+            patch.object(rt_plain.adapter, "load", return_value=plain_pipe),
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            _tracked(rt_plain, req, sample, frames, torch.zeros(124, 2), False)
+
+        # Even on exception, transformer, text_encoder, and vae are restored to their original devices!
+        self.assertEqual(tr.device.type, "cuda")
+        self.assertEqual(te.device.type, "cuda")
+        self.assertEqual(plain_vae.device.type, "cpu")
+        self.assertEqual(
+            moves,
+            [
+                ("tr", "cpu"),
+                ("te", "cpu"),
+                ("vae", "cuda"),
+                ("vae", "cpu"),
+                ("te", "cuda"),
+                ("tr", "cuda"),
+            ],
+        )

@@ -238,7 +238,7 @@ class TrajectoryAttentionTests(unittest.TestCase):
             scores = x.new_zeros(x.size(1), x.size(1))
             for t in range(1, frames):
                 frac = t / (frames - 1)
-                tx, ty = frac * (width - 1), frac * (height - 1)
+                tx, ty = frac * width - 0.5, frac * height - 0.5
                 for py in range(height):
                     for px in range(width):
                         d2 = (px - tx) ** 2 + (py - ty) ** 2
@@ -278,8 +278,9 @@ class TrajectoryAttentionTests(unittest.TestCase):
         step, layer, active_queries, max_bias, sigma = ev
         self.assertEqual((step, layer), (1, 1))
         self.assertEqual(active_queries, (frames - 1) * frame_size)
-        # Frame 3 lands on exact patch (4, 3), so d=0 and peak bias == strength.
-        self.assertAlmostEqual(max_bias, strength, places=5)
+        # Nearest cell-center distance across frames 1..3 is at frame 1 (1/6, -1/6) -> d^2 = 1/18.
+        expected_peak = strength * math.exp(-(1.0 / 18.0) / (2.0 * sigma_patch**2))
+        self.assertAlmostEqual(max_bias, expected_peak, places=5)
         self.assertAlmostEqual(sigma, float(self.pipe.scheduler.sigmas[1]), places=6)
         self.assertFalse(torch.equal(baseline, guided))
         torch.testing.assert_close(
@@ -325,6 +326,7 @@ class TrajectoryAttentionTests(unittest.TestCase):
                 path=[(0, 1), (1, 1), (2, 1), (3, 1)],
                 sigma_patch=1.0,
                 strength=3.0,
+                coord_space="patch",
             ),
         ):
             _run_denoise(pipe_zero, grid=grid, steps=1)
@@ -467,6 +469,7 @@ class TrajectoryAttentionTests(unittest.TestCase):
                         sigma_patch=sigma_patch,
                         strength=strength,
                         history=2,
+                        coord_space="patch",
                     ) as events,
                 ):
                     _run_denoise(
@@ -489,6 +492,7 @@ class TrajectoryAttentionTests(unittest.TestCase):
                 sigma_patch=1.0,
                 strength=1.5,
                 history=2,
+                coord_space="patch",
             ),
         ):
             _run_denoise(self.pipe, grid=grid, steps=1, keyframe_anchors=("last",))
@@ -529,8 +533,8 @@ class TrajectoryAttentionTests(unittest.TestCase):
             k_pawn = video_start + 3
             for t, sk in ((2, 2.0), (3, 1.5)):
                 frac = t / (frames - 1)
-                kx, ky = frac * (width - 1), frac * (height - 1)
-                px_t, py_t = (1.0 - frac) * (width - 1), frac * (height - 1)
+                kx, ky = frac * width - 0.5, frac * height - 0.5
+                px_t, py_t = (1.0 - frac) * width - 0.5, frac * height - 0.5
                 for py in range(height):
                     for px in range(width):
                         q = video_start + t * frame_size + py * width + px
@@ -586,6 +590,7 @@ class TrajectoryAttentionTests(unittest.TestCase):
                 path=[(0, 0), (0, 0)],
                 sigma_patch=0.1,
                 strength=2.0,
+                coord_space="patch",
             ) as tight_events,
         ):
             _run_denoise(self.pipe, grid=(2, 4, 4), steps=1)
@@ -818,6 +823,128 @@ class TrajectoryAttentionTests(unittest.TestCase):
             trajectory_attention(self.pipe, **base),
         ):
             pass
+
+    def test_coord_space_modes_cell_center_and_h3_latent_clock(self):
+        from lsp.h3_attention import _extract_raw_path, _resolve_path
+        from lsp.ops import frame_end, time_at
+
+        grid = (4, 4, 5)
+        _, height, width = grid
+        # Normalized cell-center ((px + 0.5) / W, (py + 0.5) / H) lands on exact patch (px, py).
+        cx_norm, cy_norm = 2.5 / width, 1.5 / height
+        with trajectory_attention(
+            self.pipe,
+            layers=(0,),
+            start=0,
+            stop=1,
+            keys=[(0, 0, 0)],
+            path=[(cx_norm, cy_norm), (cx_norm, cy_norm)],
+            sigma_patch=0.5,
+            strength=2.5,
+            coord_space="normalized",
+        ) as events:
+            _run_denoise(self.pipe, grid=grid, steps=1)
+        self.assertAlmostEqual(events[0].max_bias, 2.5, places=5)
+
+        # Normalized rejects > 1.0; patch rejects out-of-grid; auto rejects ambiguous integer [0, 1].
+        with (
+            self.assertRaisesRegex(ValueError, "coord_space='patch'"),
+            trajectory_attention(
+                self.pipe,
+                layers=(0,),
+                start=0,
+                stop=1,
+                keys=[(0, 0, 0)],
+                path=[(0, 1), (2, 1)],
+                sigma_patch=1.0,
+                strength=1.5,
+                shape=grid,
+                coord_space="normalized",
+            ),
+        ):
+            pass
+        with (
+            self.assertRaisesRegex(ValueError, "exceed"),
+            trajectory_attention(
+                self.pipe,
+                layers=(0,),
+                start=0,
+                stop=1,
+                keys=[(0, 0, 0)],
+                path=[(0, 0), (5, 0)],
+                sigma_patch=1.0,
+                strength=1.5,
+                shape=grid,
+                coord_space="patch",
+            ),
+        ):
+            pass
+        with (
+            self.assertRaisesRegex(ValueError, "ambiguous"),
+            trajectory_attention(
+                self.pipe,
+                layers=(0,),
+                start=0,
+                stop=1,
+                keys=[(0, 0, 0)],
+                path=[(0, 0), (1, 1)],
+                sigma_patch=1.0,
+                strength=1.5,
+                shape=grid,
+                coord_space="auto",
+            ),
+        ):
+            pass
+        with (
+            self.assertRaisesRegex(ValueError, "coord_space"),
+            trajectory_attention(
+                self.pipe,
+                layers=(0,),
+                start=0,
+                stop=1,
+                keys=[(0, 0, 0)],
+                path=[(0.2, 0.2), (0.8, 0.8)],
+                sigma_patch=1.0,
+                strength=1.5,
+                coord_space="pixel",
+            ),
+        ):
+            pass
+
+        # Unambiguous auto modes work cleanly.
+        auto_patch = _resolve_path(
+            _extract_raw_path([(0, 1), (3, 2)]), (2, 4, 5), coord_space="auto"
+        )
+        torch.testing.assert_close(
+            auto_patch, torch.tensor([[0.0, 1.0], [3.0, 2.0]], dtype=torch.float64)
+        )
+        auto_norm = _resolve_path(
+            _extract_raw_path([(0.5, 0.5), (0.5, 0.5)]), (2, 4, 5), coord_space="auto"
+        )
+        torch.testing.assert_close(
+            auto_norm, torch.tensor([[2.0, 1.5], [2.0, 1.5]], dtype=torch.float64)
+        )
+
+        # Native H3 latent frame count (37) uses H3 causal clock time_at(..., clock="h3_latent").
+        h3_timed = _resolve_path(
+            _extract_raw_path([(0.0, 0.0, 0.5), (1.0, 1.0, 0.5)]),
+            (37, 8, 12),
+            coord_space="normalized",
+        )
+        h3_endpoints = _resolve_path(
+            _extract_raw_path([(0.0, 0.5), (1.0, 0.5)]),
+            (37, 8, 12),
+            coord_space="normalized",
+        )
+        torch.testing.assert_close(h3_timed, h3_endpoints)
+        for frame in (0, 1, 2, 5, 36):
+            u = time_at(frame, 37, clock="h3_latent")
+            self.assertAlmostEqual(u, frame_end(frame) / frame_end(36), places=7)
+            self.assertAlmostEqual(float(h3_timed[frame, 0]), u * 12.0 - 0.5, places=6)
+        # Frame 1 in H3 causal clock is 4/123 (~0.03252), distinct from uniform 1/36 (~0.02778).
+        self.assertNotAlmostEqual(
+            float(h3_timed[1, 0]), (1 / 36) * 12.0 - 0.5, places=2
+        )
 
 
 @unittest.skipUnless(HAS_H3, "requires Diffusers with MiniMax-H3")

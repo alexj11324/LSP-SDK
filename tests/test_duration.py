@@ -905,7 +905,9 @@ class ReplayWorkerCheckpointAndOffloadTests(unittest.TestCase):
                     clip_length=17,
                 )
                 self.dtype = torch.float32
-                self.encoder = SimpleNamespace(conv_in=torch.nn.Conv3d(3, 1, 3))
+                self.encoder = SimpleNamespace(
+                    conv_in=torch.nn.Conv3d(3, 1, 3, padding=1)
+                )
                 self.use_tiling = False
 
             def _lsp_ensure_onloaded(self):
@@ -1024,6 +1026,85 @@ class ReplayWorkerCheckpointAndOffloadTests(unittest.TestCase):
             load_vae.assert_called_once()
             self.assertIs(got_cold, cold_vae)
             self.assertFalse(reused_cold)
+
+    def test_scene_chunked_non_separate_stem_and_tiles_cleanup_on_error(self):
+        from lsp.scene import _edit_stem_chunked
+
+        # 1. Chunked separate_time=False stem edit matches full stem.forward bit-for-bit
+        #    and stages bank on host CPU when per_frame > _STEM_CHUNK_ELEMENTS.
+        if HAS_H3:
+            from diffusers import AutoencoderKLMiniMaxH3
+
+            vae = (
+                AutoencoderKLMiniMaxH3(
+                    block_out_channels=(2,) * 4,
+                    layers_per_block=1,
+                    spatial_downsample_factors=(2,) * 4,
+                    temporal_downsample_factors=(1, 2, 2, 1),
+                    norm_num_groups=1,
+                    decoder_num_layers=1,
+                    decoder_num_attention_heads=1,
+                    decoder_attention_head_dim=8,
+                    decoder_ffn_mult=1,
+                )
+                .eval()
+                .requires_grad_(False)
+            )
+            stem = vae.encoder.conv_in
+            clip = torch.randn(1, 3, 7, 16, 16)
+            seen_spans = []
+
+            def edit(x, offset):
+                seen_spans.append((offset, x.shape[2]))
+                return x * 2.0 + 0.5
+
+            expected = edit(stem.forward(clip).clone(), 10) - stem.forward(clip)
+            seen_spans.clear()
+            with patch("lsp.scene._STEM_CHUNK_ELEMENTS", 100):
+                chunked = _edit_stem_chunked(stem, clip, edit, offset=10)
+            self.assertEqual(chunked.device.type, "cpu")
+            self.assertEqual(seen_spans, [(10 + i, 1) for i in range(7)])
+            torch.testing.assert_close(chunked, expected, atol=1e-5, rtol=1e-5)
+
+        # 2. encode closes the tiles generator in finally when vae.encode raises mid-way.
+        closed = []
+
+        def fake_tiles(*args, **kwargs):
+            try:
+                yield torch.zeros(1, 1, 17, 256, 384), 17
+                yield torch.zeros(1, 1, 17, 256, 384), 34
+            finally:
+                closed.append(True)
+
+        class _FailingVAE(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dtype = torch.float32
+                self.device = torch.device("cpu")
+                self.config = SimpleNamespace(
+                    clip_length=17, latents_mean=[0.0] * 24, latents_std=[1.0] * 24
+                )
+                self.encoder = SimpleNamespace(
+                    conv_in=torch.nn.Conv3d(3, 1, 3, padding=1)
+                )
+
+            def encode(self, pixels):
+                # Trigger one conv_in call to start the tiles generator, then fail!
+                self.encoder.conv_in(pixels[:, :, :17])
+                raise RuntimeError("mid-encode OOM")
+
+        frames = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+        with (
+            patch("lsp.scene._h3_stem_tiles", side_effect=fake_tiles),
+            self.assertRaisesRegex(RuntimeError, "mid-encode OOM"),
+        ):
+            encode(
+                _FailingVAE(),
+                MODELS["minimax-h3"],
+                frames,
+                edit_features=lambda x, o: x,
+            )
+        self.assertEqual(closed, [True])
 
 
 if __name__ == "__main__":

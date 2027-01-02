@@ -335,3 +335,89 @@ class SupportTests(unittest.TestCase):
                 main()
             load.assert_not_called()
             self.assertEqual(json.loads(out.getvalue()), plan)
+
+    def test_h3_quality_tier_and_warnings_distinguish_smoke_from_acceptance(self):
+        # Smoke H3 canvas (384x256) with steps >= 16 -> smoke tier + canvas warning.
+        h3_base = request("minimax-h3")
+        cap20 = h3_base.capability.model_copy(
+            update={
+                "steps": 20,
+                "attention": None,
+                "program": h3_base.capability.program.model_copy(
+                    update={"start": 0, "stop": 20}
+                ),
+            }
+        )
+        req_canvas_smoke = h3_base.model_copy(
+            update={
+                "capability": cap20,
+                "inputs": h3_base.inputs.model_copy(update={"resolution": "384x256"}),
+                "max_inference_steps": 20,
+            }
+        )
+        plan_canvas = lsp.preflight(req_canvas_smoke)
+        self.assertEqual(plan_canvas["quality_tier"], "smoke")
+        self.assertEqual(len(plan_canvas["quality_warnings"]), 1)
+        self.assertIn("384x256", plan_canvas["quality_warnings"][0])
+
+        # Native 1344x768 with under-sampled steps=4 -> smoke tier + terminal jump warning.
+        cap4 = cap20.model_copy(
+            update={
+                "steps": 4,
+                "program": cap20.program.model_copy(update={"start": 0, "stop": 4}),
+            }
+        )
+        req_low_steps = req_canvas_smoke.model_copy(
+            update={
+                "capability": cap4,
+                "inputs": req_canvas_smoke.inputs.model_copy(
+                    update={"resolution": "1344x768"}
+                ),
+                "max_inference_steps": 4,
+            }
+        )
+        plan_low_steps = lsp.preflight(req_low_steps)
+        self.assertEqual(plan_low_steps["quality_tier"], "smoke")
+        self.assertEqual(len(plan_low_steps["quality_warnings"]), 1)
+        self.assertIn("steps=4 (< 16)", plan_low_steps["quality_warnings"][0])
+        self.assertIn("Euler jump", plan_low_steps["quality_warnings"][0])
+
+        # Both 384x256 and steps=4 -> smoke tier with both warnings.
+        req_both = req_low_steps.model_copy(
+            update={
+                "inputs": req_low_steps.inputs.model_copy(
+                    update={"resolution": "384x256"}
+                )
+            }
+        )
+        plan_both = lsp.preflight(req_both)
+        self.assertEqual(plan_both["quality_tier"], "smoke")
+        self.assertEqual(len(plan_both["quality_warnings"]), 2)
+
+        # Native 1344x768 with steps=16 -> acceptance tier, zero warnings.
+        cap16 = cap20.model_copy(
+            update={
+                "steps": 16,
+                "program": cap20.program.model_copy(update={"start": 0, "stop": 16}),
+            }
+        )
+        req_accept = req_low_steps.model_copy(
+            update={"capability": cap16, "max_inference_steps": 16}
+        )
+        plan_accept = lsp.preflight(req_accept)
+        self.assertEqual(plan_accept["quality_tier"], "acceptance")
+        self.assertEqual(plan_accept["quality_warnings"], [])
+        rt = lsp.Runtime.local(cap16.model.id, cap16.model.revision)
+        self.assertEqual(rt.plan(req_accept), plan_accept)
+
+        # Native 1344x768 VAE-only (steps=0) -> acceptance tier, zero warnings.
+        req_vae = request("reframe", resolution="1344x768")
+        plan_vae = lsp.preflight(req_vae, source=True)
+        self.assertEqual(plan_vae["quality_tier"], "acceptance")
+        self.assertEqual(plan_vae["quality_warnings"], [])
+
+        # Non-H3 models remain acceptance tier with zero H3 warnings.
+        for name in ("wan", "qwen-image"):
+            plan_other = lsp.preflight(request(name))
+            self.assertEqual(plan_other["quality_tier"], "acceptance")
+            self.assertEqual(plan_other["quality_warnings"], [])

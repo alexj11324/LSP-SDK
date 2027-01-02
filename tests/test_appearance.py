@@ -197,8 +197,11 @@ class AppearanceTests(TestCase):
             stem.weight[:, :, 2, 1, 1] = torch.tensor(
                 [[1, 1, 1], [1, -1, 0], [0, 0, 1.0]]
             )
-        mean, std = _pixel_stats(stem.weight)
-        zero = stem.weight.detach()[:, :, 2].sum((2, 3)) @ (mean / std).reshape(3)
+        mean, std = _pixel_stats(stem.weight.double())
+        mean_v = mean.reshape(3)
+        std_v = std.reshape(3)
+        w_mat = stem.weight.detach().double()[:, :, 2, 1, 1]
+        luma = torch.tensor([0.2126, 0.7152, 0.0722], dtype=torch.float64)
         features = torch.ones(1, 3, 5, 5, 9)
         edit = grade(
             self.frames,
@@ -208,16 +211,113 @@ class AppearanceTests(TestCase):
             saturation=[1, 0, 1, 1, 1],
         )[0]
         result = edit(features, 0)
-        torch.testing.assert_close(
-            result[0, :, 0, 0, 0], (1.0 + zero) * torch.tensor([2.0, 1.5, 3.0]) - zero
-        )
-        torch.testing.assert_close(
-            result[0, :, 1, 0, 0], (1.0 + zero) * torch.tensor([1.0, 0.0, 1 / 3]) - zero
-        )
+        # Frame 0: exact linear RGB gain diag(1, 2, 3) conjugated into ImageNet space.
+        m0 = torch.diag(torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64))
+        a0 = (1.0 / std_v)[:, None] * m0 * std_v[None, :]
+        b0 = (m0 @ mean_v - mean_v) / std_v
+        expected0 = (
+            w_mat @ a0 @ torch.linalg.inv(w_mat) @ torch.ones(3, dtype=torch.float64)
+            + w_mat @ b0
+        ).float()
+        torch.testing.assert_close(result[0, :, 0, 0, 0], expected0)
+        # Frame 1: exact Rec.709 desaturation (saturation=0).
+        m1 = torch.ones((3, 1), dtype=torch.float64) * luma[None, :]
+        a1 = (1.0 / std_v)[:, None] * m1 * std_v[None, :]
+        b1 = (m1 @ mean_v - mean_v) / std_v
+        expected1 = (
+            w_mat @ a1 @ torch.linalg.inv(w_mat) @ torch.ones(3, dtype=torch.float64)
+            + w_mat @ b1
+        ).float()
+        torch.testing.assert_close(result[0, :, 1, 0, 0], expected1)
+        # Frames 2: are neutral -> bit-for-bit unchanged.
         self.assertTrue(torch.equal(result[:, :, 2:], features[:, :, 2:]))
         for tap in grade(self.frames, self.stem, mask=self.mask):
             original = torch.randn(1, 4, 5, 5, 9)
             self.assertTrue(torch.equal(tap(original, 0), original))
+
+    def test_128ch_reflect_stem_exact_linear_rgb_without_pixel_reads(self):
+        from lsp.scene import _edit_temporal_taps
+
+        torch.manual_seed(19)
+        stem = torch.nn.Conv3d(3, 128, 3, bias=False).requires_grad_(False)
+        stem.spatial_padding_mode = "reflect"
+        frames = [Image.new("RGB", (9, 5), (128, 128, 128)) for _ in range(5)]
+        mask = torch.ones(5, 5, 9)
+        mean, std = _pixel_stats(stem.weight)
+
+        # 1. Neutral gray (128, 128, 128) stays neutral gray under saturation=0.0 and 2.0.
+        gray_rgb = torch.full((1, 3, 5, 5, 9), 128.0 / 255.0)
+        gray_norm = (gray_rgb - mean) / std
+        gray_base = _edit_temporal_taps(
+            stem, gray_norm, lambda t, _off: t, delta_only=False
+        )
+        for sat in (0.0, 2.0):
+            with (
+                patch.object(Image.Image, "convert", side_effect=AssertionError),
+                patch.object(Image.Image, "tobytes", side_effect=AssertionError),
+            ):
+                editors = grade(frames, stem, mask=mask, saturation=sat)
+            edited = _edit_temporal_taps(stem, gray_norm, editors, delta_only=False)
+            max_err = float((edited - gray_base).abs().max())
+            self.assertLess(max_err, 1e-3)
+
+        # 2. Pure blue (0, 0, 255) is uncorrupted by rgb_gain=(2, 1, 1).
+        blue_rgb = torch.zeros(1, 3, 5, 5, 9)
+        blue_rgb[:, 2] = 1.0
+        blue_norm = (blue_rgb - mean) / std
+        blue_base = _edit_temporal_taps(
+            stem, blue_norm, lambda t, _off: t, delta_only=False
+        )
+        with (
+            patch.object(Image.Image, "convert", side_effect=AssertionError),
+            patch.object(Image.Image, "tobytes", side_effect=AssertionError),
+        ):
+            gain_editors = grade(frames, stem, mask=mask, rgb_gain=(2.0, 1.0, 1.0))
+        blue_edited = _edit_temporal_taps(
+            stem, blue_norm, gain_editors, delta_only=False
+        )
+        self.assertLess(float((blue_edited - blue_base).abs().max()), 1e-3)
+
+        # 3. Mixed RGB colors under combined exposure + saturation + rgb_gain match exact linear RGB.
+        mixed_rgb = torch.rand(1, 3, 5, 5, 9)
+        mixed_norm = (mixed_rgb - mean) / std
+        luma = torch.tensor([0.2126, 0.7152, 0.0722]).view(1, 3, 1, 1, 1)
+        sat_val = 0.35
+        gain_vec = torch.tensor([1.4, 0.85, 1.15]).view(1, 3, 1, 1, 1)
+        ev_val = 0.5
+        gray_y = (mixed_rgb * luma).sum(dim=1, keepdim=True)
+        target_rgb = (
+            (2.0**ev_val) * gain_vec * (sat_val * mixed_rgb + (1.0 - sat_val) * gray_y)
+        )
+        target_norm = (target_rgb - mean) / std
+        expected = _edit_temporal_taps(
+            stem, target_norm, lambda t, _off: t, delta_only=False
+        )
+        with (
+            patch.object(Image.Image, "convert", side_effect=AssertionError),
+            patch.object(Image.Image, "tobytes", side_effect=AssertionError),
+        ):
+            combo_editors = grade(
+                frames,
+                stem,
+                mask=mask,
+                exposure=ev_val,
+                saturation=sat_val,
+                rgb_gain=(1.4, 0.85, 1.15),
+            )
+        actual = _edit_temporal_taps(stem, mixed_norm, combo_editors, delta_only=False)
+        self.assertLess(float((actual - expected).abs().max()), 1e-3)
+
+        # Verify edit() never invokes conv3d or reads source pixels at execution time.
+        raw_taps = torch.randn(1, 128, 5, 5, 9)
+        with (
+            patch.object(Image.Image, "convert", side_effect=AssertionError),
+            patch.object(Image.Image, "tobytes", side_effect=AssertionError),
+            patch("torch.nn.functional.conv3d", side_effect=AssertionError),
+        ):
+            out = combo_editors[0](raw_taps, 0)
+        self.assertEqual(out.shape, raw_taps.shape)
+        self.assertTrue(torch.isfinite(out).all())
 
     def test_invalid_controls_and_offsets(self):
         for bad in [

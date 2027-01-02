@@ -130,8 +130,10 @@ class ViewPlan:
     def _draft(self, vae, model):
         import torch
 
+        from .offload import ensure_vae_onloaded
         from .scene import Sample, _pixel_stats
 
+        ensure_vae_onloaded(vae)
         grid = torch.zeros(model.grid_shape(self.size), dtype=torch.float32)
         with torch.no_grad():
             for i, view in enumerate(self.views):
@@ -176,8 +178,14 @@ class ViewPlan:
             if ref["assigned_cells"] and any(n % 16 for n in view.camera.size):
                 raise ValueError("H3 reference dimensions must be multiples of 16")
         missing = torch.from_numpy(self.missing)
-        if missing.any() and redraw is None:
-            raise ValueError("unseen regions require a redraw instruction")
+        if redraw is None:
+            if missing.any():
+                raise ValueError("unseen regions require a redraw instruction")
+            non_chunk_start = np.arange(len(self._source)) % 5 != 0
+            if (self._source[non_chunk_start] >= 0).any():
+                raise ValueError(
+                    "still-encoded H3 latents on non-chunk-start slices (t % 5 != 0) require a redraw instruction"
+                )
         release = None
         metadata = {"views": self.report(), "edit": "calibrated H3 latent projection"}
         if redraw is not None:

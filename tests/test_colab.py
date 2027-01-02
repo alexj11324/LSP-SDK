@@ -777,8 +777,10 @@ class ColabArchiveHardeningTests(unittest.TestCase):
                 )
         finally:
             sys.path[:] = old_path
-            for k, v in old_lsp_mods.items():
-                sys.modules[k] = v
+            for k in list(sys.modules):
+                if k.partition(".")[0] in ("lsp", "lsp_client", "lsp_dummy"):
+                    sys.modules.pop(k, None)
+            sys.modules.update(old_lsp_mods)
             if old_cache is None:
                 colab.__dict__.pop("_lsp_colab", None)
             else:
@@ -892,6 +894,63 @@ class ColabSafetyInvariantTests(unittest.TestCase):
         ):
             colab.attach(Path("/tmp/config.json"), None)
         self.assertIn("assignment changed", str(changed.exception))
+
+    def test_prepare_hashes_all_sdk_py_files_and_clears_last_traceback(self):
+        src = Path(SCRIPT).read_text(encoding="utf-8")
+        self.assertIn('sorted((root / "src/lsp").glob("*.py"))', src)
+        self.assertNotIn('("h3.py", "offload.py", "community.py")', src)
+        self.assertIn("last_traceback", src)
+
+        # Verify sync reload clears sys.last_traceback on a new SDK digest.
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive_dir = tmp / "content"
+        base_dir = tmp / "sdk_base"
+        archive_dir.mkdir()
+        z = tmp / "sdk.zip"
+        with zipfile.ZipFile(z, "w") as arc:
+            arc.writestr("pyproject.toml", "[project]\nname='lsp-test'\n")
+            arc.writestr("src/lsp_dummy_tb/__init__.py", "X = 1\n")
+        raw = z.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        (archive_dir / f"lsp-{digest}.zip").write_bytes(raw)
+
+        old_tb = getattr(sys, "last_traceback", None)
+        old_path = list(sys.path)
+        old_lsp_mods = {
+            k: v
+            for k, v in sys.modules.items()
+            if k.partition(".")[0] in ("lsp", "lsp_client")
+        }
+        old_cache = colab.__dict__.get("_lsp_colab")
+        sentinel = object()
+        sys.last_traceback = sentinel
+        try:
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                redirect_stdout(io.StringIO()),
+            ):
+                colab.prepare(
+                    digest,
+                    "sync",
+                    base_dir=str(base_dir),
+                    archive_dir=str(archive_dir),
+                )
+            self.assertIsNone(sys.last_traceback)
+        finally:
+            if old_tb is None:
+                if hasattr(sys, "last_traceback"):
+                    delattr(sys, "last_traceback")
+            else:
+                sys.last_traceback = old_tb
+            sys.path[:] = old_path
+            for k in list(sys.modules):
+                if k.partition(".")[0] in ("lsp", "lsp_client", "lsp_dummy_tb"):
+                    sys.modules.pop(k, None)
+            sys.modules.update(old_lsp_mods)
+            if old_cache is None:
+                colab.__dict__.pop("_lsp_colab", None)
+            else:
+                colab.__dict__["_lsp_colab"] = old_cache
 
 
 if __name__ == "__main__":

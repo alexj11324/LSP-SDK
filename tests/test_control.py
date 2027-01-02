@@ -16,9 +16,9 @@ from lsp.viewguide import View
 
 class ControlTests(unittest.TestCase):
     def setUp(self):
-        self.frames = np.zeros((5, 32, 64, 3), dtype=np.uint8)
-        self.frames[:, 12:16, 6:10, 0] = 255
-        self.frames[:, 12:16, 54:58, 1] = 255
+        self.frames = np.zeros((5, 256, 384, 3), dtype=np.uint8)
+        self.frames[:, 110:114, 46:50, 0] = 255
+        self.frames[:, 110:114, 334:338, 1] = 255
         self.subjects = {
             "near": (self.frames[..., 0] > 0).astype(np.float32),
             "far": (self.frames[..., 1] > 0).astype(np.float32),
@@ -50,9 +50,9 @@ class ControlTests(unittest.TestCase):
             [layers.taps[1](self.values[:, :, i : i + 2], i) for i in (0, 2, 4)], dim=2
         )
         torch.testing.assert_close(actual[:, :, 0], self.values[:, :, 0])
-        self.assertEqual(actual[0, 0, 3, 8, 48], 255)
-        self.assertEqual(actual[0, 0, 3, 14, 8], 0)
-        self.assertEqual(actual[0, 1, 3, 14, 56], 255)
+        self.assertEqual(actual[0, 0, 3, 64, 288], 255)
+        self.assertEqual(actual[0, 0, 3, 112, 48], 0)
+        self.assertEqual(actual[0, 1, 3, 112, 336], 255)
         self.assertIn("goal", layers.report()["motion"])
         subject.speed(0.1)
         with self.assertRaisesRegex(ValueError, "planned motion failed"):
@@ -82,32 +82,32 @@ class ControlTests(unittest.TestCase):
             layers = scene.stack("far", "near").compile(self.stem)
             outputs.append(layers.taps[0](self.values, 0))
         torch.testing.assert_close(*outputs)
-        self.assertEqual(outputs[0][0, :, 2, 16, 32].tolist(), [255, 0])
-        self.assertEqual(outputs[0][0, :, 2, 14, 56].tolist(), [0, 0])
+        self.assertEqual(outputs[0][0, :, 2, 128, 192].tolist(), [255, 0])
+        self.assertEqual(outputs[0][0, :, 2, 112, 336].tolist(), [0, 0])
 
     def test_replacement_copies_original_features_over_an_erased_track(self):
         scene = self.scene()
         scene.replace("near", "far")
         layers = scene.compile(self.stem, align=True)
         result = layers.taps[2](self.values, 0)
-        self.assertEqual(result[0, :, 0, 14, 8].tolist(), [0, 255])
-        self.assertEqual(result[0, :, 0, 14, 56].tolist(), [0, 255])
+        self.assertEqual(result[0, :, 0, 112, 48].tolist(), [0, 255])
+        self.assertEqual(result[0, :, 0, 112, 336].tolist(), [0, 255])
 
     def test_locked_copy_preserves_both_instances_and_seeds_only_the_copy(self):
         scene = self.scene()
         subject = scene.find("near").lock_identity()
         subject.copy([(0, 0.75, 0.5), (1, 0.75, 0.5)])
         layers = scene.compile(self.stem, camera=scene.camera.pan(dx=0.125))
-        self.assertTrue(layers.identity[:, 14, 16].all())
-        self.assertTrue(layers.identity[:, 16, 48].all())
-        self.assertFalse(layers.identity[:, 14, 8].any())
+        self.assertTrue(layers.identity[:, 112, 96].all())
+        self.assertTrue(layers.identity[:, 128, 288].all())
+        self.assertFalse(layers.identity[:, 112, 48].any())
         release, selected = Redraw(
             "new background", steps=2, mask=layers.identity
         ).selection(layers)
         self.assertFalse(release.any() or selected.any())
         self.assertEqual(
             layers.report()["motion"]["output_seed"],
-            [46 / 64, 14 / 32, 50 / 64, 18 / 32],
+            [286 / 384, 126 / 256, 290 / 384, 130 / 256],
         )
 
     def test_camera_coordinates_cover_identity_and_holes(self):
@@ -117,29 +117,29 @@ class ControlTests(unittest.TestCase):
         pan = scene.camera.pan(dx=-0.125)
         layers = scene.compile(self.stem, camera=pan)
         layers.taps[0](self.values, 0)
-        self.assertTrue(layers.identity[0, 14, 0])
-        self.assertFalse(layers.identity[0, 14, 8])
-        self.assertTrue(layers.vacated[0, 14, 48])
-        self.assertTrue(layers.missing[0, :, 60].all())
+        self.assertTrue(layers.identity[0, 112, 0])
+        self.assertFalse(layers.identity[0, 112, 48])
+        self.assertTrue(layers.vacated[0, 112, 288])
+        self.assertTrue(layers.missing[0, :, 360].all())
         release, selected = Redraw("repair", steps=4).selection(layers)
-        self.assertTrue(selected[0, 14, 48])
-        self.assertFalse(release[0, 0, 0])
-        self.assertTrue(release[0, 0, 3])
+        self.assertTrue(selected[0, 112, 288])
+        self.assertFalse(release[0, 7, 0])
+        self.assertTrue(release[0, 7, 18])
 
     def test_paste_can_occupy_the_previous_location_of_a_panned_protector(self):
         scene = self.scene()
         protect = np.zeros(self.frames.shape[:3], bool)
-        protect[:, 12:16, 30:34] = True
+        protect[:, 110:114, 190:194] = True
         scene.find("near").move(
-            [(0, 0.5, 14 / 32), (1, 0.5, 14 / 32)], framing="strict"
+            [(0, 0.5, 112 / 256), (1, 0.5, 112 / 256)], framing="strict"
         )
         layers = scene.compile(
             self.stem, protect=protect, camera=scene.camera.pan(dx=0.125)
         )
-        self.assertTrue(layers.protected[:, 14, 40].all())
-        self.assertFalse(layers.protected[:, 14, 32].any())
+        self.assertTrue(layers.protected[:, 112, 240].all())
+        self.assertFalse(layers.protected[:, 112, 192].any())
         result = layers.taps[1](self.values, 0)
-        self.assertEqual(result[0, 0, :, 14, 32].tolist(), [255] * 5)
+        self.assertEqual(result[0, 0, :, 112, 192].tolist(), [255] * 5)
 
     def test_landmark_constraints_have_compact_support(self):
         original = np.array([[[0.25, 0.25], [0.5, 0.5]]] * 2)
@@ -157,15 +157,15 @@ class ControlTests(unittest.TestCase):
 
     def test_real_depth_visibility_and_motion(self):
         scene = self.scene()
-        camera = Camera.from_fov((64, 32), 90)
-        depth = np.full((5, 32, 64), np.inf)
+        camera = Camera.from_fov((384, 256), 90)
+        depth = np.full((5, 256, 384), np.inf)
         depth[2] = 1
         actor = scene.find("near")
         actor.move_3d([camera] * 5, [(0, 0, 2)] * 5, depth=depth, scale_with_depth=True)
         actor.speed(1).speed(0.5)
         layers = scene.compile(self.stem)
         values = layers.taps[0](self.values, 0)
-        self.assertEqual(values[0, 0, :, 16, 32].tolist(), [255, 255, 0, 255, 255])
+        self.assertEqual(values[0, 0, :, 128, 192].tolist(), [255, 255, 0, 255, 255])
         self.assertFalse(layers.occupied[2].any())
         self.assertEqual(
             layers.report()["motion"]["occluded"], [False, False, True, False, False]
@@ -179,7 +179,7 @@ class ControlTests(unittest.TestCase):
             scene.plan()
 
     def test_observation_coverage_counts_distinct_views_not_repeated_frames(self):
-        a = Camera.from_fov((64, 32), 90)
+        a = Camera.from_fov((384, 256), 90)
         b = a.turn(yaw=40)
         left = View(self.frames[0], a)
         right = View(self.frames[1], b)
@@ -191,6 +191,152 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(full.coverage, (1, 1))
         json.dumps(full.report(), allow_nan=False)
         self.assertTrue(all(ref["assigned_pixels"] for ref in full.references))
+
+    def test_grade_with_remove_and_move_keeps_vacated_holes_and_halos_consistently_graded(
+        self,
+    ):
+        from lsp.scene import _pixel_stats
+
+        # Uniform mid-gray background (120, 120, 120) with a red moving object crossing frames 0..4
+        # so background_taps recovers reliable background everywhere the object was at frame 0.
+        frames = np.full((5, 256, 384, 3), 120, dtype=np.uint8)
+        matte = np.zeros((5, 256, 384), dtype=np.float32)
+        for i in range(5):
+            x0 = 40 + i * 32
+            frames[i, 100:112, x0 : x0 + 12] = [240, 20, 20]
+            matte[i, 100:112, x0 : x0 + 12] = 1.0
+
+        stem = torch.nn.Conv3d(3, 3, 3, bias=False)
+        with torch.no_grad():
+            stem.weight.zero_()
+            stem.weight[:, :, 2, 1, 1] = torch.eye(3)
+
+        # Build exact stem tap-0 input matching the normalized frames.
+        rgb = torch.from_numpy(frames).permute(3, 0, 1, 2)[None].float()
+        mean, std = _pixel_stats(rgb)
+        features = (rgb / 255.0 - mean) / std
+
+        # 1. grade (+1 EV) + remove: vacated hole at frame 0 (x=40..52) MUST equal graded background!
+        scene_rm = lsp.analyze(frames, subjects={"obj": matte}, device="cpu")
+        scene_rm.find("obj").remove()
+        layers_rm = scene_rm.compile(stem, grade={"exposure": 1.0})
+        out_rm = layers_rm.taps[0](features, 0)
+        intact_bg = out_rm[0, :, 0, 20, 20]
+        vacated_hole = out_rm[0, :, 0, 106, 46]
+        torch.testing.assert_close(vacated_hole, intact_bg, atol=1e-4, rtol=1e-4)
+
+        # 2. grade (+1 EV) + move: vacated hole matches graded background AND 2-px paste halo has no seam!
+        scene_mv = lsp.analyze(frames, subjects={"obj": matte}, device="cpu")
+        scene_mv.find("obj").move([(0, 0.75, 0.5), (1, 0.75, 0.5)])
+        layers_mv = scene_mv.compile(stem, grade={"exposure": 1.0})
+        out_mv = layers_mv.taps[0](features, 0)
+        torch.testing.assert_close(
+            out_mv[0, :, 0, 106, 46], out_mv[0, :, 0, 20, 20], atol=1e-4, rtol=1e-4
+        )
+        # Destination center (x=288, y=128) carries the graded red subject, while 2px outside
+        # its 12x12 footprint (x=281, y=128 -> margin halo) stays equal to graded background!
+        halo_px = out_mv[0, :, 0, 128, 281]
+        torch.testing.assert_close(
+            halo_px, out_mv[0, :, 0, 20, 20], atol=1e-4, rtol=1e-4
+        )
+        self.assertGreater(out_mv[0, 0, 0, 128, 288].item(), intact_bg[0].item())
+
+    def test_render_onloads_supplied_vae_holds_lock_closes_internal_runtime_and_reuses_pipe_vae(
+        self,
+    ):
+        from types import SimpleNamespace
+
+        from PIL import Image
+
+        from lsp import MODELS, Runtime
+        from lsp.runtime import Result
+        from lsp.scene import Sample
+
+        model = MODELS["minimax-h3"]
+        frames = np.zeros((124, 256, 384, 3), dtype=np.uint8)
+        matte = np.zeros(frames.shape[:3], np.float32)
+        matte[:, 12:28, 12:28] = 1
+        sample = Sample(model, torch.zeros(model.grid_shape((384, 256))))
+        decoded = [Image.new("RGB", (384, 256), "black") for _ in range(124)]
+
+        # 1. Caller-supplied vae=pipe.vae MUST still invoke _lsp_ensure_onloaded at entry.
+        ensure_calls = []
+        supplied_vae = torch.nn.Module()
+        supplied_vae.encoder = torch.nn.Module()
+        supplied_vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
+        supplied_vae._lsp_ensure_onloaded = lambda backward=False: ensure_calls.append(
+            backward
+        )
+        scene = lsp.analyze(frames, subjects={"a": matte}, device="cpu")
+        scene.find("a").remove()
+        with (
+            patch("lsp.control.encode", return_value=sample),
+            patch("lsp.control.decode", return_value=decoded),
+        ):
+            scene.render(vae=supplied_vae)
+        self.assertEqual(ensure_calls, [False])
+
+        # 2. Internal Runtime created when runtime=None + redraw is closed on exit,
+        #    standalone VAE is freed before _guided, and refine re-acquires pipe.vae without calling load_vae again!
+        redraw = Redraw("relight", mask=matte > 0, steps=2)
+        fb_mask = np.zeros(frames.shape[:3], bool)
+        fb_mask[0, 128:160, 128:160] = True
+        scene_fb = lsp.analyze(frames, subjects={"a": matte}, device="cpu")
+        scene_fb.find("a").remove()
+
+        pipe_vae = torch.nn.Module()
+        pipe_vae.encoder = torch.nn.Module()
+        pipe_vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
+        pipe_vae.load_state_dict(supplied_vae.state_dict())
+        pipe_vae_calls = []
+        pipe_vae._lsp_ensure_onloaded = lambda backward=False: pipe_vae_calls.append(
+            backward
+        )
+        standalone_vae = torch.nn.Module()
+        standalone_vae.encoder = torch.nn.Module()
+        standalone_vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
+        standalone_vae.load_state_dict(supplied_vae.state_dict())
+
+        rt = Runtime.local(model.id, model.revision)
+        closed = []
+        orig_close = rt.close
+
+        def spy_close():
+            closed.append(True)
+            orig_close()
+
+        rt.close = spy_close
+        cache_clears = []
+
+        def fake_guided(runtime_arg, req, src, release):
+            # Simulate guided load populating runtime.adapter.pipe.vae.
+            runtime_arg.adapter.pipe = SimpleNamespace(vae=pipe_vae)
+            # Standalone VAE must have already triggered empty_cache before _guided.
+            self.assertGreaterEqual(len(cache_clears), 1)
+            return Result(decoded, {}, model.revision, sample)
+
+        with (
+            patch("lsp.control.Runtime.local", return_value=rt),
+            patch("lsp.shot.load_vae", return_value=standalone_vae) as load_vae,
+            patch("lsp.control.encode", return_value=sample),
+            patch("lsp.control.decode", return_value=decoded),
+            patch("lsp.shot._guided", side_effect=fake_guided),
+            patch(
+                "lsp.refine.refine_region", return_value=(sample, {"applied": False})
+            ),
+            patch("torch.cuda.is_available", return_value=True),
+            patch(
+                "torch.cuda.empty_cache", side_effect=lambda: cache_clears.append(True)
+            ),
+        ):
+            scene_fb.render(redraw=redraw, feedback=fb_mask, max_steps=2)
+
+        # Standalone load_vae called ONCE (initial encode), NOT duplicated for refine!
+        self.assertEqual(load_vae.call_count, 1)
+        # Re-acquired pipe.vae was onloaded with backward=True for refine.
+        self.assertIn(True, pipe_vae_calls)
+        # Internally created runtime was closed cleanly on exit.
+        self.assertEqual(closed, [True])
 
     def test_decline_unreachable_goal_before_loading_the_vae(self):
         frames = np.zeros((124, 256, 384, 3), dtype=np.uint8)

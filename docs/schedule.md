@@ -84,7 +84,7 @@ with scheduled_context(pipe, request, plan, info):
     frames = generate(pipe, request, lambda p, i, t, v: {})
 ```
 
-Existing `clean_context` and `Sample.guide(..., clean=True)` behavior is unchanged.
+Existing `clean_context` and `Sample.guide(..., clean=True)` map linear release strengths onto H3's shifted sigma curve via `lsp.h3.shift_threshold(strength, shift=flow_shift)` (so `strength=0.65` releases across ~65% of denoising steps under `shift=12.0`), and both `clean_context` and `SchedulePlan` conservatively lock any 2×2 spatial patch touching a locked (`0`) cell so no 96-dim `proj_in` token mixes clean and noisy latents. `scheduled_context` and `clean_context` also reject Ref2VA pipelines (`pipe.transformer is None`) and `stochastic_sampling=True` schedulers.
 
 ## Latent drift alignment (`lsp.ops.align_drift`)
 
@@ -107,8 +107,10 @@ aligned = align_drift(
 ```
 
 Enabling `align_drift=True` on `SchedulePlan` / `scheduled_guide` / `complete_holes`
-runs per-step alignment against the noise-matched draft reference before re-anchoring
-`g == 0` cells.
+measures affine drift over locked anchor cells from pre-clamp `z_model_next` against
+the anchor reference (never fighting editable content when `align_mask=None`, and
+no-oping cleanly if no locked cells exist) — or over an explicit `align_mask` — then
+applies the affine correction to `z_next` before re-anchoring `g == 0` cells.
 
 ## Bidirectional latent-time hole completion and safe splicing (`lsp.latent`)
 

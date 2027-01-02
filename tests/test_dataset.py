@@ -36,13 +36,14 @@ HAS_GPU_DEPS = all(
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "qwen-image"
 
 
-def _make_verified_result(cap, value: int, *, weights="w-digest-1", extra_metrics=None):
+def _make_verified_result(cap, value: int, *, weights="a" * 64, extra_metrics=None):
     from PIL import Image
 
     frame = Image.new("RGB", (16, 16), (value, 40, 80))
     metrics = {
         "weights_before": weights,
         "weights_after": weights,
+        "events": [{"step": 0, "sigma": 0.5, "delta": 0.1}],
     }
     if extra_metrics:
         metrics.update(extra_metrics)
@@ -150,6 +151,24 @@ class RepairPairContractTests(unittest.TestCase):
         # delta_score mismatch rejected.
         with self.assertRaises(ValueError):
             RepairPair(**(self._base_kwargs() | {"delta_score": 0.99}))
+        # Non-hex sdk_source_sha256 rejected.
+        with self.assertRaisesRegex(ValueError, "sdk_source_sha256"):
+            RepairPair(**(self._base_kwargs() | {"sdk_source_sha256": "not-a-hex"}))
+        # Reward mismatch or non-positive reward rejected.
+        with self.assertRaisesRegex(ValueError, "reward"):
+            RepairPair(**(self._base_kwargs() | {"reward": 0.99}))
+        with self.assertRaisesRegex(ValueError, "positive"):
+            RepairPair(
+                **(
+                    self._base_kwargs()
+                    | {
+                        "score_before": None,
+                        "score_after": -0.5,
+                        "delta_score": None,
+                        "reward": -0.5,
+                    }
+                )
+            )
 
 
 @unittest.skipUnless(HAS_GPU_DEPS, "requires torch, transformers, diffusers, and PIL")
@@ -394,13 +413,14 @@ class AntiCheatAndPersistenceTests(unittest.TestCase):
             tied,
             clean_fix,
         ]
-        # Scores for attempts that pass regression_guard (attempt 4 fails guard).
-        scores = iter([0.40, 0.99, 0.98, 0.97, 0.40, 0.85])
+        # Scores for verified attempts that pass regression_guard (attempts 1..3 fail closed
+        # before evaluation/guard; attempt 4 is the 1st call to guard and is rejected).
+        scores = iter([0.40, 0.40, 0.85])
         guard_calls = {"n": 0}
 
         def guard(cand, base):
             guard_calls["n"] += 1
-            return guard_calls["n"] != 4  # reject attempt 4
+            return guard_calls["n"] != 1  # reject attempt 4
 
         outcome = iterate(
             runtime,
@@ -415,13 +435,20 @@ class AntiCheatAndPersistenceTests(unittest.TestCase):
         )
         self.assertTrue(outcome.trace[0].frozen_weights_verified)
         self.assertTrue(outcome.trace[0].latent_only_verified)
+        # Cheated attempts fail closed in iterate() and are NEVER evaluated or crowned best.
         self.assertFalse(outcome.trace[1].latent_only_verified)
+        self.assertIsNone(outcome.trace[1].evaluation)
+        self.assertIn("latent-only", outcome.trace[1].error)
         self.assertFalse(outcome.trace[2].latent_only_verified)
+        self.assertIsNone(outcome.trace[2].evaluation)
         self.assertFalse(outcome.trace[3].frozen_weights_verified)
+        self.assertIsNone(outcome.trace[3].evaluation)
+        self.assertIn("frozen weight", outcome.trace[3].error)
         self.assertTrue(outcome.trace[4].rejected_regression)
         self.assertTrue(outcome.trace[5].frozen_weights_verified)
         self.assertTrue(outcome.trace[6].frozen_weights_verified)
         self.assertTrue(outcome.trace[6].latent_only_verified)
+        self.assertIs(outcome.best.result, clean_fix)
 
         # Strict RLVR gate rejects attempts 1..5 and extracts ONLY (0 -> 6).
         verified = extract_repair_samples(
@@ -438,9 +465,42 @@ class AntiCheatAndPersistenceTests(unittest.TestCase):
         self.assertTrue(verified[0].verified_frozen_weights)
         self.assertTrue(verified[0].verified_latent_only)
 
-        # With require_verified=False, unverified high-scoring attempt 1 is permitted (flagged False).
+        # On a trace with an unverified scored attempt, require_verified=False emits it
+        # flagged False, and to_sft_messages rejects it by default unless require_verified=False.
+        manual = Iteration(
+            best=None,
+            trace=(
+                Attempt(
+                    capability=self.cap,
+                    inputs=self.inputs,
+                    steps=12,
+                    evaluation=Evaluation(score=0.40, feedback="base"),
+                    frozen_weights_verified=True,
+                    latent_only_verified=True,
+                ),
+                Attempt(
+                    capability=self.cap,
+                    inputs=self.inputs,
+                    steps=12,
+                    evaluation=Evaluation(score=0.99, feedback="unverified"),
+                    frozen_weights_verified=True,
+                    latent_only_verified=False,
+                ),
+            ),
+            mode="post_hoc",
+        )
+        self.assertEqual(
+            extract_repair_samples(
+                manual,
+                goal="Move mug cleanly",
+                model_id=self.cap.model.id,
+                model_revision=self.cap.model.revision,
+                require_verified=True,
+            ),
+            (),
+        )
         unfiltered = extract_repair_samples(
-            outcome,
+            manual,
             goal="Move mug cleanly",
             model_id=self.cap.model.id,
             model_revision=self.cap.model.revision,
@@ -449,6 +509,104 @@ class AntiCheatAndPersistenceTests(unittest.TestCase):
         self.assertEqual(len(unfiltered), 1)
         self.assertEqual(unfiltered[0].fix_attempt_index, 1)
         self.assertFalse(unfiltered[0].verified_latent_only)
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            to_sft_messages(unfiltered[0])
+        sft_override = to_sft_messages(unfiltered[0], require_verified=False)
+        self.assertFalse(sft_override["metadata"]["verified_latent_only"])
+
+    def test_per_attempt_observations_and_negative_reward_rejection_and_bundle_crosscheck(
+        self,
+    ):
+        # 1. Failed -> negative-score transition must NOT emit negative-reward pair,
+        #    while subsequent positive-delta step DOES emit with per-attempt observations.
+        trace = (
+            Attempt(
+                capability=self.cap,
+                inputs=self.inputs,
+                steps=12,
+                error="missed contact",
+                frozen_weights_verified=True,
+                latent_only_verified=True,
+            ),
+            Attempt(
+                capability=self.cap,
+                inputs=self.inputs,
+                steps=12,
+                evaluation=Evaluation(score=-2.0, feedback="still far"),
+                frozen_weights_verified=True,
+                latent_only_verified=True,
+            ),
+            Attempt(
+                capability=self.cap,
+                inputs=self.inputs,
+                steps=12,
+                evaluation=Evaluation(score=-0.5, feedback="closer"),
+                frozen_weights_verified=True,
+                latent_only_verified=True,
+            ),
+            Attempt(
+                capability=self.cap,
+                inputs=self.inputs,
+                steps=12,
+                evaluation=Evaluation(score=0.9, feedback="hit"),
+                frozen_weights_verified=True,
+                latent_only_verified=True,
+            ),
+        )
+        per_obs = {
+            1: ObservationBundle(frames=124, artifact_files=("artifacts/step1.png",)),
+            2: ObservationBundle(frames=124, artifact_files=("artifacts/step2.png",)),
+            3: ObservationBundle(frames=124, artifact_files=("artifacts/step3.png",)),
+        }
+        samples = extract_repair_samples(
+            Iteration(best=None, trace=trace, mode="post_hoc"),
+            goal="Reach contact",
+            model_id=self.cap.model.id,
+            model_revision=self.cap.model.revision,
+            observations=per_obs,
+        )
+        self.assertEqual(len(samples), 2)
+        self.assertEqual(
+            (samples[0].baseline_attempt_index, samples[0].fix_attempt_index), (1, 2)
+        )
+        self.assertEqual(
+            samples[0].observation_before.artifact_files, ("artifacts/step1.png",)
+        )
+        self.assertEqual(
+            samples[0].observation_after.artifact_files, ("artifacts/step2.png",)
+        )
+        self.assertAlmostEqual(samples[0].reward, 1.5)
+        self.assertEqual(
+            (samples[1].baseline_attempt_index, samples[1].fix_attempt_index), (2, 3)
+        )
+        self.assertEqual(
+            samples[1].observation_before.artifact_files, ("artifacts/step2.png",)
+        )
+        self.assertEqual(
+            samples[1].observation_after.artifact_files, ("artifacts/step3.png",)
+        )
+        self.assertAlmostEqual(samples[1].reward, 1.4)
+
+        # 2. export_bundle cross-checks observation_before/after.artifact_files against artifacts.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = root / "s1.png"
+            p2 = root / "s2.png"
+            p1.write_bytes(b"png1")
+            p2.write_bytes(b"png2")
+            missing_dir = root / "missing_art_bundle"
+            with self.assertRaisesRegex(ValueError, "missing referenced"):
+                export_bundle([samples[0]], missing_dir, artifacts={"step1.png": p1})
+            self.assertFalse(missing_dir.exists())
+
+            ok_dir = root / "ok_bundle"
+            export_bundle(
+                [samples[0]],
+                ok_dir,
+                artifacts={"step1.png": p1, "step2.png": p2},
+            )
+            self.assertTrue((ok_dir / "manifest.json").is_file())
+            self.assertEqual(ok_dir.stat().st_mode & 0o777, 0o700)
 
     def test_failed_baseline_followed_by_verified_fix_emits_sample(self):
         trace = (

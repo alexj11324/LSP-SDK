@@ -187,10 +187,7 @@ def _source_audio(source, *, frames, fps):
         return None, None
     from .audio import read_audio
 
-    try:
-        return read_audio(path, frames=frames, fps=fps)
-    except (OSError, ValueError, RuntimeError):
-        return None, None
+    return read_audio(path, frames=frames, fps=fps)
 
 
 class Registry:
@@ -380,7 +377,12 @@ class Registry:
         if isinstance(caps[0].program, ShotProgram) != (source is not None):
             raise ValueError("provide a source only for shot programs")
         if runtime is None:
-            runtime = Runtime.local(program.model.id, program.model.revision)
+            local_kwargs = (
+                {"frames": program.model.frames} if is_h3(program.model) else {}
+            )
+            runtime = Runtime.local(
+                program.model.id, program.model.revision, **local_kwargs
+            )
         if isinstance(runtime, Runtime):
             for i, request in enumerate(requests):
                 runtime.plan(

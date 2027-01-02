@@ -1,11 +1,15 @@
+import gc
 import hashlib
 import json
+import logging
+import os
 import time
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import RLock
 from typing import TYPE_CHECKING, Protocol
 
@@ -30,6 +34,9 @@ class ModelAdapter(Protocol):
 
     def load(self): ...
     def generate(self, request: Request, callback): ...
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _image_digest(image):
@@ -129,9 +136,10 @@ class DiffusersAdapter:
             if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
                 raise RuntimeError("a CUDA GPU with BF16 support is required")
             if is_h3(self.model):
+                from .community import community_only, community_source
                 from .h3 import load_pipeline
 
-                self.pipe = load_pipeline(
+                pipe = load_pipeline(
                     self.model,
                     keyframes=bool(self.keyframes),
                     pictures=bool(self.pictures),
@@ -139,6 +147,18 @@ class DiffusersAdapter:
                     int8_offload=self.int8_offload,
                     audio=self.audio,
                 )
+                if not hasattr(pipe, "_lsp_weights_source"):
+                    pipe._lsp_weights_source = (
+                        community_source()
+                        if community_only()
+                        else {
+                            "repo": self.model.id,
+                            "revision": self.model.revision,
+                        }
+                    )
+                if not hasattr(pipe, "_lsp_int8_offload"):
+                    pipe._lsp_int8_offload = bool(self.int8_offload or community_only())
+                self.pipe = pipe
                 return self.pipe
             cls = QwenImagePipeline if self.model.frames == 1 else WanPipeline
             pipe = cls.from_pretrained(
@@ -308,110 +328,130 @@ class Result:
             raise RuntimeError("incomplete video output")
 
     def save(self, directory):
+        from .audio import write_private_exclusive
+
         self._verify_output()
         dest = Path(directory)
-        dest.mkdir(parents=True, exist_ok=False)
-        if len(self.frames) == 1:
-            media = dest / "image.png"
-            self.frames[0].save(media)
-        else:
-            media = dest / "video.mp4"
-            self._write_video(media, self.frames)
-        if media.stat().st_size == 0:
-            raise RuntimeError("empty media output")
-        if self.audio is not None:
-            from .audio import mux_audio
-
-            self.metrics["audio"] = mux_audio(
-                media,
-                self.audio,
-                frames=len(self.frames),
-                fps=self.metrics.get("fps", 8),
-                sample_rate=self.sample_rate,
-            )
-            self.metrics["audio"]["source"] = self.metrics.get(
-                "audio_source", "generated"
-            )
-        report = dict(
-            self.metrics,
-            sdk_source_sha256=self.metrics.get("sdk_source_sha256") or _sdk_digest(),
-            media=media.name,
-            sha256=hashlib.sha256(media.read_bytes()).hexdigest(),
-        )
-        if self.sequence is not None:
-            sequence = dest / "sequence.mp4"
-            self._write_video(sequence, self.sequence)
-            if self.sequence_audio is not None:
+        if dest.exists() or dest.is_symlink():
+            raise FileExistsError(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        audio_meta = None
+        with TemporaryDirectory(dir=dest.parent) as tmp:
+            stage = Path(tmp) / "stage"
+            stage.mkdir(mode=0o700)
+            os.chmod(stage, 0o700)
+            if len(self.frames) == 1:
+                media = stage / "image.png"
+                self.frames[0].save(media)
+            else:
+                media = stage / "video.mp4"
+                self._write_video(media, self.frames)
+            if media.stat().st_size == 0:
+                raise RuntimeError("empty media output")
+            if self.audio is not None:
                 from .audio import mux_audio
 
-                report["sequence_audio"] = mux_audio(
-                    sequence,
-                    self.sequence_audio,
-                    frames=len(self.sequence),
+                audio_meta = mux_audio(
+                    media,
+                    self.audio,
+                    frames=len(self.frames),
                     fps=self.metrics.get("fps", 8),
-                    sample_rate=self.sequence_sample_rate,
+                    sample_rate=self.sample_rate,
                 )
-                report["sequence_audio"]["source"] = "sequence"
-            report.update(
-                sequence=sequence.name,
-                sequence_frames=len(self.sequence),
-                sequence_sha256=hashlib.sha256(sequence.read_bytes()).hexdigest(),
+                audio_meta["source"] = self.metrics.get("audio_source", "generated")
+            report = dict(
+                self.metrics,
+                sdk_source_sha256=self.metrics.get("sdk_source_sha256")
+                or _sdk_digest(),
+                media=media.name,
+                sha256=hashlib.sha256(media.read_bytes()).hexdigest(),
             )
-        if self.sample is not None:
-            path = dest / "sample.safetensors"
-            sample_sha = self.sample.save(path)
-            report.update(
-                sample=path.name,
-                sample_sha256=sample_sha,
-            )
-        if self.audio_latents is not None:
-            from .audio import save_audio_latents
+            if audio_meta is not None:
+                report["audio"] = audio_meta
+            if self.sequence is not None:
+                sequence = stage / "sequence.mp4"
+                self._write_video(sequence, self.sequence)
+                if self.sequence_audio is not None:
+                    from .audio import mux_audio
 
-            path = dest / "audio_latents.safetensors"
+                    report["sequence_audio"] = mux_audio(
+                        sequence,
+                        self.sequence_audio,
+                        frames=len(self.sequence),
+                        fps=self.metrics.get("fps", 8),
+                        sample_rate=self.sequence_sample_rate,
+                    )
+                    report["sequence_audio"]["source"] = "sequence"
+                report.update(
+                    sequence=sequence.name,
+                    sequence_frames=len(self.sequence),
+                    sequence_sha256=hashlib.sha256(sequence.read_bytes()).hexdigest(),
+                )
             if self.sample is not None:
-                model = self.sample.model
-            elif self.model_revision == MODELS["minimax-h3"].revision:
-                req_frames = (
-                    self.metrics.get("request", {})
-                    .get("capability", {})
-                    .get("model", {})
-                    .get("frames")
+                path = stage / "sample.safetensors"
+                sample_sha = self.sample.save(path)
+                report.update(
+                    sample=path.name,
+                    sample_sha256=sample_sha,
                 )
-                if is_valid_h3_frames(req_frames):
-                    model = h3_model(frames=req_frames)
-                elif is_valid_h3_frames(len(self.frames)):
-                    model = h3_model(frames=len(self.frames))
+            if self.audio_latents is not None:
+                from .audio import save_audio_latents
+
+                path = stage / "audio_latents.safetensors"
+                if self.sample is not None:
+                    model = self.sample.model
+                elif self.model_revision == MODELS["minimax-h3"].revision:
+                    req_frames = (
+                        self.metrics.get("request", {})
+                        .get("capability", {})
+                        .get("model", {})
+                        .get("frames")
+                    )
+                    if is_valid_h3_frames(req_frames):
+                        model = h3_model(frames=req_frames)
+                    elif is_valid_h3_frames(len(self.frames)):
+                        model = h3_model(frames=len(self.frames))
+                    else:
+                        model = MODELS["minimax-h3"]
                 else:
-                    model = MODELS["minimax-h3"]
-            else:
-                model = None
-            digest = save_audio_latents(
-                self.audio_latents,
-                path,
-                model=model,
-                fps=self.metrics.get("fps", 24),
-                sample_rate=self.sample_rate or 32000,
-            )
-            report.update(
-                audio_latents=path.name,
-                audio_latents_sha256=digest,
-            )
-        for i, foreground, depth in self.guides:
-            for name, guide in (("foreground", foreground), ("depth", depth)):
-                guide.save(dest / f"{name}-{i:03}.png")
-        if self.release is not None:
-            from safetensors.torch import save
+                    model = None
+                digest = save_audio_latents(
+                    self.audio_latents,
+                    path,
+                    model=model,
+                    fps=self.metrics.get("fps", 24),
+                    sample_rate=self.sample_rate or 32000,
+                )
+                report.update(
+                    audio_latents=path.name,
+                    audio_latents_sha256=digest,
+                )
+            for i, foreground, depth in self.guides:
+                for name, guide in (("foreground", foreground), ("depth", depth)):
+                    guide.save(stage / f"{name}-{i:03}.png")
+            if self.release is not None:
+                from safetensors.torch import save
 
-            from .audio import write_private_exclusive
-
-            path = dest / "release.safetensors"
-            data = save({"release": self.release.detach().cpu().contiguous()})
-            report.update(
-                release=path.name,
-                release_sha256=write_private_exclusive(path, data),
+                path = stage / "release.safetensors"
+                data = save({"release": self.release.detach().cpu().contiguous()})
+                report.update(
+                    release=path.name,
+                    release_sha256=write_private_exclusive(path, data),
+                )
+            write_private_exclusive(
+                stage / "run.json",
+                json.dumps(report, indent=2, allow_nan=False).encode("utf-8"),
             )
-        (dest / "run.json").write_text(json.dumps(report, indent=2))
-        return media
+            if dest.exists() or dest.is_symlink():
+                raise FileExistsError(dest)
+            os.rename(stage, dest)
+        if audio_meta is not None:
+            self.metrics["audio"] = audio_meta
+        return dest / media.name
+
+
+class _WeightMutationError(RuntimeError):
+    """Raised when frozen model parameters change during execution."""
 
 
 class Runtime:
@@ -421,13 +461,40 @@ class Runtime:
         self._weight_digest = None
         self._tainted = False
 
+    def close(self):
+        """Detach offload hooks, drop the loaded pipeline, and release CUDA memory."""
+        import torch
+
+        from .offload import detach_h3_offload
+
+        with self._lock:
+            pipe = getattr(self.adapter, "pipe", None)
+            if pipe is not None:
+                try:
+                    detach_h3_offload(pipe)
+                finally:
+                    if hasattr(self.adapter, "pipe"):
+                        self.adapter.pipe = None
+                if not self._tainted:
+                    self._weight_digest = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
     def _verify_weights(self, pipe):
         digest = weights(pipe)
         if self._weight_digest is None:
             self._weight_digest = digest
         elif digest != self._weight_digest:
             self._tainted = True
-            raise RuntimeError("model parameters changed")
+            raise _WeightMutationError("model parameters changed")
         return digest
 
     @classmethod
@@ -530,18 +597,29 @@ class Runtime:
             if is_h3(cap.model):
                 from .community import community_only, community_source
 
-                community = community_only()
-                result.metrics["weights_source"] = (
-                    community_source()
-                    if community
-                    else {"repo": cap.model.id, "revision": cap.model.revision}
-                )
+                pipe = getattr(self.adapter, "pipe", None)
+                stamped_source = getattr(pipe, "_lsp_weights_source", None)
+                if stamped_source is None:
+                    stamped_source = result.metrics.get("weights_source")
+                stamped_int8 = getattr(pipe, "_lsp_int8_offload", None)
+                if stamped_source is not None:
+                    result.metrics["weights_source"] = dict(stamped_source)
+                else:
+                    community = community_only()
+                    result.metrics["weights_source"] = (
+                        community_source()
+                        if community
+                        else {"repo": cap.model.id, "revision": cap.model.revision}
+                    )
                 denoised = bool(result.metrics.get("events"))
-                result.metrics["int8_offload"] = (
-                    bool(getattr(self.adapter, "int8_offload", False) or community)
-                    if denoised
-                    else False
-                )
+                if not denoised:
+                    result.metrics["int8_offload"] = False
+                elif isinstance(stamped_int8, bool):
+                    result.metrics["int8_offload"] = stamped_int8
+                else:
+                    result.metrics["int8_offload"] = bool(
+                        getattr(self.adapter, "int8_offload", False) or community_only()
+                    )
             elif getattr(self.adapter, "int8_offload", False) and result.metrics.get(
                 "events"
             ):
@@ -644,11 +722,14 @@ class Runtime:
                     request.seed ^ 0x4C5350
                 )
             snapshot = grid.clone()
-            updated = (
-                hook(snapshot, i, sigma, request.inputs)
-                if hook
-                else intervene(snapshot, request.inputs, cap.program, sigma, rng)
-            )
+            audio_only = hook is None and audio_hook is not None
+            if hook is not None:
+                updated = hook(snapshot, i, sigma, request.inputs)
+            elif audio_only:
+                # Audio-only hook runs must never silently apply declarative video edits.
+                updated = snapshot
+            else:
+                updated = intervene(snapshot, request.inputs, cap.program, sigma, rng)
             checked(grid, updated)
             remember(updated, i)
             events.append(
@@ -662,11 +743,15 @@ class Runtime:
                 # UniPC would otherwise correct the replacement toward the pre-edit trajectory.
                 scheduler.last_sample = None
                 scheduler.lower_order_nums = 0
-            updates = {
-                "latents": updated.flatten(2).transpose(1, 2).contiguous()
-                if image
-                else updated
-            }
+            updates = (
+                {}
+                if audio_only
+                else {
+                    "latents": updated.flatten(2).transpose(1, 2).contiguous()
+                    if image
+                    else updated
+                }
+            )
             if audio_hook is not None:
                 stereo = values["audio_latents"]
                 audio_sigma = float(p.audio_scheduler.sigmas[i + 1])
@@ -685,6 +770,8 @@ class Runtime:
                     audio_sample = edited.detach().to("cpu", copy=True)
             return updates
 
+        in_flight = None
+        after = None
         try:
             # H3 can move the VAE mid-call. Its new weights must support decoder feedback.
             with (
@@ -717,8 +804,32 @@ class Runtime:
                         raise RuntimeError(
                             "missing or repeated external attention calls"
                         )
+        except BaseException as exc:
+            in_flight = exc
+            raise
         finally:
-            after = self._verify_weights(pipe)
+            if in_flight is not None:
+                from .offload import offload_stranded_h3
+
+                try:
+                    offload_stranded_h3(pipe)
+                except Exception:
+                    _LOGGER.debug(
+                        "failed to offload stranded H3 state after execution error",
+                        exc_info=True,
+                    )
+                try:
+                    after = self._verify_weights(pipe)
+                except _WeightMutationError:
+                    raise
+                except Exception:
+                    self._tainted = True
+                    _LOGGER.debug(
+                        "weight verification failed after execution error; runtime tainted",
+                        exc_info=True,
+                    )
+            else:
+                after = self._verify_weights(pipe)
         if checkpoint is not None and checkpoint.paused:
             return checkpoint.save(events, rng)
         audio = sample_rate = None

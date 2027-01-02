@@ -64,10 +64,12 @@ def time_ramp(levels, change):
         raise ValueError("change frame outside clip")
     t = torch.arange(frames, device=levels.device, dtype=torch.float32)
     weight = _pool(((t - spec.frame) / spec.ramp).clamp(0, 1))
-    return torch.lerp(
-        levels.new_tensor(spec.before, dtype=torch.float32),
-        levels.float(),
-        weight[:, None, None],
+    target = levels.float()
+    # Cap the pre-transition floor by each cell's target and keep locked (0) cells locked.
+    start = torch.minimum(target, target.new_tensor(spec.before))
+    ramped = torch.lerp(start, target, weight[:, None, None])
+    return torch.where(
+        target == 0, torch.zeros_like(ramped), torch.minimum(ramped, target)
     )
 
 
@@ -363,6 +365,7 @@ def moving_envelope(
     base=0.0,
     feather=0.0,
     frames=None,
+    clock="auto",
     device=None,
 ):
     """Build a continuous moving-region schedule g(t, h, w) in [0, 1].
@@ -415,7 +418,16 @@ def moving_envelope(
         if radius is None:
             raise ValueError("center paths require a positive radius")
         ry, rx = _parse_radius(radius, allow_zero=False)
-        centers = [center(path, time_at(i, t_len)) for i in range(t_len)]
+        if clock not in ("auto", "uniform", "h3_latent"):
+            raise ValueError("clock must be 'auto', 'uniform', or 'h3_latent'")
+        resolved_clock = (
+            ("h3_latent" if 37 <= t_len <= 102 and (t_len - 2) % 5 == 0 else "uniform")
+            if clock == "auto"
+            else clock
+        )
+        centers = [
+            center(path, time_at(i, t_len, clock=resolved_clock)) for i in range(t_len)
+        ]
         boxes = None
     elif arity == 2:
         if len(path) != t_len:

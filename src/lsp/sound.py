@@ -21,6 +21,7 @@ from .contracts import (
     MODELS,
     Model,
     h3_audio_latents,
+    h3_audio_samples,
     h3_model,
     is_h3,
     is_valid_h3_frames,
@@ -306,6 +307,27 @@ def _prepare_waveform(waveform: torch.Tensor) -> torch.Tensor:
     if waveform.shape[0] == 1:
         return waveform.expand(H3_AUDIO_CHANNELS, -1).contiguous()
     return waveform.contiguous()
+
+
+def _align_waveform_samples(stereo: torch.Tensor, target_samples: int) -> torch.Tensor:
+    """Align a stereo float32 waveform to ``target_samples`` via trim or smooth edge-fade."""
+    current = int(stereo.shape[1])
+    if current == target_samples:
+        return stereo
+    if current > target_samples:
+        return stereo[:, :target_samples].contiguous()
+    pad = target_samples - current
+    t = torch.arange(1, pad + 1, dtype=torch.float32, device=stereo.device) / float(
+        pad + 1
+    )
+    taper = 0.5 * (1.0 + torch.cos(math.pi * t))
+    if current == 1:
+        tail = stereo.expand(-1, pad)
+    else:
+        cycle = torch.cat((stereo.flip(-1), stereo), dim=-1)
+        repeats = math.ceil(pad / cycle.shape[-1])
+        tail = cycle.repeat(1, repeats)[:, :pad]
+    return torch.cat((stereo, tail * taper), dim=1).contiguous()
 
 
 def _parse_channels(channels) -> tuple[int, ...]:
@@ -634,18 +656,42 @@ def encode_audio(
     *,
     sample_rate: int = H3_AUDIO_SAMPLE_RATE,
     model: Model = MODELS["minimax-h3"],
+    align_to_slots: bool = True,
 ) -> AudioSample:
-    """Encode a 32 kHz mono/stereo float32 waveform through a frozen Audio-VAE."""
+    """Encode a 32 kHz mono/stereo float32 waveform through a frozen Audio-VAE.
+
+    When ``align_to_slots=True`` (default), aligns the waveform length cleanly to
+    exact 800-sample H3 slots (snapping full-clip waveforms within 800 samples of
+    ``h3_audio_samples(model.frames)`` to that exact count via trim or smooth edge-fade).
+    """
     if not is_h3(model):
         raise ValueError("encode_audio requires MiniMax H3")
     if type(sample_rate) is not int or sample_rate != H3_AUDIO_SAMPLE_RATE:
         raise ValueError(f"encode_audio requires sample_rate={H3_AUDIO_SAMPLE_RATE}")
+    if type(align_to_slots) is not bool:
+        raise TypeError("align_to_slots must be a boolean")
     _ensure_audio_vae_onloaded(audio_vae, backward=False)
     device, _dtype, mean, std = _validate_audio_vae(audio_vae, require_encode=True)
     stereo = _prepare_waveform(waveform)
+    target_slots: int | None = None
+    if align_to_slots:
+        expected_h3 = h3_audio_samples(model.frames)
+        n_samples = int(stereo.shape[1])
+        if abs(n_samples - expected_h3) <= H3_AUDIO_HOP_SAMPLES:
+            target_samples = expected_h3
+        else:
+            target_samples = (
+                max(1, round(n_samples / H3_AUDIO_HOP_SAMPLES)) * H3_AUDIO_HOP_SAMPLES
+            )
+        stereo = _align_waveform_samples(stereo, target_samples)
+        target_slots = target_samples // H3_AUDIO_HOP_SAMPLES
     batch = stereo.to(device=device, dtype=torch.float32)[:, None, :]
     with torch.no_grad():
         raw = _encode_posterior_mode(audio_vae, batch)
+        if target_slots is not None and raw.shape[2] != target_slots:
+            raise ValueError(
+                f"audio VAE encode produced {raw.shape[2]} slots, expected {target_slots}"
+            )
         normalized = (raw - mean) / std
     return AudioSample(
         normalized,
@@ -706,12 +752,12 @@ def tile_room_tone(
     *,
     start: int,
     stop: int,
-    total: int = H3_AUDIO_LATENT_FRAMES,
+    total: int | None = None,
 ) -> AudioSample:
     """Build a seamless ping-pong room-tone latent bed ``concat(room, reverse(room))``."""
     if not isinstance(sample, AudioSample):
         raise TypeError("tile_room_tone requires an AudioSample")
-    target = _require_int(total, "total", minimum=1)
+    target = sample.frames if total is None else _require_int(total, "total", minimum=1)
     room = select_window(sample, start, stop)
     cycle = torch.cat((room, torch.flip(room, dims=(-1,))), dim=-1)
     repeats = math.ceil(target / cycle.shape[-1])
@@ -738,7 +784,7 @@ def retime_audio(
     if target == 1:
         return grid.mean(dim=-1, keepdim=True).contiguous()
     return F.interpolate(
-        grid, size=target, mode="linear", align_corners=True
+        grid, size=target, mode="linear", align_corners=False
     ).contiguous()
 
 
@@ -1178,14 +1224,21 @@ def refine_audio(
     max_delta: float = 0.25,
     fft_sizes: Sequence[int] = (256, 512, 1024),
     loss_fn: Callable | None = None,
+    align_to_slots: bool = True,
 ) -> tuple[AudioSample, dict]:
     """Optimize audio latents via Adam through a frozen Audio-VAE decoder.
 
     Restricts updates strictly to ``mask`` slots, bounds L-infinity change to
     ``max_delta``, and keeps the best candidate strictly on loss improvement.
+    When ``align_to_slots=True`` (default), aligns target waveforms whose length
+    differs from ``sample.frames * 800`` by at most one 800-sample slot (covering
+    the 267-sample dual-clock delta on H3 durations where ``frames % 3 != 0``)
+    via trim or smooth edge-fade, while rejecting larger duration mismatches.
     """
     if not isinstance(sample, AudioSample):
         raise TypeError("refine_audio requires an AudioSample")
+    if type(align_to_slots) is not bool:
+        raise TypeError("align_to_slots must be a boolean")
     _ensure_audio_vae_onloaded(audio_vae, backward=True)
     device, _dtype, mean, std = _validate_audio_vae(audio_vae, require_decode=True)
     iters = _require_int(iterations, "iterations", minimum=1)
@@ -1198,9 +1251,14 @@ def refine_audio(
     target_stereo = _prepare_waveform(target_waveform)
     expected_samples = sample.frames * H3_AUDIO_HOP_SAMPLES
     if target_stereo.shape[1] != expected_samples:
-        raise ValueError(
-            f"target_waveform must have {expected_samples} samples, got {target_stereo.shape[1]}"
-        )
+        if (
+            not align_to_slots
+            or abs(target_stereo.shape[1] - expected_samples) > H3_AUDIO_HOP_SAMPLES
+        ):
+            raise ValueError(
+                f"target_waveform must have {expected_samples} samples, got {target_stereo.shape[1]}"
+            )
+        target_stereo = _align_waveform_samples(target_stereo, expected_samples)
     editable_cpu, wave_mask_cpu = _resolve_refine_mask(mask, sample.frames)
 
     expected_decoded = (H3_AUDIO_CHANNELS, 1, expected_samples)

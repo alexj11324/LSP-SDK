@@ -2,7 +2,7 @@
 
 The SDK takes a box and a path from the caller. A project program decides which subject to move, which features to protect, when to move it, and what path to request. The SDK does not detect collisions or choose the desired motion.
 
-Use a stationary shot with one continuously visible subject. The H3 adapter accepts 124 frames at 24 fps, either 384 × 256 or 1344 × 768. `target_region` is a normalized left, top, right, bottom box on the first frame of the edit. `path` contains absolute centers as normalized time, x and y. Right and down are positive. The first point is at time 0 and the last at 1. The portable default keeps the subject in the picture. Set `framing="clip"` for intentional departure and re-entry. The caller can change or omit the example's goal when requesting a different motion.
+Use a stationary shot with one continuously visible subject. The H3 adapter accepts native durations from 124 to 345 frames on the `17*n + 5` grid (5.2–14.4 s at 24 fps, defaulting to 124 frames in this example), at either 384 × 256 or 1344 × 768. `target_region` is a normalized left, top, right, bottom box on the first frame of the edit. `path` contains absolute centers as normalized time, x and y. Right and down are positive. The first point is at time 0 and the last at 1. The portable default keeps the subject in the picture. Set `framing="clip"` for intentional departure and re-entry. The caller can change or omit the example's goal when requesting a different motion.
 
 ```python
 from pathlib import Path
@@ -10,15 +10,21 @@ from lsp import Inputs, MotionGoal, PathTarget
 from lsp.motion import plan_rebound
 
 # These values illustrate a caller-specified event in a fixed camera shot.
-path = plan_rebound((0.82, 0.67), (0.12, 0.13),
-                    contact_frame=72, gravity=0.12)
-inputs = Inputs(prompt="Preserve all other motion.",
-                target_region=(0.79, 0.62, 0.85, 0.72),
-                resolution="1344x768", path=path,
-                goal=MotionGoal(min_span_x=0.5, direction="left", targets=(
-                    PathTarget(seconds=3, xy=(0.12, 0.13), tolerance_px=12),
-                    PathTarget(frame=123, xy=path[-1][1:], tolerance_px=16),
-                )))
+path = plan_rebound((0.82, 0.67), (0.12, 0.13), contact_frame=72, gravity=0.12)
+inputs = Inputs(
+    prompt="Preserve all other motion.",
+    target_region=(0.79, 0.62, 0.85, 0.72),
+    resolution="1344x768",
+    path=path,
+    goal=MotionGoal(
+        min_span_x=0.5,
+        direction="left",
+        targets=(
+            PathTarget(seconds=3, xy=(0.12, 0.13), tolerance_px=12),
+            PathTarget(frame=123, xy=path[-1][1:], tolerance_px=16),
+        ),
+    ),
+)
 Path("motion.json").write_text(inputs.model_dump_json())
 ```
 

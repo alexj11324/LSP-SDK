@@ -105,6 +105,44 @@ class CameraTests(unittest.TestCase):
         self.assertTrue(torch.equal(out[..., 10], grid[..., 10]))
         self.assertFalse(out[..., 14:].any())
 
+    def test_encoder_camera_casts_background_taps_dtype_and_device(self):
+        mask = torch.zeros(3, 16, 32)
+        mask[:, 4:12, 10:18] = 1
+        depth = torch.ones_like(mask)
+        reliable = torch.ones(1, 16, 32, dtype=torch.bool)
+        # Background taps in bfloat16 must cast cleanly to float32 inside encoder_camera.
+        taps = tuple(
+            torch.full((1, 4, 16, 32), 2.5, dtype=torch.bfloat16) for _ in range(3)
+        )
+        edits = encoder_camera(
+            mask, depth, [(0.05, 0.0)] * 3, background=(reliable, taps)
+        )
+        features = torch.zeros(1, 4, 3, 16, 32, dtype=torch.float32)
+        out = edits[0](features, 0)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(out).all())
+        # Reference with float32 taps must match closely.
+        taps_f32 = tuple(t.float() for t in taps)
+        ref = encoder_camera(
+            mask, depth, [(0.05, 0.0)] * 3, background=(reliable, taps_f32)
+        )[0](features, 0)
+        torch.testing.assert_close(out, ref)
+
+    def test_reframe_near_border_object_does_not_smear_into_exposed_edge(self):
+        grid = torch.ones(1, 24, 1, 5, 24)
+        # Near-plane object touching the left border (cols 0..3) with value 50.
+        grid[..., :4] = 50.0
+        mask = torch.zeros(1, 80, 384)
+        depth = torch.zeros_like(mask)
+        depth[..., : 4 * 16] = 1.0
+        out = reframe(grid, mask, depth, [(6 / 24, 0.0)])
+        # Newly exposed left border must show far background (1.0), not smeared near plane (50.0).
+        torch.testing.assert_close(out[..., :5], torch.ones_like(out[..., :5]))
+        # The near object itself shifts cleanly right to cols 6..9.
+        torch.testing.assert_close(
+            out[..., 6:10], torch.full_like(out[..., 6:10], 50.0), atol=1e-4, rtol=0
+        )
+
     def test_invalid_maps_or_path(self):
         grid = torch.zeros(1, 24, 1, 2, 3)
         mask = torch.zeros(1, 32, 48)

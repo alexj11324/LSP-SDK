@@ -123,3 +123,62 @@ class ViewGuideTests(unittest.TestCase):
             project_views(
                 [View(self.rgb, self.camera)], self.camera.translate((0.01, 0, 0))
             )
+
+    def test_draft_onloads_vae_before_reading_device_and_render_rejects_non_chunk_start_without_redraw(
+        self,
+    ):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import torch
+
+        from lsp.contracts import MODELS
+        from lsp.viewguide import ViewPlan
+
+        cam = Camera.from_fov((384, 256), 90)
+        rgb = np.zeros((256, 384, 3), dtype=np.uint8)
+        view = View(rgb, cam)
+        plan = ViewPlan([view], [cam] * 124, min_coverage=1.0)
+
+        # 1. Full coverage without redraw still fails closed when still-encoded latents
+        #    occupy non-chunk-start slices (t % 5 != 0), BEFORE loading the VAE.
+        with (
+            patch("lsp.shot.load_vae", side_effect=AssertionError("must not load VAE")),
+            self.assertRaisesRegex(ValueError, "non-chunk-start|redraw"),
+        ):
+            plan.render(redraw=None)
+
+        # 2. ViewPlan._draft invokes _lsp_ensure_onloaded BEFORE reading vae.device.
+        events = []
+
+        class _ParkedVAE(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._onloaded = False
+                self.dtype = torch.float32
+                self.config = SimpleNamespace(
+                    latents_mean=[0.0] * 24,
+                    latents_std=[1.0] * 24,
+                )
+
+            def _lsp_ensure_onloaded(self):
+                events.append("ensure")
+                self._onloaded = True
+
+            @property
+            def device(self):
+                events.append(f"device:{self._onloaded}")
+                if not self._onloaded:
+                    raise AssertionError("read vae.device before _lsp_ensure_onloaded")
+                return torch.device("cpu")
+
+            def encode(self, x):
+                return SimpleNamespace(
+                    latent_dist=SimpleNamespace(
+                        mode=lambda: torch.zeros(1, 24, 1, 16, 24)
+                    )
+                )
+
+        sample = plan._draft(_ParkedVAE(), MODELS["minimax-h3"])
+        self.assertEqual(sample.grid.shape, (1, 24, 37, 16, 24))
+        self.assertEqual(events[:2], ["ensure", "device:True"])

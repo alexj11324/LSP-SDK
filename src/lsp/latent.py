@@ -9,7 +9,8 @@ import torch
 from pydantic import Field
 from safetensors.torch import load, save
 
-from .contracts import MODELS, Contract, Program, Request
+from .audio import write_private_exclusive
+from .contracts import Contract, Program, Request, is_h3
 from .ops import align_drift, checked
 from .regions import hole_release, normalize_holes
 from .scene import Sample, _clean_anchor, compose
@@ -75,10 +76,7 @@ class Capture:
         """Write once without overwriting an existing file. Return the trusted SHA-256."""
         if self._data is None:
             raise RuntimeError("target step has not been captured")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(self._data)
-        return hashlib.sha256(self._data).hexdigest()
+        return write_private_exclusive(path, self._data)
 
 
 def _read_regular_bytes(path) -> bytes:
@@ -174,22 +172,6 @@ def scheduled_guide(
     return plan.as_hook()
 
 
-def _is_h3_model(model):
-    base = MODELS["minimax-h3"]
-    return (
-        model.id == base.id
-        and model.revision == base.revision
-        and model.adapter == base.adapter
-        and model.layout == base.layout
-        and model.scheduler == base.scheduler
-        and model.license == base.license
-        and model.hook == base.hook
-        and type(model.frames) is int
-        and 124 <= model.frames <= 345
-        and (model.frames - 5) % 17 == 0
-    )
-
-
 def complete_holes(
     source,
     holes,
@@ -243,7 +225,7 @@ def complete_holes(
             )
 
     if clean:
-        if not _is_h3_model(source.model):
+        if not is_h3(source.model):
             raise ValueError("clean hole completion requires MiniMax H3")
         if continuous:
             hook = scheduled_guide(

@@ -30,16 +30,23 @@ candidates = vary_noise(
 ## Fast Clean Estimates (`flow_preview_x0`)
 
 ```python
+from lsp import MODELS
 from lsp.search import flow_preview_x0, make_x0_preview
 
 # Standard rectified flow (v = eps - x0): x0 = z - sigma * v
-x0 = flow_preview_x0(z, velocity, sigma)
+x0 = flow_preview_x0(z, velocity, sigma, direction="noise")
 
 # MiniMax-H3 native data-ward velocity (v = x0 - eps): x0 = z + sigma * v
 x0_h3 = flow_preview_x0(z, velocity, sigma, direction="data")
 
-preview = make_x0_preview(predict_velocity, direction="data", decode_fn=decode_clip)
+# Or infer direction fail-closed from model / scheduler (no silent default)
+x0_h3_inferred = flow_preview_x0(z, velocity, sigma, model=MODELS["minimax-h3"])
+preview = make_x0_preview(
+    predict_velocity, scheduler=pipe.scheduler, decode_fn=decode_clip
+)
 ```
+
+`flow_preview_x0` and `make_x0_preview` fail closed if neither an explicit `direction` (`"data"` or `"noise"`) nor a supported `model`/`scheduler` (`MiniMax-H3` / `MiniMaxH3Scheduler` -> `"data"`, `FlowMatchEulerDiscreteScheduler` -> `"noise"`) is supplied.
 
 `LookaheadSearch` accepts any pluggable `preview(candidate_z, step, sigma)` callable—1-step `x0` estimation, a short rollout, or a local-clip VAE decode preview.
 

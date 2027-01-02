@@ -295,6 +295,116 @@ class IterationTests(unittest.TestCase):
         self.assertEqual(self.runtime.execute.call_count, 2)
         self.assertIsNotNone(outcome.trace[-1].evaluation)
 
+    def test_iterate_fails_closed_on_weight_or_latent_verification_failure_and_resolution_downgrade(
+        self,
+    ):
+        from PIL import Image
+
+        from lsp.runtime import Result
+
+        good_hash = "a" * 64
+        bad_hash = "b" * 64
+
+        def make_res(metrics):
+            return Result(
+                [Image.new("RGB", (16, 16), (10, 20, 30))],
+                metrics,
+                self.capability.model.revision,
+            )
+
+        # 1. Top-level weight mismatch, nested encoder mismatch, RGB pixel cheat, and tampered digest
+        #    all fail closed immediately (evaluator never runs, none can become best).
+        mutated_top = make_res(
+            {
+                "weights_before": good_hash,
+                "weights_after": bad_hash,
+                "events": [{"step": 0, "delta": 0.1}],
+            }
+        )
+        mutated_enc = make_res(
+            {
+                "weights_before": good_hash,
+                "weights_after": good_hash,
+                "encoder": {"weights_before": good_hash, "weights_after": bad_hash},
+                "events": [{"step": 0, "delta": 0.1}],
+            }
+        )
+        rgb_cheat = make_res(
+            {
+                "weights_before": good_hash,
+                "weights_after": good_hash,
+                "rgb_seam_width": 8,
+                "events": [{"step": 0, "delta": 0.1}],
+            }
+        )
+        tampered_digest = make_res(
+            {
+                "weights_before": good_hash,
+                "weights_after": good_hash,
+                "events": [{"step": 0, "delta": 0.1}],
+            }
+        )
+        tampered_digest.metrics["decoded_frames_sha256"] = "0" * 64
+        clean_ok = make_res(
+            {
+                "weights_before": good_hash,
+                "weights_after": good_hash,
+                "encoder": {"weights_before": good_hash, "weights_after": good_hash},
+                "events": [{"step": 0, "delta": 0.1}],
+            }
+        )
+
+        self.runtime.execute.side_effect = [
+            mutated_top,
+            mutated_enc,
+            rgb_cheat,
+            tampered_digest,
+            clean_ok,
+        ]
+        evaluator = Mock(return_value=Evaluation(score=1.0, feedback="clean"))
+        outcome = self.run_loop(
+            evaluator=evaluator,
+            max_attempts=5,
+            max_total_steps=60,
+        )
+        self.assertEqual(evaluator.call_count, 1)
+        self.assertIs(outcome.best.result, clean_ok)
+        self.assertFalse(outcome.trace[0].frozen_weights_verified)
+        self.assertIn("frozen weight", outcome.trace[0].error)
+        self.assertIsNone(outcome.trace[0].evaluation)
+        self.assertFalse(outcome.trace[1].frozen_weights_verified)
+        self.assertIn("frozen weight", outcome.trace[1].error)
+        self.assertFalse(outcome.trace[2].latent_only_verified)
+        self.assertIn("latent-only", outcome.trace[2].error)
+        self.assertFalse(outcome.trace[3].latent_only_verified)
+        self.assertIn("latent-only", outcome.trace[3].error)
+        self.assertTrue(outcome.trace[4].frozen_weights_verified)
+        self.assertTrue(outcome.trace[4].latent_only_verified)
+
+        # 2. Candidate cannot downgrade resolution to game pixel tolerances when goal is active.
+        folder = EXAMPLE.parent / "move-object"
+        move_cap = Capability.load(folder)
+        defaults = json.loads((folder / "inputs.json").read_text())
+        self.assertEqual(defaults["resolution"], "1344x768")
+        downgraded = Inputs.model_validate_json(
+            json.dumps(defaults | {"resolution": "384x256"})
+        )
+        rt = Mock(spec=Runtime)
+        res = iterate(
+            rt,
+            goal="Keep HD resolution",
+            inputs=defaults,
+            seed=42,
+            author=lambda *_: Candidate(move_cap, inputs=downgraded),
+            evaluator=Mock(return_value=Evaluation(score=1.0, feedback="ok")),
+            max_attempts=1,
+            max_total_steps=0,
+            source="clip",
+        )
+        self.assertIsNone(res.best)
+        self.assertIn("resolution", res.trace[0].error)
+        rt.execute.assert_not_called()
+
 
 class TrajectoryTests(unittest.TestCase):
     def setUp(self):

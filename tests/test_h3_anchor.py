@@ -27,6 +27,7 @@ if pipeline.HAS_H3:
     from PIL import Image
 
     from lsp import Capability, Runtime
+    from lsp.h3 import clean_context, shift_threshold
     from lsp.h3_attention import temporal_attention, text_attention
     from lsp.scene import Sample, compose
 
@@ -131,8 +132,9 @@ class H3AnchorTests(unittest.TestCase):
         self.setup_pipe()
         noise, audio, _, _ = self.baseline()
         sigmas = self.pipe.scheduler.sigmas
-        self.levels[1] = sigmas[2]
-        self.levels[2, 0, 0] = 0  # One cell cannot set the clock of its entire patch.
+        # Linear 1/3 maps via shift_threshold(..., shift=12) to exact sigmas[2].
+        self.levels[1] = 1 / 3
+        self.levels[2, 0, 0] = 0  # Conservatively locks the entire 2x2 patch (row 192).
         result = self.generate(self.source.guide(self.levels, seed=42, clean=True))
         source = self.pack(self.source.grid)
         time = source.new_tensor(self.pipe.keyframe_noise_aug)
@@ -143,9 +145,14 @@ class H3AnchorTests(unittest.TestCase):
             torch.testing.assert_close(rows[:96], fixed[:96], atol=0, rtol=0)
             self.assertTrue((times[video[:96]] == time).all())
             self.assertTrue(
-                (times[video[96:]] == self.pipe.scheduler.timesteps[i]).all()
+                (times[video[96:192]] == self.pipe.scheduler.timesteps[i]).all()
             )
-            self.assertTrue(torch.equal(rows[192, ::4], fixed[192, ::4]))
+            # Patch 192 touched a locked cell, so all 4 cells stay locked at clean clock.
+            torch.testing.assert_close(rows[192], fixed[192], atol=0, rtol=0)
+            self.assertEqual(float(times[video[192]]), float(time))
+            self.assertTrue(
+                (times[video[193:]] == self.pipe.scheduler.timesteps[i]).all()
+            )
             torch.testing.assert_close(
                 rows[193:],
                 noise[193:] if i == 0 else self.predictions[i - 1][193:],
@@ -159,6 +166,7 @@ class H3AnchorTests(unittest.TestCase):
             torch.equal(self.inputs[2][0][96:192], self.predictions[1][96:192])
         )
         locked = self.levels == 0
+        locked[2, :2, :2] = True
         self.assertTrue(
             torch.equal(
                 result.sample.grid[:, :, locked], self.source.grid[:, :, locked]
@@ -169,9 +177,100 @@ class H3AnchorTests(unittest.TestCase):
         )
         info = result.metrics["anchor_start"]
         self.assertEqual(
-            (info["step"], info["sigma"], info["locked_patches"]), (0, 1.0, 96)
+            (info["step"], info["sigma"], info["locked_patches"], info["flow_shift"]),
+            (0, 1.0, 97, 12.0),
         )
         self.assertGreater(info["delta"], 0)
+
+    def test_shifted_threshold_20_steps_strength_065_releases_at_least_12_steps(self):
+        self.assertEqual(shift_threshold(0.0), 0.0)
+        self.assertEqual(shift_threshold(1.0), 1.0)
+        self.assertAlmostEqual(
+            shift_threshold(0.65, shift=12.0), (12.0 * 0.65) / (1.0 + 11.0 * 0.65)
+        )
+        for bad in (-0.1, 1.1, float("nan"), True):
+            with self.assertRaises(ValueError):
+                shift_threshold(bad)
+        for bad_shift in (0.0, -2.0, float("inf"), False):
+            with self.assertRaises(ValueError):
+                shift_threshold(0.5, shift=bad_shift)
+
+        self.cap = self.cap.model_copy(
+            update={
+                "steps": 20,
+                "program": self.cap.program.model_copy(update={"start": 0, "stop": 20}),
+            }
+        )
+        self.setup_pipe()
+        levels = torch.full(self.shape[2:], 0.65)
+        levels[0] = 0.0
+        result = self.runtime.run(
+            self.cap,
+            inputs={"prompt": "A red ball.", "target_region": [0, 0, 0.5, 0.5]},
+            seed=42,
+            budget={"max_inference_steps": 20},
+            hook=self.source.guide(levels, seed=42, clean=True),
+            capture=True,
+        )
+        # Count steps where frame 1's denoised prediction survived into the next step
+        # (plus the final step into result.sample.grid) rather than being overwritten.
+        released = 0
+        for i in range(19):
+            if torch.equal(self.inputs[i + 1][0][96:192], self.predictions[i][96:192]):
+                released += 1
+        if torch.equal(
+            self.pack(result.sample.grid)[96:192], self.predictions[19][96:192]
+        ):
+            released += 1
+        self.assertGreaterEqual(released, 12)
+        self.assertEqual(released, 14)
+
+    def test_clean_context_guards_ref2va_stochastic_and_parks_before_alloc(self):
+        from lsp import Inputs, Request
+
+        self.setup_pipe()
+        req = Request(
+            capability=self.cap,
+            inputs=Inputs(prompt="A red ball.", target_region=(0, 0, 0.5, 0.5)),
+            seed=42,
+            max_inference_steps=3,
+        )
+        anchor = self.source.guide(self.levels, seed=42, clean=True)
+
+        # Ref2VA (pipe.transformer is None) fails closed with ValueError, not AttributeError.
+        saved_tr = self.pipe.transformer
+        self.pipe.transformer = None
+        try:
+            with (
+                self.assertRaisesRegex(ValueError, "pipe.transformer"),
+                clean_context(self.pipe, req, anchor, {}),
+            ):
+                pass
+        finally:
+            self.pipe.transformer = saved_tr
+
+        # stochastic_sampling=True fails closed with ValueError.
+        from diffusers import MiniMaxH3Scheduler
+
+        with (
+            patch.object(
+                self.pipe,
+                "scheduler",
+                MiniMaxH3Scheduler(shift=12.0, stochastic_sampling=True),
+            ),
+            self.assertRaisesRegex(ValueError, "stochastic_sampling"),
+            clean_context(self.pipe, req, anchor, {}),
+        ):
+            pass
+
+        # _lsp_enter_phase("dit") is invoked before prepare runs on step 0.
+        phases = []
+        self.pipe._lsp_enter_phase = lambda phase: phases.append(phase)
+        try:
+            self.generate(self.source.guide(self.levels, seed=42, clean=True))
+        finally:
+            del self.pipe._lsp_enter_phase
+        self.assertEqual(phases, ["dit", "dit", "dit"])
 
     def test_late_start_keeps_original_draw_and_scales_at_pre_step_sigma(self):
         self.setup_pipe()

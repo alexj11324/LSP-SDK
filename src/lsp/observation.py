@@ -1,6 +1,7 @@
 """Measure a saved motion edit from its encoded pixels, independently of its plan."""
 
 import hashlib
+import hmac
 import json
 from pathlib import Path
 
@@ -8,16 +9,48 @@ import numpy as np
 
 from . import vision
 from .analysis import Track
+from .audio import read_regular_bytes, write_private_exclusive
 from .contracts import H3_MAX_FRAMES, is_valid_h3_frames
 from .goals import MotionGoal
 from .shot import _boxes, _sha256, read_clip
+
+_MAX_RUN_JSON_BYTES = 16 * 1024 * 1024
+_VALID_H3_RESOLUTIONS = {
+    "384x256": (384, 256),
+    "1344x768": (1344, 768),
+}
+
+
+def _as_dict(value, label: str) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError(f"invalid {label} in run report")
+    return value
+
+
+def _check_weight_pair(container: dict, label: str) -> None:
+    if "weights_before" in container or "weights_after" in container:
+        before = container.get("weights_before")
+        after = container.get("weights_after")
+        if (
+            not isinstance(before, str)
+            or not isinstance(after, str)
+            or not before.strip()
+            or not after.strip()
+            or not hmac.compare_digest(before, after)
+        ):
+            raise ValueError(f"mismatched {label} weights in run report")
 
 
 def _window(run, motion):
     if not isinstance(motion, dict):
         raise TypeError("expected a motion export")
-    capability = run.get("request", {}).get("capability", {})
-    model_frames = capability.get("model", {}).get("frames")
+    request = _as_dict(run.get("request"), "request")
+    capability = _as_dict(request.get("capability"), "capability")
+    model_info = _as_dict(capability.get("model"), "model")
+    program = _as_dict(capability.get("program"), "program")
+    model_frames = model_info.get("frames")
     if model_frames is not None and not is_valid_h3_frames(model_frames):
         raise ValueError("inconsistent motion window or frame count")
     max_frames = H3_MAX_FRAMES if model_frames is None else model_frames
@@ -32,7 +65,7 @@ def _window(run, motion):
         or bounds[1] - bounds[0] < 2
     ):
         raise ValueError("invalid motion export or frame window")
-    declared = capability.get("program", {}).get("motion_frames")
+    declared = program.get("motion_frames")
     if declared is not None and declared != bounds:
         raise ValueError("inconsistent motion window or frame count")
     count = bounds[1] - bounds[0]
@@ -77,10 +110,22 @@ def observe_motion(
         raise ValueError("supply masks or a tracking seed, not both")
     directory = Path(directory)
     video = directory / "video.mp4"
-    run = json.loads((directory / "run.json").read_text())
+    run = json.loads(
+        read_regular_bytes(directory / "run.json", max_bytes=_MAX_RUN_JSON_BYTES)
+    )
     if not isinstance(run, dict):
         raise TypeError("expected a run report")
-    origin = run.get("shot_sequence", {}).get("origin", run)
+    if "sample_stage" in run or "rgb_seam_width" in run:
+        raise ValueError("pixel-edited run report cannot be observed as latent-only")
+    _check_weight_pair(run, "model")
+    if "encoder" in run and run["encoder"] is not None:
+        _check_weight_pair(_as_dict(run["encoder"], "encoder"), "encoder")
+    request = _as_dict(run.get("request"), "request")
+    capability = _as_dict(request.get("capability"), "capability")
+    model_info = _as_dict(capability.get("model"), "model")
+    req_inputs = _as_dict(request.get("inputs"), "inputs")
+    shot_sequence = _as_dict(run.get("shot_sequence"), "shot_sequence")
+    origin = _as_dict(shot_sequence.get("origin"), "shot_sequence.origin") or run
     files = [(video, "sha256")]
     if isinstance(source, np.ndarray):
         pixels = np.ascontiguousarray(vision._checked_frames(source))
@@ -95,17 +140,33 @@ def observe_motion(
         expected = (origin if key == "source_sha256" else run).get(key)
         if not path.is_file() or path.is_symlink() or _sha256(path) != expected:
             raise ValueError(f"mismatched {key}")
-    motion = (
-        run.get("motion") if subject is None else run.get("objects", {}).get(subject)
-    )
+    objects = _as_dict(run.get("objects"), "objects")
+    motion = run.get("motion") if subject is None else objects.get(subject)
     start, stop = _window(run, motion)
-    _, clip, decoded = read_clip(video)
+    req_goal_raw = req_inputs.get("goal")
+    if req_goal_raw is not None:
+        req_goal = MotionGoal.model_validate_json(json.dumps(req_goal_raw))
+        motion_goal_raw = motion.get("goal")
+        if motion_goal_raw is None:
+            raise ValueError("motion export dropped the requested motion goal")
+        motion_goal = MotionGoal.model_validate_json(json.dumps(motion_goal_raw))
+        if motion_goal != req_goal:
+            raise ValueError("motion export goal does not match requested goal")
+    expected_size = None
+    if req_inputs.get("resolution") is not None:
+        res_key = req_inputs["resolution"]
+        if not isinstance(res_key, str) or res_key not in _VALID_H3_RESOLUTIONS:
+            raise ValueError(f"invalid requested resolution: {res_key!r}")
+        expected_size = _VALID_H3_RESOLUTIONS[res_key]
+    _, clip, decoded = (
+        read_clip(video, expected_size)
+        if expected_size is not None
+        else read_clip(video)
+    )
     if decoded["sha256"] != run["sha256"]:
         raise ValueError("result changed before decoding")
     clip_frames = len(clip)
-    declared_frames = (
-        run.get("request", {}).get("capability", {}).get("model", {}).get("frames")
-    )
+    declared_frames = model_info.get("frames")
     if (
         not is_valid_h3_frames(clip_frames)
         or (declared_frames is not None and clip_frames != declared_frames)
@@ -114,6 +175,8 @@ def observe_motion(
         raise ValueError("inconsistent motion window or frame count")
     frames = np.asarray(clip[start:stop])
     del clip
+    if expected_size is not None and frames.shape[2:0:-1] != expected_size:
+        raise ValueError("decoded video resolution does not match requested resolution")
     if masks is None:
         if box is None:
             if "output_seed" in motion or motion.get("mode") == "copy":
@@ -123,9 +186,7 @@ def observe_motion(
                         "no visible output seed, supply a box or independent masks"
                     )
             else:
-                box = motion.get("target_region") or run.get("request", {}).get(
-                    "inputs", {}
-                ).get("target_region")
+                box = motion.get("target_region") or req_inputs.get("target_region")
         box = vision._checked_boxes(box, (1, 1))
         boxes = _boxes([(0, *box)], (frames.shape[2], frames.shape[1]))
         method = "sam2" if tracker is None else "callback"
@@ -205,6 +266,8 @@ def observe_motion(
             or any(not (0 <= x <= 1 and 0 <= y <= 1) for _, x, y in motion["target"])
         ):
             raise ValueError("OpenFilm export needs one complete in-frame motion")
-        with (directory / "measurements.json").open("x") as f:
-            json.dump(report, f, indent=2, allow_nan=False)
+        write_private_exclusive(
+            directory / "measurements.json",
+            json.dumps(report, indent=2, allow_nan=False).encode("utf-8"),
+        )
     return report

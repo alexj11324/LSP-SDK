@@ -11,48 +11,26 @@ from torch.nn import functional as F
 from torch.nn.functional import pixel_shuffle
 from torch.utils.checkpoint import checkpoint
 
-from .contracts import MODELS, Model
+from .contracts import (
+    MODELS,
+    Model,
+    h3_model,
+    h3_video_latents,
+    is_h3,
+    is_valid_h3_frames,
+)
+from .offload import ensure_vae_onloaded
 from .ops import checked, frame_end, region_mask
 from .scene import Sample, _pixel_stats
 
-
-def _is_h3_frames(frames: int) -> bool:
-    return type(frames) is int and 124 <= frames <= 345 and (frames - 5) % 17 == 0
-
-
-def _h3_video_latents(frames: int) -> int:
-    return ((frames - 5) // 17) * 5 + 2
-
-
-def _is_h3_model(model: Model) -> bool:
-    base = MODELS["minimax-h3"]
-    return (
-        isinstance(model, Model)
-        and model.id == base.id
-        and model.revision == base.revision
-        and model.adapter == base.adapter
-        and model.layout == base.layout
-        and model.scheduler == base.scheduler
-        and model.license == base.license
-        and model.hook == base.hook
-        and _is_h3_frames(model.frames)
-    )
+_is_h3_frames = is_valid_h3_frames
+_h3_video_latents = h3_video_latents
+_is_h3_model = is_h3
+_ensure_vae_onloaded = ensure_vae_onloaded
 
 
 def _is_supported_model(model: Model) -> bool:
-    return model in (MODELS["qwen-image"], MODELS["wan"]) or _is_h3_model(model)
-
-
-def _ensure_vae_onloaded(vae, *, backward: bool = False):
-    ensure = getattr(vae, "_lsp_ensure_onloaded", None)
-    if callable(ensure):
-        if backward:
-            try:
-                ensure(backward=True)
-            except TypeError:
-                ensure()
-        else:
-            ensure()
+    return model in (MODELS["qwen-image"], MODELS["wan"]) or is_h3(model)
 
 
 def red_loss(pixels, mask):
@@ -124,6 +102,10 @@ def decoder_refine(runtime, loss, *, iterations=1, max_delta=0.05):
     h3 = _is_h3_model(model)
 
     def hook(grid, step, sigma, inputs):
+        if sigma != 0:
+            raise ValueError(
+                "decoder refinement requires a clean latent step (sigma == 0)"
+            )
         vae = getattr(runtime.adapter.load(), "vae", None)
         if not isinstance(vae, torch.nn.Module) or not callable(
             getattr(vae, "decode", None)
@@ -140,16 +122,27 @@ def decoder_refine(runtime, loss, *, iterations=1, max_delta=0.05):
             not in (torch.float32, torch.bfloat16, torch.float16)
         ):
             raise ValueError("unsupported VAE configuration")
+        if grid.dtype not in (torch.float32, torch.bfloat16, torch.float16) or (
+            grid.ndim != 5
+        ):
+            raise ValueError("unsupported refinement latent layout")
         if h3:
-            layout = grid.shape == model.grid_shape(inputs.size)
+            t_lat = grid.shape[2]
+            inferred_frames = (
+                ((t_lat - 2) // 5) * 17 + 5
+                if t_lat >= 2 and (t_lat - 2) % 5 == 0
+                else -1
+            )
+            if not is_valid_h3_frames(inferred_frames):
+                raise ValueError("unsupported refinement latent layout")
+            expected_frames = inferred_frames
+            effective_model = h3_model(frames=inferred_frames, exact=True)
+            layout = grid.shape == effective_model.grid_shape(inputs.size)
         else:
+            expected_frames = model.frames
             channels = z_dim * (4 if image else 1)
             layout = grid.shape[:3] == (1, channels, 1 if image else 5)
-        if (
-            grid.dtype not in (torch.float32, torch.bfloat16, torch.float16)
-            or grid.ndim != 5
-            or not layout
-        ):
+        if not layout:
             raise ValueError("unsupported refinement latent layout")
         checked(grid, grid)
         _ensure_vae_onloaded(vae, backward=True)
@@ -167,7 +160,7 @@ def decoder_refine(runtime, loss, *, iterations=1, max_delta=0.05):
                 z = pixel_shuffle(leaf.squeeze(2), 2).unsqueeze(2) if image else leaf
                 z = z * std + mean if h3 else z.to(vae.dtype) / std.reciprocal() + mean
                 decoded = vae.decode(z, return_dict=False)[0]
-                if decoded.ndim != 5 or decoded.shape[:3] != (1, 3, model.frames):
+                if decoded.ndim != 5 or decoded.shape[:3] != (1, 3, expected_frames):
                     raise ValueError("expected decoded RGB in BCTHW layout")
                 if h3:
                     pixels = (decoded.float() * pixel_std + pixel_mean).clamp(0, 1)
@@ -599,17 +592,20 @@ class RefineStage:
             )
 
 
-def _reference_tensor(reference_frames, expected_frames):
+def _reference_storage(reference_frames, expected_frames):
+    """Validate reference frames and keep them CPU-staged (uint8 when possible to save RAM)."""
     import numpy as np
 
     if isinstance(reference_frames, torch.Tensor):
         t = reference_frames.detach()
         if t.ndim == 5 and t.shape[:3] == (1, 3, expected_frames):
-            ref = t.float() / 255.0 if t.dtype == torch.uint8 else t.float()
+            if t.dtype == torch.uint8:
+                return t.cpu().contiguous(), True
+            ref = t.float().cpu()
         elif t.ndim == 4 and t.shape[0] == expected_frames and t.shape[-1] == 3:
-            ref = (t.float() / 255.0 if t.dtype == torch.uint8 else t.float()).permute(
-                3, 0, 1, 2
-            )[None]
+            if t.dtype == torch.uint8:
+                return t.cpu().permute(3, 0, 1, 2)[None].contiguous(), True
+            ref = t.float().cpu().permute(3, 0, 1, 2)[None]
         else:
             raise ValueError("expected matching reference frames")
     else:
@@ -617,12 +613,14 @@ def _reference_tensor(reference_frames, expected_frames):
         if arr.ndim != 4 or arr.shape[0] != expected_frames or arr.shape[-1] != 3:
             raise ValueError("expected matching reference frames")
         if arr.dtype == np.uint8:
-            ref = (
+            ref_u8 = (
                 torch.from_numpy(np.ascontiguousarray(arr))
-                .float()
                 .permute(3, 0, 1, 2)[None]
-                / 255.0
+                .contiguous()
             )
+            if not ref_u8.numel():
+                raise ValueError("expected finite reference RGB frames in [0, 1]")
+            return ref_u8, True
         elif np.issubdtype(arr.dtype, np.floating):
             ref = (
                 torch.from_numpy(np.ascontiguousarray(arr))
@@ -638,7 +636,12 @@ def _reference_tensor(reference_frames, expected_frames):
         or ref.amax() > 1
     ):
         raise ValueError("expected finite reference RGB frames in [0, 1]")
-    return ref.cpu()
+    return ref.cpu(), False
+
+
+def _reference_tensor(reference_frames, expected_frames):
+    ref, is_u8 = _reference_storage(reference_frames, expected_frames)
+    return ref.float().div_(255.0) if is_u8 else ref
 
 
 def _project_pixel_mask_to_latent(mask_thw, model, latent_shape):
@@ -762,8 +765,21 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
         decode_vae = vae
         use_external_checkpoint = True
 
-    reference = _reference_tensor(reference_frames, model.frames).to(device=vae_device)
-    ref_thw = reference.shape[2:]
+    can_chunk_h3 = (
+        h3
+        and not use_external_checkpoint
+        and getattr(config, "clip_length", None) == 17
+        and getattr(config, "token_drop", None) == 3
+        and getattr(vae, "temporal_compression_ratio", None) == 4
+        and getattr(vae, "spatial_compression_ratio", None) == 16
+        and getattr(vae, "tokens_chunk_size", None) == 5
+        and getattr(vae, "token_overlap", None) == 2
+        and getattr(vae, "frame_overlap", None) == 5
+    )
+
+    # Keep reference and masks staged on CPU so full-clip FP32 RGB never pins VRAM.
+    reference_cpu, ref_is_u8 = _reference_storage(reference_frames, model.frames)
+    ref_thw = reference_cpu.shape[2:]
     latent_thw = sample.grid.shape[2:]
 
     if protect is None:
@@ -784,7 +800,7 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
     prepared = []
     for stage in stages:
         if stage.mask is None:
-            mask_5d = torch.ones((1, 1, *ref_thw), device=vae_device, dtype=torch.bool)
+            mask_5d_cpu = None
             stage_mask_thw = None
         else:
             m = torch.as_tensor(stage.mask)
@@ -795,7 +811,7 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
             if m.dtype == torch.bool:
                 if not m.any():
                     raise ValueError(f"stage {stage.name!r}: empty pixel mask")
-                mask_5d = m[None, None].to(device=vae_device, copy=True)
+                mask_5d_cpu = m[None, None].to(device="cpu", copy=True)
                 stage_mask_thw = m
             elif (
                 m.is_floating_point()
@@ -804,8 +820,8 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
                 and m.amax() <= 1
                 and m.sum() > 0
             ):
-                mask_5d = m[None, None].to(
-                    device=vae_device, dtype=torch.float32, copy=True
+                mask_5d_cpu = m[None, None].to(
+                    device="cpu", dtype=torch.float32, copy=True
                 )
                 stage_mask_thw = m
             else:
@@ -826,7 +842,24 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
                     f"stage {stage.name!r}: expected nonempty boolean THW latent editable mask"
                 )
             editable = e.to(device=vae_device, copy=True)
-        prepared.append((stage, mask_5d, editable))
+        prepared.append((stage, mask_5d_cpu, editable))
+
+    def _ref_slice(start: int, stop: int):
+        chunk = reference_cpu[:, :, start:stop].to(
+            device=vae_device, dtype=torch.float32
+        )
+        if ref_is_u8:
+            chunk.div_(255.0)
+        return chunk
+
+    def _mask_slice(mask_5d_cpu, start: int, stop: int):
+        if mask_5d_cpu is None:
+            return torch.ones(
+                (1, 1, stop - start, *ref_thw[1:]),
+                device=vae_device,
+                dtype=torch.float32,
+            )
+        return mask_5d_cpu[:, :, start:stop].to(device=vae_device, dtype=torch.float32)
 
     def _decode_pixels(z_f32):
         z_in = pixel_shuffle(z_f32.squeeze(2), 2).unsqueeze(2) if image else z_f32
@@ -843,22 +876,484 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
             )
         else:
             decoded = decode_vae.decode(z_in, return_dict=False)[0]
-        if decoded.shape != reference.shape or not torch.isfinite(decoded).all():
+        if decoded.shape != reference_cpu.shape or not torch.isfinite(decoded).all():
             raise ValueError("invalid decoded RGB frames during refinement")
         if h3:
             return (decoded.float() * pixel_std + pixel_mean).clamp(0, 1)
         return ((decoded.float() + 1) / 2).clamp(0, 1)
+
+    def _stage_denominators(mask_5d_cpu, *, need_motion: bool, need_edge: bool):
+        t_len, h_len, w_len = ref_thw
+        if mask_5d_cpu is None:
+            total_w = float(t_len * h_len * w_len)
+            total_motion_w = (
+                float(max(0, t_len - 1) * h_len * w_len) if need_motion else 0.0
+            )
+            total_edge_w = (
+                float(t_len * (max(0, h_len - 1) * w_len + h_len * max(0, w_len - 1)))
+                if need_edge
+                else 0.0
+            )
+            return total_w, total_motion_w, total_edge_w
+        if mask_5d_cpu.dtype == torch.bool:
+            total_w = float(mask_5d_cpu.count_nonzero().item())
+        else:
+            total_w = float(mask_5d_cpu.sum(dtype=torch.float64).item())
+        total_motion_w = 0.0
+        if need_motion and t_len >= 2:
+            for t in range(1, t_len):
+                pair = mask_5d_cpu[0, 0, t].float() * mask_5d_cpu[0, 0, t - 1].float()
+                total_motion_w += float(pair.sum(dtype=torch.float64).item())
+        total_edge_w = 0.0
+        if need_edge:
+            for t in range(t_len):
+                frame_w = mask_5d_cpu[0, 0, t].float()
+                if h_len >= 2:
+                    total_edge_w += float(
+                        (frame_w[1:, :] * frame_w[:-1, :])
+                        .sum(dtype=torch.float64)
+                        .item()
+                    )
+                if w_len >= 2:
+                    total_edge_w += float(
+                        (frame_w[:, 1:] * frame_w[:, :-1])
+                        .sum(dtype=torch.float64)
+                        .item()
+                    )
+        return total_w, total_motion_w, total_edge_w
+
+    def _build_h3_chunks(mask_5d_cpu, *, has_motion: bool):
+        num_chunks = (model.frames - 5) // 17
+        chunks = []
+        for i in range(num_chunks):
+            start = i * 17
+            stop = start + 17 if i < num_chunks - 1 else model.frames
+            if mask_5d_cpu is None:
+                has_mask = True
+                has_boundary_motion = has_motion and i > 0
+                need_overlap = i > 0
+            else:
+                has_mask = bool((mask_5d_cpu[:, :, start:stop] > 0).any().item())
+                has_boundary_motion = (
+                    has_motion
+                    and i > 0
+                    and bool(
+                        (
+                            (mask_5d_cpu[:, :, start - 1] > 0)
+                            & (mask_5d_cpu[:, :, start] > 0)
+                        )
+                        .any()
+                        .item()
+                    )
+                )
+                if not has_mask and not has_boundary_motion:
+                    continue
+                need_overlap = i > 0 and (
+                    bool((mask_5d_cpu[:, :, start : start + 5] > 0).any().item())
+                    or has_boundary_motion
+                )
+            tokens = slice((i - 1 if need_overlap else i) * 5, i * 5 + 7)
+            offset = 17 if need_overlap else 0
+            chunks.append((i, tokens, offset, start, stop, has_boundary_motion))
+        return chunks
+
+    def _evaluate_chunked(
+        z_f32,
+        eff_delta_f32,
+        active,
+        active_5d,
+        stage,
+        mask_5d_cpu,
+        chunks,
+        denoms,
+        *,
+        training_step: bool,
+        constant_cache: dict,
+    ):
+        total_w, total_motion_w, total_edge_w = denoms
+        detail_w = stage.weights.get("detail", 0.0)
+        motion_w = stage.weights.get("motion", 0.0)
+        edge_w = stage.weights.get("edge", 0.0)
+        color_w = stage.weights.get("color", 0.0)
+        delta_l2_w = stage.weights.get("delta_l2", 0.0)
+        has_pixel_terms = (
+            detail_w > 0
+            or motion_w > 0
+            or edge_w > 0
+            or color_w > 0
+            or stage.loss_fn is not None
+        )
+        grad_accum = (
+            torch.zeros_like(z_f32, dtype=torch.float32) if training_step else None
+        )
+        total_loss = 0.0
+
+        if has_pixel_terms:
+            for chunk_idx, tokens, offset, start, stop, has_boundary_motion in chunks:
+                chunk_editable = bool(active[tokens].any().item())
+                if not chunk_editable and chunk_idx in constant_cache:
+                    total_loss += constant_cache[chunk_idx]
+                    continue
+                needs_grad = training_step and chunk_editable
+                chunk_len = stop - start
+                lead = 1 if has_boundary_motion else 0
+                with torch.set_grad_enabled(needs_grad):
+                    leaf = z_f32[:, :, tokens].detach().requires_grad_(needs_grad)
+                    z_in = leaf.to(vae_dtype) * std + mean
+                    decoded = decode_vae.decode(z_in, return_dict=False)[0]
+                    if (
+                        decoded.shape
+                        != (
+                            1,
+                            3,
+                            offset + 22,
+                            *ref_thw[1:],
+                        )
+                        or not torch.isfinite(decoded).all()
+                    ):
+                        raise ValueError("invalid decoded RGB frames during refinement")
+                    window = decoded[:, :, offset - lead : offset + chunk_len]
+                    pix_ext = (window.float() * pixel_std + pixel_mean).clamp(0, 1)
+                    ref_ext = _ref_slice(start - lead, stop)
+                    w_ext = _mask_slice(mask_5d_cpu, start - lead, stop)
+                    pix = pix_ext[:, :, lead:]
+                    ref_c = ref_ext[:, :, lead:]
+                    w_c = w_ext[:, :, lead:]
+
+                    chunk_loss = None
+                    if detail_w > 0 and total_w > 0:
+                        term = ((pix - ref_c).square() * w_c).sum() / (3.0 * total_w)
+                        wterm = term * detail_w
+                        chunk_loss = wterm if chunk_loss is None else chunk_loss + wterm
+                    if motion_w > 0 and total_motion_w > 0 and pix_ext.shape[2] >= 2:
+                        wt = w_ext[:, :, 1:] * w_ext[:, :, :-1]
+                        dt_d = pix_ext[:, :, 1:] - pix_ext[:, :, :-1]
+                        dt_r = ref_ext[:, :, 1:] - ref_ext[:, :, :-1]
+                        term = ((dt_d - dt_r).square() * wt).sum() / (
+                            3.0 * total_motion_w
+                        )
+                        wterm = term * motion_w
+                        chunk_loss = wterm if chunk_loss is None else chunk_loss + wterm
+                    if edge_w > 0 and total_edge_w > 0:
+                        err = (pix * 0).sum()
+                        if pix.shape[3] >= 2:
+                            wy = w_c[..., 1:, :] * w_c[..., :-1, :]
+                            dy_d = pix[..., 1:, :] - pix[..., :-1, :]
+                            dy_r = ref_c[..., 1:, :] - ref_c[..., :-1, :]
+                            err = err + ((dy_d - dy_r).square() * wy).sum()
+                        if pix.shape[4] >= 2:
+                            wx = w_c[..., :, 1:] * w_c[..., :, :-1]
+                            dx_d = pix[..., :, 1:] - pix[..., :, :-1]
+                            dx_r = ref_c[..., :, 1:] - ref_c[..., :, :-1]
+                            err = err + ((dx_d - dx_r).square() * wx).sum()
+                        term = err / (3.0 * total_edge_w)
+                        wterm = term * edge_w
+                        chunk_loss = wterm if chunk_loss is None else chunk_loss + wterm
+                    if color_w > 0 and total_w > 0:
+                        chroma_d = pix - pix.mean(dim=1, keepdim=True)
+                        chroma_r = ref_c - ref_c.mean(dim=1, keepdim=True)
+                        chroma_mse = ((chroma_d - chroma_r).square() * w_c).sum() / (
+                            3.0 * total_w
+                        )
+                        cw = w_c.sum(dim=(2, 3, 4))
+                        cw_scalar = float(cw.item())
+                        if cw_scalar > 0:
+                            mean_d = (pix * w_c).sum(dim=(2, 3, 4)) / cw.clamp_min(
+                                1e-12
+                            )
+                            mean_r = (ref_c * w_c).sum(dim=(2, 3, 4)) / cw.clamp_min(
+                                1e-12
+                            )
+                            mean_mse = (mean_d - mean_r).square().mean() * (
+                                cw_scalar / total_w
+                            )
+                        else:
+                            mean_mse = (pix * 0).sum()
+                        term = 0.5 * (chroma_mse + mean_mse)
+                        wterm = term * color_w
+                        chunk_loss = wterm if chunk_loss is None else chunk_loss + wterm
+                    if stage.loss_fn is not None:
+                        cw_scalar = float(w_c.sum().item())
+                        if cw_scalar > 0:
+                            custom = stage.loss_fn(pix, ref_c, w_c)
+                            if (
+                                not isinstance(custom, torch.Tensor)
+                                or custom.ndim != 0
+                                or not custom.is_floating_point()
+                                or not torch.isfinite(custom)
+                            ):
+                                raise ValueError(
+                                    "custom loss_fn must return a finite scalar tensor"
+                                )
+                            wterm = custom * (cw_scalar / total_w)
+                            chunk_loss = (
+                                wterm if chunk_loss is None else chunk_loss + wterm
+                            )
+
+                    if chunk_loss is not None:
+                        if (
+                            not isinstance(chunk_loss, torch.Tensor)
+                            or chunk_loss.ndim != 0
+                            or not chunk_loss.is_floating_point()
+                            or not torch.isfinite(chunk_loss)
+                            or (needs_grad and not chunk_loss.requires_grad)
+                        ):
+                            raise ValueError(
+                                "stage loss must be a finite differentiable scalar"
+                            )
+                        val = float(chunk_loss.detach().item())
+                        total_loss += val
+                        if not chunk_editable:
+                            constant_cache[chunk_idx] = val
+                        if needs_grad:
+                            (g_chunk,) = torch.autograd.grad(
+                                chunk_loss, leaf, allow_unused=True
+                            )
+                            if g_chunk is not None:
+                                if not torch.isfinite(g_chunk).all():
+                                    raise ValueError(
+                                        "missing or non-finite latent gradient"
+                                    )
+                                grad_accum[:, :, tokens] += g_chunk
+                    del (
+                        decoded,
+                        window,
+                        pix_ext,
+                        ref_ext,
+                        w_ext,
+                        pix,
+                        ref_c,
+                        w_c,
+                        chunk_loss,
+                        z_in,
+                        leaf,
+                    )
+
+        if delta_l2_w > 0:
+            with torch.set_grad_enabled(training_step):
+                d_leaf = (
+                    eff_delta_f32.detach().requires_grad_(training_step)
+                    if training_step
+                    else eff_delta_f32
+                )
+                l2 = d_leaf[:, :, active].square().mean() * delta_l2_w
+                total_loss += float(l2.detach().item())
+                if training_step:
+                    (g_l2,) = torch.autograd.grad(l2, d_leaf)
+                    if not torch.isfinite(g_l2).all():
+                        raise ValueError("missing or non-finite latent gradient")
+                    grad_accum += g_l2
+        return total_loss, grad_accum
 
     original = sample.grid.detach().to(device=vae_device, copy=True)
     current = original.clone()
     stage_reports = []
     any_applied = False
 
-    with torch.enable_grad():
-        for stage, mask_5d, editable in prepared:
-            active = editable & ~protect_latent
-            editable_cells = int(active.count_nonzero().item())
-            if editable_cells == 0:
+    try:
+        with torch.enable_grad():
+            for stage, mask_5d_cpu, editable in prepared:
+                active = editable & ~protect_latent
+                editable_cells = int(active.count_nonzero().item())
+                if editable_cells == 0:
+                    stage_reports.append(
+                        {
+                            "name": stage.name,
+                            "steps": stage.steps,
+                            "lr": float(stage.lr),
+                            "max_delta": float(stage.max_delta),
+                            "weights": dict(stage.weights),
+                            "before_loss": None,
+                            "after_loss": None,
+                            "best_step": 0,
+                            "loss_curve": [],
+                            "editable_cells": 0,
+                            "changed_cells": 0,
+                            "max_abs_delta": 0.0,
+                            "applied": False,
+                            "reason": "protected_cells",
+                        }
+                    )
+                    continue
+
+                active_5d = active[None, None]
+                base = current.detach().clone()
+                base_f32 = base.float()
+                delta = torch.zeros_like(base_f32, requires_grad=True)
+                optimizer = torch.optim.Adam([delta], lr=stage.lr)
+
+                loss_curve = []
+                before_loss = 0.0
+                best_loss = 0.0
+                best_delta = torch.zeros_like(base_f32)
+                best_step = 0
+
+                if can_chunk_h3:
+                    has_motion = stage.weights.get("motion", 0.0) > 0
+                    has_edge = stage.weights.get("edge", 0.0) > 0
+                    denoms = _stage_denominators(
+                        mask_5d_cpu, need_motion=has_motion, need_edge=has_edge
+                    )
+                    chunks = _build_h3_chunks(mask_5d_cpu, has_motion=has_motion)
+                    constant_cache = {}
+
+                for step in range(stage.steps + 1):
+                    training_step = step < stage.steps
+                    if training_step:
+                        optimizer.zero_grad(set_to_none=True)
+                    if can_chunk_h3:
+                        eff_delta = delta.detach() * active_5d.float()
+                        value, grad_accum = _evaluate_chunked(
+                            base_f32 + eff_delta,
+                            eff_delta,
+                            active,
+                            active_5d,
+                            stage,
+                            mask_5d_cpu,
+                            chunks,
+                            denoms,
+                            training_step=training_step,
+                            constant_cache=constant_cache,
+                        )
+                        loss_curve.append(value)
+                        if step == 0:
+                            before_loss = best_loss = value
+                            best_delta = eff_delta.detach().clone()
+                            best_step = 0
+                        elif value < best_loss:
+                            best_loss = value
+                            best_delta = eff_delta.detach().clone()
+                            best_step = step
+                        if not training_step:
+                            break
+                        grad_accum.masked_fill_(~active_5d, 0.0)
+                        delta.grad = grad_accum
+                        optimizer.step()
+                        with torch.no_grad():
+                            delta.clamp_(-stage.max_delta, stage.max_delta)
+                            delta.masked_fill_(~active_5d, 0.0)
+                    else:
+                        with torch.set_grad_enabled(training_step):
+                            eff_delta = delta * active_5d.float()
+                            pixels = _decode_pixels(base_f32 + eff_delta)
+                            ref_dev = _ref_slice(0, model.frames)
+                            mask_dev = (
+                                torch.ones(
+                                    (1, 1, *ref_thw),
+                                    device=vae_device,
+                                    dtype=torch.bool,
+                                )
+                                if mask_5d_cpu is None
+                                else mask_5d_cpu.to(device=vae_device)
+                            )
+                            loss = _compute_stage_loss(
+                                pixels, ref_dev, mask_dev, eff_delta, active, stage
+                            )
+                            if (
+                                not isinstance(loss, torch.Tensor)
+                                or loss.ndim != 0
+                                or not loss.is_floating_point()
+                                or not torch.isfinite(loss)
+                                or (training_step and not loss.requires_grad)
+                            ):
+                                raise ValueError(
+                                    "stage loss must be a finite differentiable scalar"
+                                )
+                            value = float(loss.detach().item())
+                            loss_curve.append(value)
+                            if step == 0:
+                                before_loss = best_loss = value
+                                best_delta = eff_delta.detach().clone()
+                                best_step = 0
+                            elif value < best_loss:
+                                best_loss = value
+                                best_delta = eff_delta.detach().clone()
+                                best_step = step
+                            if not training_step:
+                                del pixels, ref_dev, mask_dev, loss
+                                break
+                            loss.backward()
+                            del pixels, ref_dev, mask_dev, loss
+                            if (
+                                delta.grad is None
+                                or not torch.isfinite(delta.grad).all()
+                            ):
+                                raise ValueError(
+                                    "missing or non-finite latent gradient"
+                                )
+                            delta.grad.masked_fill_(~active_5d, 0.0)
+                            optimizer.step()
+                            with torch.no_grad():
+                                delta.clamp_(-stage.max_delta, stage.max_delta)
+                                delta.masked_fill_(~active_5d, 0.0)
+
+                stage_applied = False
+                if best_loss < before_loss:
+                    candidate = torch.where(
+                        active_5d,
+                        _bounded(base_f32 + best_delta, base, stage.max_delta),
+                        base,
+                    )
+                    final_loss = best_loss
+                    if base.dtype != torch.float32:
+                        with torch.no_grad():
+                            q_delta = candidate.float() - base_f32
+                            if can_chunk_h3:
+                                final_loss, _ = _evaluate_chunked(
+                                    candidate.float(),
+                                    q_delta,
+                                    active,
+                                    active_5d,
+                                    stage,
+                                    mask_5d_cpu,
+                                    chunks,
+                                    denoms,
+                                    training_step=False,
+                                    constant_cache=constant_cache,
+                                )
+                            else:
+                                q_pixels = _decode_pixels(candidate.float())
+                                ref_dev = _ref_slice(0, model.frames)
+                                mask_dev = (
+                                    torch.ones(
+                                        (1, 1, *ref_thw),
+                                        device=vae_device,
+                                        dtype=torch.bool,
+                                    )
+                                    if mask_5d_cpu is None
+                                    else mask_5d_cpu.to(device=vae_device)
+                                )
+                                final_loss = float(
+                                    _compute_stage_loss(
+                                        q_pixels,
+                                        ref_dev,
+                                        mask_dev,
+                                        q_delta,
+                                        active,
+                                        stage,
+                                    ).item()
+                                )
+                                del q_pixels, ref_dev, mask_dev
+                    if final_loss < before_loss:
+                        current = candidate
+                        best_loss = final_loss
+                        stage_applied = True
+                        any_applied = True
+
+                if stage_applied:
+                    stage_diff = current.float() - base_f32
+                    changed_cells = int(
+                        (stage_diff != 0).any(dim=(0, 1)).count_nonzero().item()
+                    )
+                    max_abs_delta = float(stage_diff.abs().max().item())
+                    reason = "improved"
+                else:
+                    changed_cells = 0
+                    max_abs_delta = 0.0
+                    best_loss = before_loss
+                    best_step = 0
+                    reason = "no_improvement"
+
                 stage_reports.append(
                     {
                         "name": stage.name,
@@ -866,127 +1361,20 @@ def refine_stages(vae, sample, reference_frames, stages, *, protect=None):
                         "lr": float(stage.lr),
                         "max_delta": float(stage.max_delta),
                         "weights": dict(stage.weights),
-                        "before_loss": None,
-                        "after_loss": None,
-                        "best_step": 0,
-                        "loss_curve": [],
-                        "editable_cells": 0,
-                        "changed_cells": 0,
-                        "max_abs_delta": 0.0,
-                        "applied": False,
-                        "reason": "protected_cells",
+                        "before_loss": before_loss,
+                        "after_loss": best_loss,
+                        "best_step": best_step,
+                        "loss_curve": loss_curve,
+                        "editable_cells": editable_cells,
+                        "changed_cells": changed_cells,
+                        "max_abs_delta": max_abs_delta,
+                        "applied": stage_applied,
+                        "reason": reason,
                     }
                 )
-                continue
-
-            active_5d = active[None, None]
-            base = current.detach().clone()
-            base_f32 = base.float()
-            delta = torch.zeros_like(base_f32, requires_grad=True)
-            optimizer = torch.optim.Adam([delta], lr=stage.lr)
-
-            loss_curve = []
-            before_loss = 0.0
-            best_loss = 0.0
-            best_delta = torch.zeros_like(base_f32)
-            best_step = 0
-
-            for step in range(stage.steps + 1):
-                training_step = step < stage.steps
-                with torch.set_grad_enabled(training_step):
-                    if training_step:
-                        optimizer.zero_grad(set_to_none=True)
-                    eff_delta = delta * active_5d.float()
-                    pixels = _decode_pixels(base_f32 + eff_delta)
-                    loss = _compute_stage_loss(
-                        pixels, reference, mask_5d, eff_delta, active, stage
-                    )
-                    if (
-                        not isinstance(loss, torch.Tensor)
-                        or loss.ndim != 0
-                        or not loss.is_floating_point()
-                        or not torch.isfinite(loss)
-                        or (training_step and not loss.requires_grad)
-                    ):
-                        raise ValueError(
-                            "stage loss must be a finite differentiable scalar"
-                        )
-                    value = float(loss.detach().item())
-                    loss_curve.append(value)
-                    if step == 0:
-                        before_loss = best_loss = value
-                        best_delta = eff_delta.detach().clone()
-                        best_step = 0
-                    elif value < best_loss:
-                        best_loss = value
-                        best_delta = eff_delta.detach().clone()
-                        best_step = step
-                    if not training_step:
-                        break
-                    loss.backward()
-                    if delta.grad is None or not torch.isfinite(delta.grad).all():
-                        raise ValueError("missing or non-finite latent gradient")
-                    delta.grad.masked_fill_(~active_5d, 0.0)
-                    optimizer.step()
-                    with torch.no_grad():
-                        delta.clamp_(-stage.max_delta, stage.max_delta)
-                        delta.masked_fill_(~active_5d, 0.0)
-
-            stage_applied = False
-            if best_loss < before_loss:
-                candidate = torch.where(
-                    active_5d,
-                    _bounded(base_f32 + best_delta, base, stage.max_delta),
-                    base,
-                )
-                final_loss = best_loss
-                if base.dtype != torch.float32:
-                    with torch.no_grad():
-                        q_delta = candidate.float() - base_f32
-                        q_pixels = _decode_pixels(candidate.float())
-                        final_loss = float(
-                            _compute_stage_loss(
-                                q_pixels, reference, mask_5d, q_delta, active, stage
-                            ).item()
-                        )
-                if final_loss < before_loss:
-                    current = candidate
-                    best_loss = final_loss
-                    stage_applied = True
-                    any_applied = True
-
-            if stage_applied:
-                stage_diff = current.float() - base_f32
-                changed_cells = int(
-                    (stage_diff != 0).any(dim=(0, 1)).count_nonzero().item()
-                )
-                max_abs_delta = float(stage_diff.abs().max().item())
-                reason = "improved"
-            else:
-                changed_cells = 0
-                max_abs_delta = 0.0
-                best_loss = before_loss
-                best_step = 0
-                reason = "no_improvement"
-
-            stage_reports.append(
-                {
-                    "name": stage.name,
-                    "steps": stage.steps,
-                    "lr": float(stage.lr),
-                    "max_delta": float(stage.max_delta),
-                    "weights": dict(stage.weights),
-                    "before_loss": before_loss,
-                    "after_loss": best_loss,
-                    "best_step": best_step,
-                    "loss_curve": loss_curve,
-                    "editable_cells": editable_cells,
-                    "changed_cells": changed_cells,
-                    "max_abs_delta": max_abs_delta,
-                    "applied": stage_applied,
-                    "reason": reason,
-                }
-            )
+    finally:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     total_diff = current.float() - original.float()
     total_changed_cells = int((total_diff != 0).any(dim=(0, 1)).count_nonzero().item())
