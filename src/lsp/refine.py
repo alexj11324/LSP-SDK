@@ -273,6 +273,9 @@ def _causal_cache_spec(vae: Any) -> tuple[int, bool, bool] | None:
     return dec_conv_count, accepts_first_chunk, use_tiling
 
 
+_CAUSAL_CACHE_SCALAR_TYPES = (str, int, float, bool, bytes)
+
+
 def _decode_causal_sequence(
     local: Any,
     tile_z: torch.Tensor,
@@ -281,6 +284,8 @@ def _decode_causal_sequence(
     accepts_first_chunk: bool,
     checkpoint_steps: bool,
     post_quant_per_step: bool = True,
+    step_layouts: list[tuple[tuple[Any, ...], tuple[int, ...], tuple[Any, ...]] | None]
+    | None = None,
 ) -> torch.Tensor:
     """Decode one spatial tile across T frames with fresh local caches and optional per-step checkpointing."""
     num_frames = tile_z.shape[2]
@@ -322,9 +327,17 @@ def _decode_causal_sequence(
             time_chunks.append(_call_decoder(t_in, feat_cache, first_chunk=(k == 0)))
         return torch.cat(time_chunks, dim=2)
 
-    # Pure-functional per-step checkpoint marshalling supporting None, string
+    # Pure-functional per-step checkpoint marshalling supporting None, scalar
     # sentinels (e.g. "Rep"), and Tensor entries in feat_cache without mutating
     # any shared VAE state across forward / recompute passes.
+    layouts: list[tuple[tuple[Any, ...], tuple[int, ...], tuple[Any, ...]] | None] = (
+        step_layouts if step_layouts is not None else [None] * num_frames
+    )
+    if len(layouts) != num_frames:
+        raise ValueError(
+            f"expected step_layouts length {num_frames}, got {len(layouts)}"
+        )
+
     cache_template: list[Any] = [None] * dec_conv_count
     cache_tensor_slots: tuple[int, ...] = ()
     cache_tensors: tuple[torch.Tensor, ...] = ()
@@ -340,48 +353,74 @@ def _decode_causal_sequence(
         prev_slots = cache_tensor_slots
         first_chunk = k == 0
         is_last = k == num_frames - 1
-        layout_box: list[tuple[tuple[Any, ...], tuple[int, ...]] | None] = [None]
 
         def _run_step(
             step_x: torch.Tensor,
             *prev_tensors: torch.Tensor,
+            _step_idx: int = k,
             _prev_template: tuple[Any, ...] = prev_template,
             _prev_slots: tuple[int, ...] = prev_slots,
             _first_chunk: bool = first_chunk,
             _is_last: bool = is_last,
-            _layout_box: list[
-                tuple[tuple[Any, ...], tuple[int, ...]] | None
-            ] = layout_box,
         ) -> tuple[torch.Tensor, ...]:
             local_cache = list(_prev_template)
             for slot, tensor in zip(_prev_slots, prev_tensors, strict=True):
                 local_cache[slot] = tensor
+            input_versions = (step_x._version, *(t._version for t in prev_tensors))
             t_in = local.post_quant_conv(step_x) if post_quant_per_step else step_x
+            t_in_version = t_in._version
             dec_k = _call_decoder(t_in, local_cache, first_chunk=_first_chunk)
-            if _is_last:
-                return (dec_k,)
-            next_slots = tuple(
-                idx
-                for idx, val in enumerate(local_cache)
-                if isinstance(val, torch.Tensor)
-            )
-            next_template = tuple(
-                None if isinstance(val, torch.Tensor) else val for val in local_cache
-            )
-            if _layout_box[0] is None:
-                _layout_box[0] = (next_template, next_slots)
-            elif _layout_box[0] != (next_template, next_slots):
+            if (
+                step_x._version,
+                t_in._version,
+                *(t._version for t in prev_tensors),
+            ) != (input_versions[0], t_in_version, *input_versions[1:]):
+                raise RuntimeError(
+                    "in-place mutation of causal cache or input tensor during checkpointed decode"
+                )
+            if len(local_cache) != dec_conv_count:
+                raise RuntimeError(
+                    f"causal cache length mutated during checkpointed decode: "
+                    f"expected {dec_conv_count}, got {len(local_cache)}"
+                )
+            next_slots_list: list[int] = []
+            next_template_list: list[Any] = []
+            next_key_list: list[Any] = []
+            for idx, val in enumerate(local_cache):
+                if isinstance(val, torch.Tensor):
+                    next_slots_list.append(idx)
+                    next_template_list.append(None)
+                    next_key_list.append((torch.Tensor, None))
+                elif val is None:
+                    next_template_list.append(None)
+                    next_key_list.append((type(None), None))
+                elif type(val) in _CAUSAL_CACHE_SCALAR_TYPES:
+                    next_template_list.append(val)
+                    next_key_list.append((type(val), val))
+                else:
+                    raise RuntimeError(
+                        f"unsupported causal cache entry type at slot {idx}: {type(val).__name__}"
+                    )
+            next_slots = tuple(next_slots_list)
+            next_template = tuple(next_template_list)
+            layout_key = (tuple(next_key_list), next_slots)
+            if layouts[_step_idx] is None:
+                layouts[_step_idx] = (next_template, next_slots, layout_key)
+            elif layouts[_step_idx][2] != layout_key:
                 raise RuntimeError(
                     "non-deterministic causal cache layout during checkpoint recomputation"
                 )
+            if _is_last:
+                return (dec_k,)
             return (dec_k, *(local_cache[idx] for idx in next_slots))
 
         step_out = checkpoint(_run_step, step_in, *cache_tensors, use_reentrant=False)
         time_chunks.append(step_out[0])
         if not is_last:
-            if layout_box[0] is None:
+            recorded = layouts[k]
+            if recorded is None:
                 raise RuntimeError("missing causal cache layout after checkpoint step")
-            next_template_out, cache_tensor_slots = layout_box[0]
+            next_template_out, cache_tensor_slots, _ = recorded
             cache_template = list(next_template_out)
             cache_tensors = step_out[1:]
         else:
@@ -406,7 +445,15 @@ def _checkpoint_causal_vae(
             return decoder_output_cls(sample=dec)
         return SimpleNamespace(sample=dec)
 
-    def _decode_tile(self_vae: Any, tile_z: torch.Tensor) -> torch.Tensor:
+    def _decode_tile(
+        self_vae: Any,
+        tile_z: torch.Tensor,
+        *,
+        step_layouts: list[
+            tuple[tuple[Any, ...], tuple[int, ...], tuple[Any, ...]] | None
+        ]
+        | None = None,
+    ) -> torch.Tensor:
         return _decode_causal_sequence(
             self_vae,
             tile_z,
@@ -414,6 +461,7 @@ def _checkpoint_causal_vae(
             accepts_first_chunk=accepts_first_chunk,
             checkpoint_steps=True,
             post_quant_per_step=True,
+            step_layouts=step_layouts,
         )
 
     def _tiled_decode(self_vae: Any, z: torch.Tensor, return_dict: bool = True):
@@ -421,7 +469,7 @@ def _checkpoint_causal_vae(
             raise ValueError(
                 f"expected non-empty 5D latent tensor, got shape {tuple(z.shape)}"
             )
-        _, _, _, height, width = z.shape
+        _, _, num_frames, height, width = z.shape
         sr, min_h, min_w, stride_h, stride_w, patch_size = (
             _validate_causal_tile_geometry(self_vae)
         )
@@ -446,9 +494,6 @@ def _checkpoint_causal_vae(
             blend_height = min_h - tile_sample_stride_height
             blend_width = min_w - tile_sample_stride_width
 
-        def _run_tile(tile_z: torch.Tensor) -> torch.Tensor:
-            return _decode_tile(self_vae, tile_z)
-
         grad_active = torch.is_grad_enabled() and z.requires_grad
         rows = []
         for i in range(0, height, tile_latent_stride_height):
@@ -462,9 +507,22 @@ def _checkpoint_causal_vae(
                     j : j + tile_latent_min_width,
                 ]
                 if grad_active and z_tile.requires_grad:
+                    tile_layouts: list[
+                        tuple[tuple[Any, ...], tuple[int, ...], tuple[Any, ...]] | None
+                    ] = [None] * num_frames
+
+                    def _run_tile(
+                        tile_z: torch.Tensor,
+                        _layouts: list[
+                            tuple[tuple[Any, ...], tuple[int, ...], tuple[Any, ...]]
+                            | None
+                        ] = tile_layouts,
+                    ) -> torch.Tensor:
+                        return _decode_tile(self_vae, tile_z, step_layouts=_layouts)
+
                     decoded_tile = checkpoint(_run_tile, z_tile, use_reentrant=False)
                 else:
-                    decoded_tile = _run_tile(z_tile)
+                    decoded_tile = _decode_tile(self_vae, z_tile)
                 row.append(decoded_tile)
             rows.append(row)
 

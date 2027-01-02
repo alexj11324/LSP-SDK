@@ -634,7 +634,7 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                         self.assertEqual(
                             len(inner_calls), 2 * expected_tiles * num_frames
                         )
-                        # Decoder runs T (outer fwd) + T (outer bwd inner fwd) + (T - 1) (inner bwd recompute).
+                        # Decoder runs T (outer fwd) + T (outer bwd inner fwd) + (T - 1) (inner bwd recompute) = 3*T - 1.
                         self.assertEqual(
                             len(dec_calls), expected_tiles * (3 * num_frames - 1)
                         )
@@ -930,7 +930,7 @@ class GenericVAECheckpointingTests(unittest.TestCase):
                 return out
 
         # 1. Measure live backward peak allocation on T=8 real Wan 2.2 VAE:
-        #    two-level checkpointing must cut backward peak strictly below 50% of 1-level (tile-only).
+        #    two-level checkpointing must cut backward peak strictly below 55% of 1-level (tile-only).
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(252)
             vae = (
@@ -1035,45 +1035,180 @@ class GenericVAECheckpointingTests(unittest.TestCase):
         self.assertIs(vae_err._feat_map, sentinel)
         self.assertEqual(sentinel, ["untouched-step-err"])
 
-        # 3. Non-deterministic causal cache layout change between forward and recompute fails closed.
-        class _FlakyCacheDecoder(torch.nn.Module):
-            def __init__(self):
+        # 3. Real 2-level checkpoint fail-closed guards (P1-1 layout mismatch on outer recompute,
+        #    P1-2 in-place _version mutation on grad/no-grad cache & input, P1-3 length & entry types).
+        class _GuardedTestDecoder(torch.nn.Module):
+            def __init__(self, behavior):
                 super().__init__()
+                self.behavior = behavior
                 self.calls = 0
+                self.proj = torch.nn.Conv3d(16, 3, kernel_size=1)
 
             def forward(self, x, feat_cache=None, feat_idx=None, first_chunk=False):
                 self.calls += 1
-                if self.calls == 1:
-                    feat_cache[0] = x.clone()
-                else:
-                    # Drop tensor slot to non-tensor sentinel on recompute!
-                    feat_cache[0] = "Rep"
-                return x * 2.0
+                self.behavior(self.calls, x, feat_cache, first_chunk)
+                y = self.proj(x)
+                return torch.nn.functional.interpolate(
+                    y,
+                    size=(1 if first_chunk else 4, y.shape[3] * 2, y.shape[4] * 2),
+                    mode="trilinear",
+                    align_corners=False,
+                )
 
-        flaky_vae = SimpleNamespace(
-            post_quant_conv=lambda x: x,
-            decoder=_FlakyCacheDecoder(),
-        )
-
-        def _replay_twice(fn, *args, **kwargs):
-            out1 = fn(*args)
-            fn(*args)
-            return out1
-
-        with (
-            patch("lsp.refine.checkpoint", side_effect=_replay_twice),
-            self.assertRaisesRegex(
-                RuntimeError, "non-deterministic causal cache layout"
-            ),
-        ):
-            _decode_causal_sequence(
-                flaky_vae,
-                torch.randn(1, 4, 2, 2, 2, requires_grad=True),
-                dec_conv_count=1,
-                accepts_first_chunk=True,
-                checkpoint_steps=True,
-                post_quant_per_step=True,
+        def _make_guarded_vae(behavior):
+            vae_g = _SyntheticCausalTiledVAE(
+                patch_size=None,
+                spatial_upsample=2,
+                tile_sample_min=8,
+                tile_sample_stride=6,
+                use_tiling=True,
             )
+            vae_g.decoder = _GuardedTestDecoder(behavior)
+            return vae_g.eval().requires_grad_(False)
+
+        # P1-1: Outer forward vs outer recompute layout changes under REAL 2-level checkpointing.
+        # 2x2 tiles x T=2 frames => outer forward runs 8 decoder calls; outer recompute starts at call 9.
+        def _rep_to_tensor(call_n, x, fc, first_chunk):
+            if first_chunk:
+                fc[0] = "Rep" if call_n <= 8 else x.clone()
+                fc[1] = x.clone()
+            else:
+                fc[0] = x.clone()
+                fc[1] = x.clone()
+
+        def _slot_swap(call_n, x, fc, first_chunk):
+            if first_chunk:
+                if call_n <= 8:
+                    fc[0], fc[1] = x.clone(), None
+                else:
+                    fc[0], fc[1] = None, x.clone()
+            else:
+                fc[0], fc[1] = x.clone(), x.clone()
+
+        def _sentinel_flip(call_n, x, fc, first_chunk):
+            if first_chunk:
+                fc[0] = "Rep" if call_n <= 8 else "Alt"
+                fc[1] = x.clone()
+            else:
+                fc[0], fc[1] = x.clone(), x.clone()
+
+        def _bool_vs_int(call_n, x, fc, first_chunk):
+            if first_chunk:
+                fc[0] = True if call_n <= 8 else 1
+                fc[1] = x.clone()
+            else:
+                fc[0], fc[1] = x.clone(), x.clone()
+
+        for label, behavior in (
+            ("rep_to_tensor", _rep_to_tensor),
+            ("slot_swap", _slot_swap),
+            ("sentinel_flip", _sentinel_flip),
+            ("bool_vs_int_sentinel", _bool_vs_int),
+        ):
+            with self.subTest(p1_1=label):
+                vae_g = _make_guarded_vae(behavior)
+                local_g, _ = _checkpoint_vae(vae_g, h3=False)
+                z_g = torch.randn(1, 16, 2, 6, 6, requires_grad=True)
+                with self.assertRaisesRegex(
+                    RuntimeError, "non-deterministic causal cache layout"
+                ):
+                    out_g = local_g.decode(z_g, return_dict=False)[0]
+                    out_g.square().mean().backward()
+
+        # P1-2: In-place _version mutation of grad cache, no-grad cache (even on last step), and input.
+        def _mutate_grad_cache(_call_n, x, fc, first_chunk):
+            if first_chunk:
+                fc[0] = x.clone()
+            else:
+                with torch.no_grad():
+                    fc[0].add_(0.25)
+
+        def _mutate_nograd_cache_last_step(_call_n, x, fc, first_chunk):
+            if first_chunk:
+                fc[0] = x.detach().clone()
+            else:
+                fc[0].add_(1.0)
+
+        def _mutate_step_input_last_step(_call_n, x, fc, first_chunk):
+            if not first_chunk:
+                with torch.no_grad():
+                    x.add_(0.1)
+            fc[0] = x.clone()
+
+        for label, behavior in (
+            ("inplace_grad_cache", _mutate_grad_cache),
+            ("inplace_nograd_cache_last_step", _mutate_nograd_cache_last_step),
+            ("inplace_step_input_last_step", _mutate_step_input_last_step),
+        ):
+            with self.subTest(p1_2=label):
+                vae_g = _make_guarded_vae(behavior)
+                local_g, _ = _checkpoint_vae(vae_g, h3=False)
+                z_g = torch.randn(1, 16, 2, 6, 6, requires_grad=True)
+                with self.assertRaisesRegex(RuntimeError, "in-place mutation"):
+                    out_g = local_g.decode(z_g, return_dict=False)[0]
+                    out_g.square().mean().backward()
+
+        with self.subTest(p1_2="inplace_post_quant_conv_step_x"):
+            vae_g = _make_guarded_vae(
+                lambda _n, x, fc, _f: fc.__setitem__(0, x.clone())
+            )
+
+            def _mutate_pq_in(_m, args):
+                with torch.no_grad():
+                    args[0].add_(0.1)
+
+            local_g, _ = _checkpoint_vae(vae_g, h3=False)
+            z_g = torch.randn(1, 16, 2, 6, 6, requires_grad=True)
+            with (
+                vae_g.post_quant_conv.register_forward_pre_hook(_mutate_pq_in),
+                self.assertRaisesRegex(RuntimeError, "in-place mutation"),
+            ):
+                out_g = local_g.decode(z_g, return_dict=False)[0]
+                out_g.square().mean().backward()
+
+        # P1-3: Cache length mutation & unsupported mutable / nested-tensor entries (including last step).
+        p1_3_cases = [
+            (
+                "cache_append",
+                lambda _n, x, fc, _first: fc.append(None),
+                "causal cache length mutated",
+            ),
+            (
+                "cache_pop",
+                lambda _n, x, fc, _first: fc.pop(),
+                "causal cache length mutated",
+            ),
+            (
+                "mutable_list_entry",
+                lambda _n, x, fc, _first: fc.__setitem__(0, [1, 2]),
+                "unsupported causal cache entry type",
+            ),
+            (
+                "nested_tensor_dict",
+                lambda _n, x, fc, _first: fc.__setitem__(0, {"t": x.clone()}),
+                "unsupported causal cache entry type",
+            ),
+            (
+                "nested_tensor_tuple",
+                lambda _n, x, fc, _first: fc.__setitem__(0, (x.clone(),)),
+                "unsupported causal cache entry type",
+            ),
+            (
+                "invalid_entry_on_last_step",
+                lambda _n, x, fc, first: fc.__setitem__(
+                    0, x.clone() if first else [x.clone()]
+                ),
+                "unsupported causal cache entry type",
+            ),
+        ]
+        for label, behavior, regex in p1_3_cases:
+            with self.subTest(p1_3=label):
+                vae_g = _make_guarded_vae(behavior)
+                local_g, _ = _checkpoint_vae(vae_g, h3=False)
+                z_g = torch.randn(1, 16, 2, 6, 6, requires_grad=True)
+                with self.assertRaisesRegex(RuntimeError, regex):
+                    out_g = local_g.decode(z_g, return_dict=False)[0]
+                    out_g.square().mean().backward()
 
     def test_invalid_causal_tile_config_fails_closed(self):
         # Untiled causal VAE -> Path 2 cache-isolated _decode (NO Path 4 leak).
