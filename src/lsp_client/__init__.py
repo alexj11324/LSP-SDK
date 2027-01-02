@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -12,6 +13,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _identifier(value: str) -> str:
@@ -198,8 +201,20 @@ class RunPod(_API):
         report = output["report"]
         if not isinstance(report, dict) or report.get("error") or "status" in report:
             raise ValueError("Missing or failed SDK report")
-        if report.get("weights_before") != report.get("weights_after"):
-            raise ValueError("Worker reported a model weight change")
+        weights_before = report.get("weights_before")
+        weights_after = report.get("weights_after")
+        if (
+            not isinstance(weights_before, str)
+            or not isinstance(weights_after, str)
+            or not _SHA256_HEX_RE.fullmatch(weights_before)
+            or not _SHA256_HEX_RE.fullmatch(weights_after)
+            or not hmac.compare_digest(weights_before, weights_after)
+        ):
+            raise ValueError(
+                "Worker reported missing, invalid, or changed model weights"
+            )
+        if report.get("custom_hook") is not False:
+            raise ValueError("Worker report must confirm custom_hook is False")
         if report.get("capability_digest") != req.capability.digest:
             raise ValueError("Capability digest mismatch")
         # Compare the full JSON contract, including seed and step budget. Python equates True and 1.

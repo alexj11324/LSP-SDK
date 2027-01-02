@@ -52,22 +52,54 @@ class Attempt(Contract):
     error: str | None = None
 
 
+_INTERNAL_INTERVENTION_KEYS = (
+    "events",
+    "encoder",
+    "edit",
+    "guided_cells",
+    "feedback",
+    "auto_repair",
+)
+
+
+def _is_sha256_hex(value) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
 def _verify_frozen_weights(result) -> bool | None:
     metrics = getattr(result, "metrics", None)
     if not isinstance(metrics, dict):
         return None
-    before = metrics.get("weights_before")
-    after = metrics.get("weights_after")
-    if before is None and after is None:
+    pairs = []
+    if "weights_before" in metrics or "weights_after" in metrics:
+        pairs.append((metrics.get("weights_before"), metrics.get("weights_after")))
+    if "encoder" in metrics and metrics["encoder"] is not None:
+        encoder = metrics["encoder"]
+        if not isinstance(encoder, dict):
+            return False
+        if "weights_before" in encoder or "weights_after" in encoder:
+            pairs.append((encoder.get("weights_before"), encoder.get("weights_after")))
+    if "encoder_weights_before" in metrics or "encoder_weights_after" in metrics:
+        pairs.append(
+            (
+                metrics.get("encoder_weights_before"),
+                metrics.get("encoder_weights_after"),
+            )
+        )
+    if not pairs:
         return None
-    if (
-        isinstance(before, str)
-        and isinstance(after, str)
-        and before.strip()
-        and after.strip()
-    ):
-        return hmac.compare_digest(before, after)
-    return False
+    for before, after in pairs:
+        if not (
+            _is_sha256_hex(before)
+            and _is_sha256_hex(after)
+            and hmac.compare_digest(before, after)
+        ):
+            return False
+    return True
 
 
 def _verify_latent_only(result) -> bool | None:
@@ -76,8 +108,19 @@ def _verify_latent_only(result) -> bool | None:
         return None
     if "rgb_seam_width" in metrics or "sample_stage" in metrics:
         return False
-    digest = metrics.get("decoded_frames_sha256")
-    if isinstance(digest, str) and digest.strip():
+    if not isinstance(result, Result):
+        return None
+    raw_digest = getattr(result, "_raw_digest", None)
+    metric_digest = metrics.get("decoded_frames_sha256")
+    if raw_digest is None:
+        return False if metric_digest is not None else None
+    if not (
+        _is_sha256_hex(raw_digest)
+        and _is_sha256_hex(metric_digest)
+        and hmac.compare_digest(raw_digest, metric_digest)
+    ):
+        return False
+    if any(bool(metrics.get(key)) for key in _INTERNAL_INTERVENTION_KEYS):
         return True
     return None
 
@@ -165,8 +208,12 @@ def iterate(
     )
     supplied = json.loads(defaults)
     objective = None
-    if isinstance(supplied, dict) and supplied.get("goal") is not None:
-        objective = MotionGoal.model_validate_json(json.dumps(supplied["goal"]))
+    baseline_resolution = None
+    if isinstance(supplied, dict):
+        if supplied.get("goal") is not None:
+            objective = MotionGoal.model_validate_json(json.dumps(supplied["goal"]))
+        if supplied.get("resolution") is not None:
+            baseline_resolution = supplied["resolution"]
     remaining = max_total_steps
     trace = []
     best = None
@@ -226,6 +273,14 @@ def iterate(
                     raise ValueError(
                         "candidate cannot drop or replace the requested motion goal"
                     )
+                if (
+                    objective is not None
+                    and baseline_resolution is not None
+                    and proposed.resolution != baseline_resolution
+                ):
+                    raise ValueError(
+                        "candidate cannot change the requested resolution under a motion goal"
+                    )
                 adapter_plan(
                     getattr(runtime, "adapter", None),
                     request,
@@ -256,6 +311,16 @@ def iterate(
             details["search_decisions"] = _extract_search_decisions(
                 candidate.hook, start=prior_decisions
             )
+            if details["frozen_weights_verified"] is False:
+                trace.append(
+                    Attempt(**details, error="frozen weight verification failed")
+                )
+                continue
+            if details["latent_only_verified"] is False:
+                trace.append(
+                    Attempt(**details, error="latent-only verification failed")
+                )
+                continue
             if proposed.goal is not None:
                 from .observation import observe_motion
 

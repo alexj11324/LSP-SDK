@@ -24,9 +24,13 @@ def worker_case(name="wan"):
     }
     request = Request.model_validate_json(json.dumps(payload))
     media = b"worker bytes"
+    weights_digest = "a" * 64
     report = {
         "request": request.model_dump(mode="json"),
         "capability_digest": request.capability.digest,
+        "custom_hook": False,
+        "weights_before": weights_digest,
+        "weights_after": weights_digest,
         "media": "video.mp4",
         "sha256": hashlib.sha256(media).hexdigest(),
     }
@@ -135,7 +139,15 @@ class ClientTests(unittest.TestCase):
             {"keyframes": {"first_frame": "unrequested"}},
             {"pictures": ["unrequested"]},
             {"status": "FAILED"},
-            {"weights_before": "initial", "weights_after": "different"},
+            {"weights_before": "a" * 64, "weights_after": "b" * 64},
+            {"weights_before": None, "weights_after": None},
+            {"weights_before": "", "weights_after": ""},
+            {"weights_before": "A" * 64, "weights_after": "A" * 64},
+            {"weights_before": "a" * 63, "weights_after": "a" * 63},
+            {"weights_before": "g" * 64, "weights_after": "g" * 64},
+            {"custom_hook": True},
+            {"custom_hook": None},
+            {"custom_hook": 0},
             {"error": "private"},
         ):
             self.reply({**job, "output": {**output, "report": {**report, **change}}})
@@ -376,11 +388,57 @@ class ClientTests(unittest.TestCase):
             h3_payload["capability"]["model"]["revision"],
         )
         with patch("lsp.worker.Runtime.local") as mock_local:
-            mock_local.return_value.execute.return_value = fake_result
+            mock_local.return_value.__enter__.return_value.execute.return_value = (
+                fake_result
+            )
             worker_out = handler({"input": {**h3_payload, "audio": False}})
         self.assertIs(mock_local.call_args.kwargs["audio"], False)
+        self.assertNotIn("frames", mock_local.call_args.kwargs)
+        mock_local.return_value.__exit__.assert_called_once()
         self.assertIs(worker_out["report"]["execution_plan"]["audio"], False)
         self.assertEqual(worker_out["report"]["audio_source"], "silent")
+
+    def test_worker_passes_variable_h3_frames_and_closes_runtime_on_error(self):
+        from PIL import Image
+
+        from lsp import h3_model
+        from lsp.runtime import Result
+        from lsp.worker import handler
+
+        payload, _ = worker_case("minimax-h3")
+        m10 = h3_model(seconds=10)
+        payload["capability"] = {
+            **payload["capability"],
+            "model": m10.model_dump(mode="json"),
+        }
+        req = Request.model_validate_json(json.dumps(payload))
+        fake_result = Result(
+            [Image.new("RGB", (16, 16), "black") for _ in range(243)],
+            {
+                "fps": 24,
+                "request": req.model_dump(mode="json"),
+                "capability_digest": req.capability.digest,
+                "audio_source": "generated",
+            },
+            m10.revision,
+        )
+        with patch("lsp.worker.Runtime.local") as mock_local:
+            mock_local.return_value.__enter__.return_value.execute.return_value = (
+                fake_result
+            )
+            handler({"input": payload})
+        self.assertEqual(mock_local.call_args.kwargs["frames"], 243)
+        mock_local.return_value.__exit__.assert_called_once()
+
+        with (
+            patch("lsp.worker.Runtime.local") as mock_local,
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            mock_local.return_value.__enter__.return_value.execute.side_effect = (
+                RuntimeError("boom")
+            )
+            handler({"input": payload})
+        mock_local.return_value.__exit__.assert_called_once()
 
     def test_runpod_supports_variable_h3_duration_submission_and_verification(self):
         from lsp import h3_model
@@ -392,9 +450,13 @@ class ClientTests(unittest.TestCase):
         }
         request = Request.model_validate_json(json.dumps(payload))
         media = b"10s worker bytes"
+        weights_digest = "c" * 64
         report = {
             "request": request.model_dump(mode="json"),
             "capability_digest": request.capability.digest,
+            "custom_hook": False,
+            "weights_before": weights_digest,
+            "weights_after": weights_digest,
             "media": "video.mp4",
             "sha256": hashlib.sha256(media).hexdigest(),
             "execution_plan": {"audio": True},

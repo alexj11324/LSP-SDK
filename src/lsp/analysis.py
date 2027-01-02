@@ -2,6 +2,7 @@
 
 import warnings
 from collections.abc import Mapping
+from contextlib import closing, nullcontext
 from functools import cached_property
 from itertools import combinations, pairwise
 from numbers import Real
@@ -116,6 +117,15 @@ def _detector(device):
                 return {"box": box, "confidence": float(found["scores"][i])}
         return None
 
+    def close():
+        nonlocal model, processor
+        m = model
+        model = None
+        processor = None
+        vision._release_model(m)
+        del m
+
+    detect.close = close
     return detect
 
 
@@ -127,33 +137,43 @@ def _skeleton(frames, matte, device):
     )
     from torchvision.ops import box_iou
 
-    model = (
-        keypointrcnn_resnet50_fpn(
-            weights=KeypointRCNN_ResNet50_FPN_Weights.COCO_V1, progress=False
+    model = None
+    try:
+        model = (
+            keypointrcnn_resnet50_fpn(
+                weights=KeypointRCNN_ResNet50_FPN_Weights.COCO_V1, progress=False
+            )
+            .to(device)
+            .eval()
         )
-        .to(device)
-        .eval()
-    )
-    result = np.zeros((len(frames), 17, 3), dtype=np.float32)
-    for i, frame in enumerate(frames):
-        y, x = np.nonzero(matte[i] >= 0.5)
-        if not len(x):
-            continue
-        box = [[x.min(), y.min(), x.max() + 1, y.max() + 1]]
-        image = (
-            torch.as_tensor(frame.copy(), device=device).permute(2, 0, 1).float() / 255
-        )
-        people = model([image])[0]
-        boxes = people["boxes"]
-        if not len(boxes):
-            continue
-        iou = box_iou(boxes, boxes.new_tensor(box)).flatten()
-        best = (iou * people["scores"]).argmax()
-        if iou[best] >= 0.3 and people["scores"][best] >= 0.5:
-            xy = people["keypoints"][best, :, :2].cpu().numpy()
-            result[i, :, :2] = np.clip(xy / frame.shape[1::-1], 0, 1)
-            result[i, :, 2] = people["keypoints_scores"][best].sigmoid().cpu().numpy()
-    return result
+        result = np.zeros((len(frames), 17, 3), dtype=np.float32)
+        for i, frame in enumerate(frames):
+            y, x = np.nonzero(matte[i] >= 0.5)
+            if not len(x):
+                continue
+            box = [[x.min(), y.min(), x.max() + 1, y.max() + 1]]
+            image = (
+                torch.as_tensor(frame.copy(), device=device).permute(2, 0, 1).float()
+                / 255
+            )
+            people = model([image])[0]
+            boxes = people["boxes"]
+            if not len(boxes):
+                continue
+            iou = box_iou(boxes, boxes.new_tensor(box)).flatten()
+            best = (iou * people["scores"]).argmax()
+            if iou[best] >= 0.3 and people["scores"][best] >= 0.5:
+                xy = people["keypoints"][best, :, :2].cpu().numpy()
+                result[i, :, :2] = np.clip(xy / frame.shape[1::-1], 0, 1)
+                result[i, :, 2] = (
+                    people["keypoints_scores"][best].sigmoid().cpu().numpy()
+                )
+        return result
+    finally:
+        m = model
+        model = None
+        vision._release_model(m)
+        del m
 
 
 def _intervals(visible):
@@ -281,16 +301,22 @@ class Analysis:
         supplied = isinstance(parts, np.ndarray)
         matte = parts if supplied else np.zeros(self.frames.shape[:3], dtype=np.float32)
         bindings = []
-        for shot, (start, stop) in enumerate(self._shots):
-            spec = (
-                parts[start:stop]
-                if supplied
-                else [(i - start, *box) for i, *box in parts if start <= i < stop]
-            )
-            local, record = self._bind(name, shot, start, stop, spec, detection)
-            if not supplied:
-                matte[start:stop] = local
-            bindings.append(record)
+        scope = (
+            vision._sam2_video_scope(self._device)
+            if not supplied and self._tracker is vision.track_group
+            else nullcontext()
+        )
+        with scope:
+            for shot, (start, stop) in enumerate(self._shots):
+                spec = (
+                    parts[start:stop]
+                    if supplied
+                    else [(i - start, *box) for i, *box in parts if start <= i < stop]
+                )
+                local, record = self._bind(name, shot, start, stop, spec, detection)
+                if not supplied:
+                    matte[start:stop] = local
+                bindings.append(record)
         return self._store(name, matte, bindings)
 
     def rebind(self, name, subject, *, shot=None, span=None, description=None):
@@ -338,35 +364,40 @@ class Analysis:
             raise ValueError("expected a nonempty subject name")
         if name in self.tracks:
             return self.tracks[name]
-        detect = (
-            self._detector if self._detector is not None else _detector(self._device)
+        owned_detector = self._detector is None
+        raw_detect = _detector(self._device) if owned_detector else self._detector
+        detect_ctx = (
+            closing(raw_detect)
+            if owned_detector and hasattr(raw_detect, "close")
+            else nullcontext(raw_detect)
         )
         parts = []
         scores = {}
-        for shot, (start, stop) in enumerate(self._shots):
-            for i in range(start, stop):
-                box = detect(_readonly_pixels(self.frames[i]), name)
-                if box is not None:
-                    if isinstance(box, Mapping):
-                        if "box" not in box:
-                            raise ValueError("expected a detection box")
-                        score = box.get("confidence")
-                        if score is not None:
-                            if (
-                                isinstance(score, bool)
-                                or not isinstance(score, Real)
-                                or not 0 <= score <= 1
-                            ):
-                                raise ValueError(
-                                    "expected a detection confidence in [0, 1]"
-                                )
-                            scores[shot] = float(score)
-                        box = box["box"]
-                    parts.append(
-                        (i, *vision._checked_boxes(box, self.frames.shape[2:0:-1]))
-                    )
-                    break
-        del detect
+        with detect_ctx as detect:
+            for shot, (start, stop) in enumerate(self._shots):
+                for i in range(start, stop):
+                    box = detect(_readonly_pixels(self.frames[i]), name)
+                    if box is not None:
+                        if isinstance(box, Mapping):
+                            if "box" not in box:
+                                raise ValueError("expected a detection box")
+                            score = box.get("confidence")
+                            if score is not None:
+                                if (
+                                    isinstance(score, bool)
+                                    or not isinstance(score, Real)
+                                    or not 0 <= score <= 1
+                                ):
+                                    raise ValueError(
+                                        "expected a detection confidence in [0, 1]"
+                                    )
+                                scores[shot] = float(score)
+                            box = box["box"]
+                        parts.append(
+                            (i, *vision._checked_boxes(box, self.frames.shape[2:0:-1]))
+                        )
+                        break
+        del raw_detect
         if not parts:
             raise LookupError(f"subject not detected: {name}")
         if len(parts) > 1:
@@ -463,8 +494,11 @@ def analyze(
             depth(_readonly_pixels(frames)) if callable(depth) else depth,
             frames.shape[:3],
         )
-    for name, spec in specs.items():
-        scene._add(name, spec)
+    if specs:
+        scope = vision._sam2_video_scope(device) if tracker is None else nullcontext()
+        with scope:
+            for name, spec in specs.items():
+                scene._add(name, spec)
     for name in queries:
         scene.find(name)
     return scene

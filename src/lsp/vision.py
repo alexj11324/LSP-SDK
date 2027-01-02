@@ -1,13 +1,61 @@
 """Box-prompted foreground probabilities and relative inverse depth for RGB clips."""
 
+import gc
+import logging
+import threading
+from contextlib import closing, contextmanager, nullcontext
+
 import numpy as np
 import torch
 from PIL import Image
+
+_LOGGER = logging.getLogger(__name__)
 
 SAM2 = "facebook/sam2.1-hiera-tiny"
 SAM2_REVISION = "de431c4043854a71d8101e17995dfe596bf101a5"
 DEPTH = "depth-anything/Depth-Anything-V2-Small-hf"
 DEPTH_REVISION = "5426e4f0f36572d16453bbda7a8389317b1bef99"
+
+_SAM2_VIDEO_CACHE = threading.local()
+
+
+def _release_model(model=None):
+    """Move a temporary vision model to CPU, drop references, and empty CUDA cache."""
+    if model is not None and callable(getattr(model, "to", None)):
+        try:
+            model.to("cpu")
+        except Exception:
+            _LOGGER.debug("failed to move temporary vision model to CPU", exc_info=True)
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+@contextmanager
+def _sam2_video_scope(device):
+    """Lazily share one Sam2VideoModel load across tracks and tear it down on exit."""
+    stack = getattr(_SAM2_VIDEO_CACHE, "stack", None)
+    if stack is None:
+        stack = []
+        _SAM2_VIDEO_CACHE.stack = stack
+    dev = torch.device(device)
+    # Reuse an enclosing scope for the same device instead of loading a second model.
+    if stack and stack[-1]["device"] == dev:
+        yield
+        return
+    slot = {"device": dev, "processor": None, "model": None}
+    stack.append(slot)
+    try:
+        yield
+    finally:
+        stack.pop()
+        model = slot["model"]
+        slot["model"] = None
+        slot["processor"] = None
+        if model is not None:
+            _release_model(model)
+            del model
 
 
 # Adapted from chenelex5-gif/whitebox-latent-space-programming,
@@ -41,50 +89,91 @@ def _relative_disparity(raw, foreground):
 def _track_masks(frames, box, device):
     from transformers import Sam2VideoModel, Sam2VideoProcessor
 
-    processor = Sam2VideoProcessor.from_pretrained(SAM2, revision=SAM2_REVISION)
-    model = (
-        Sam2VideoModel.from_pretrained(
-            SAM2, revision=SAM2_REVISION, use_safetensors=True
+    stack = getattr(_SAM2_VIDEO_CACHE, "stack", None)
+    dev = torch.device(device)
+    slot = stack[-1] if stack and stack[-1]["device"] == dev else None
+    owned = slot is None
+    processor = None
+    model = None
+    session = None
+    outputs = None
+    try:
+        if slot is not None and slot["model"] is not None:
+            processor = slot["processor"]
+            model = slot["model"]
+        else:
+            processor = Sam2VideoProcessor.from_pretrained(SAM2, revision=SAM2_REVISION)
+            model = (
+                Sam2VideoModel.from_pretrained(
+                    SAM2, revision=SAM2_REVISION, use_safetensors=True
+                )
+                .to(device)
+                .eval()
+            )
+            if slot is not None:
+                slot["processor"] = processor
+                slot["model"] = model
+        session = processor.init_video_session(
+            video=np.ascontiguousarray(frames),
+            inference_device=device,
+            processing_device="cpu",
+            video_storage_device="cpu",
         )
-        .to(device)
-        .eval()
-    )
-    session = processor.init_video_session(
-        video=np.ascontiguousarray(frames),
-        inference_device=device,
-        processing_device="cpu",
-        video_storage_device="cpu",
-    )
-    processor.add_inputs_to_inference_session(
-        session, frame_idx=0, obj_ids=1, input_boxes=[[box.tolist()]]
-    )
-    outputs = model.propagate_in_video_iterator(session, start_frame_idx=0)
-    for i, output in enumerate(outputs):
-        if output.frame_idx != i:
-            raise ValueError(f"missing SAM2 tracking result at frame {i}")
-        yield processor.post_process_masks(
-            [output.pred_masks], [frames.shape[1:3]], binarize=False
-        )[0]
+        processor.add_inputs_to_inference_session(
+            session, frame_idx=0, obj_ids=1, input_boxes=[[box.tolist()]]
+        )
+        outputs = model.propagate_in_video_iterator(session, start_frame_idx=0)
+        for i, output in enumerate(outputs):
+            if output.frame_idx != i:
+                raise ValueError(f"missing SAM2 tracking result at frame {i}")
+            yield processor.post_process_masks(
+                [output.pred_masks], [frames.shape[1:3]], binarize=False
+            )[0]
+    finally:
+        outputs = None
+        session = None
+        if owned:
+            m = model
+            model = None
+            processor = None
+            _release_model(m)
+            del m
+        else:
+            model = None
+            processor = None
 
 
 def _prompt_masks(frames, boxes, device):
     from transformers import Sam2Model, Sam2Processor
 
-    processor = Sam2Processor.from_pretrained(SAM2, revision=SAM2_REVISION)
-    model = (
-        Sam2Model.from_pretrained(SAM2, revision=SAM2_REVISION, use_safetensors=True)
-        .to(device)
-        .eval()
-    )
-    for frame, box in zip(frames, boxes):
-        inputs = processor(
-            images=Image.fromarray(frame),
-            input_boxes=[[box.tolist()]],
-            return_tensors="pt",
+    processor = None
+    model = None
+    try:
+        processor = Sam2Processor.from_pretrained(SAM2, revision=SAM2_REVISION)
+        model = (
+            Sam2Model.from_pretrained(
+                SAM2, revision=SAM2_REVISION, use_safetensors=True
+            )
+            .to(device)
+            .eval()
         )
-        sizes = inputs.pop("original_sizes")
-        outputs = model(**inputs.to(device), multimask_output=False)
-        yield processor.post_process_masks(outputs.pred_masks, sizes, binarize=False)[0]
+        for frame, box in zip(frames, boxes):
+            inputs = processor(
+                images=Image.fromarray(frame),
+                input_boxes=[[box.tolist()]],
+                return_tensors="pt",
+            )
+            sizes = inputs.pop("original_sizes")
+            outputs = model(**inputs.to(device), multimask_output=False)
+            yield processor.post_process_masks(
+                outputs.pred_masks, sizes, binarize=False
+            )[0]
+    finally:
+        m = model
+        model = None
+        processor = None
+        _release_model(m)
+        del m
 
 
 def _segment(frames, boxes, device, *, merge_into=None, group_start=0):
@@ -92,53 +181,65 @@ def _segment(frames, boxes, device, *, merge_into=None, group_start=0):
     masks = merge_into
     if masks is None:
         masks = np.empty(frames.shape[:3], dtype=np.float32)
-    for i, logits in zip(
-        range(len(frames)), predict(frames, boxes, device), strict=True
-    ):
-        mask = logits[0, 0].float().cpu()
-        if mask.shape != masks.shape[1:] or not torch.isfinite(mask).all():
-            raise ValueError(f"invalid SAM2 logits at frame {i}")
-        probability = mask.sigmoid().numpy()
-        if merge_into is None:
-            if not (probability.min() < 0.5 <= probability.max()):
+    stream = predict(frames, boxes, device)
+    ctx = closing(stream) if hasattr(stream, "close") else nullcontext(stream)
+    with ctx as predictions:
+        for i, logits in zip(range(len(frames)), predictions, strict=True):
+            mask = logits[0, 0].float().cpu()
+            if mask.shape != masks.shape[1:] or not torch.isfinite(mask).all():
+                raise ValueError(f"invalid SAM2 logits at frame {i}")
+            probability = mask.sigmoid().numpy()
+            if merge_into is None:
+                if not (probability.min() < 0.5 <= probability.max()):
+                    raise ValueError(
+                        f"SAM2 needs visible foreground and background at frame {i}"
+                    )
+                masks[i] = probability
+            elif probability.max() >= 0.5:
+                np.maximum(masks[i], probability, out=masks[i])
+            elif i == 0:
                 raise ValueError(
-                    f"SAM2 needs visible foreground and background at frame {i}"
+                    f"SAM2 could not identify the part at frame {group_start}"
                 )
-            masks[i] = probability
-        elif probability.max() >= 0.5:
-            np.maximum(masks[i], probability, out=masks[i])
-        elif i == 0:
-            raise ValueError(f"SAM2 could not identify the part at frame {group_start}")
     return masks
 
 
 def _disparity(frames, device):
     from transformers import DepthAnythingForDepthEstimation, DPTImageProcessor
 
-    processor = DPTImageProcessor.from_pretrained(DEPTH, revision=DEPTH_REVISION)
-    model = (
-        DepthAnythingForDepthEstimation.from_pretrained(
-            DEPTH, revision=DEPTH_REVISION, use_safetensors=True
+    processor = None
+    model = None
+    try:
+        processor = DPTImageProcessor.from_pretrained(DEPTH, revision=DEPTH_REVISION)
+        model = (
+            DepthAnythingForDepthEstimation.from_pretrained(
+                DEPTH, revision=DEPTH_REVISION, use_safetensors=True
+            )
+            .to(device)
+            .eval()
         )
-        .to(device)
-        .eval()
-    )
-    raw = np.empty(frames.shape[:3], dtype=np.float32)
-    for i, frame in enumerate(frames):
-        inputs = processor(images=Image.fromarray(frame), return_tensors="pt")
-        outputs = model(**inputs.to(device))
-        depth = (
-            processor.post_process_depth_estimation(
-                outputs, target_sizes=[raw.shape[1:]]
-            )[0]["predicted_depth"]
-            .float()
-            .cpu()
-            .numpy()
-        )
-        if depth.shape != raw.shape[1:] or not np.isfinite(depth).all():
-            raise ValueError(f"invalid Depth Anything disparity at frame {i}")
-        raw[i] = depth
-    return raw
+        raw = np.empty(frames.shape[:3], dtype=np.float32)
+        for i, frame in enumerate(frames):
+            inputs = processor(images=Image.fromarray(frame), return_tensors="pt")
+            outputs = model(**inputs.to(device))
+            depth = (
+                processor.post_process_depth_estimation(
+                    outputs, target_sizes=[raw.shape[1:]]
+                )[0]["predicted_depth"]
+                .float()
+                .cpu()
+                .numpy()
+            )
+            if depth.shape != raw.shape[1:] or not np.isfinite(depth).all():
+                raise ValueError(f"invalid Depth Anything disparity at frame {i}")
+            raw[i] = depth
+        return raw
+    finally:
+        m = model
+        model = None
+        processor = None
+        _release_model(m)
+        del m
 
 
 def _checked_boxes(boxes, size, count=None):
@@ -197,10 +298,11 @@ def track_group(frames, boxes, *, device="cuda"):
         boxes = (boxes,)
     tracks = _checked_tracks(frames, boxes)
     group = np.zeros(frames.shape[:3], dtype=np.float32)
-    for start, box in tracks:
-        _segment(
-            frames[start:], box, device, merge_into=group[start:], group_start=start
-        )
+    with _sam2_video_scope(device):
+        for start, box in tracks:
+            _segment(
+                frames[start:], box, device, merge_into=group[start:], group_start=start
+            )
     return group
 
 
@@ -233,15 +335,16 @@ def analyze(frames, boxes, *, device="cuda", protect=()):
     count, height, width, _ = frames.shape
     boxes = _checked_boxes(boxes, (width, height), count)
     tracks = _checked_tracks(frames, protect)
-    foreground = _segment(frames, boxes, device)
-    for start, box in tracks:
-        _segment(
-            frames[start:],
-            box,
-            device,
-            merge_into=foreground[start:],
-            group_start=start,
-        )
+    with _sam2_video_scope(device):
+        foreground = _segment(frames, boxes, device)
+        for start, box in tracks:
+            _segment(
+                frames[start:],
+                box,
+                device,
+                merge_into=foreground[start:],
+                group_start=start,
+            )
     if tracks and (foreground.min(axis=(1, 2)) >= 0.5).any():
         raise ValueError("SAM2 needs visible background to estimate relative depth")
     return foreground, _relative_disparity(_disparity(frames, device), foreground)

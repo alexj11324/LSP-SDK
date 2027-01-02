@@ -191,3 +191,98 @@ class ObservationTests(TestCase):
             with self.assertRaisesRegex(ValueError, "no visible output seed"):
                 observe_motion(self.source, self.root)
             track.assert_called_once()
+
+    def test_hardened_run_json_anti_cheat_resolution_goal_and_null_guards(self):
+        # 1. Symlinked run.json is refused.
+        real_run = self.root / "real_run.json"
+        real_run.write_text(json.dumps(self.run))
+        (self.root / "run.json").unlink()
+        (self.root / "run.json").symlink_to(real_run)
+        with self.assertRaisesRegex(ValueError, "regular"):
+            observe_motion(self.source, self.root)
+        (self.root / "run.json").unlink()
+        self.write_run()
+
+        # 2. Pixel-edit markers and weight mismatches fail closed before decode.
+        for bad_fields, pattern in (
+            ({"sample_stage": "pre_rgb"}, "pixel-edited"),
+            ({"rgb_seam_width": 12}, "pixel-edited"),
+            ({"weights_before": "a" * 64, "weights_after": "b" * 64}, "weights"),
+            (
+                {"encoder": {"weights_before": "a" * 64, "weights_after": "b" * 64}},
+                "weights",
+            ),
+        ):
+            with self.subTest(bad_fields=bad_fields):
+                (self.root / "run.json").write_text(json.dumps(self.run | bad_fields))
+                with self.assertRaisesRegex(ValueError, pattern):
+                    observe_motion(self.source, self.root)
+        self.decode.assert_not_called()
+        self.write_run()
+
+        # 3. Goal cross-check: request goal cannot be dropped or weakened in motion.
+        strict_goal = {"min_span_x": 0.5, "direction": "right"}
+        weak_goal = {"min_span_x": 0.1, "direction": "right"}
+        self.run["request"]["inputs"]["goal"] = strict_goal
+        self.write_run()
+        with self.assertRaisesRegex(ValueError, "dropped"):
+            observe_motion(self.source, self.root)
+        self.run["motion"]["goal"] = weak_goal
+        self.write_run()
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            observe_motion(self.source, self.root)
+        self.run["request"]["inputs"].pop("goal")
+        self.run["motion"].pop("goal")
+
+        # 4. Resolution passed into read_clip and checked against decoded frames.
+        self.run["request"]["inputs"]["resolution"] = "384x256"
+        self.write_run()
+        masks_384 = np.zeros((3, 256, 384), dtype=np.float32)
+        masks_384[:, 10:20, 10:20] = 1.0
+        frames_384 = np.zeros((124, 256, 384, 3), dtype=np.uint8)
+        with patch(
+            "lsp.observation.read_clip",
+            return_value=(None, frames_384, {"sha256": self.run["sha256"]}),
+        ) as rc:
+            observe_motion(self.source, self.root, masks=masks_384)
+            rc.assert_called_once_with(self.video, (384, 256))
+        # Mismatched decoded size fails closed even if read_clip returned wrong dims.
+        with self.assertRaisesRegex(ValueError, "resolution"):
+            observe_motion(self.source, self.root, masks=self.frames[14:17, ..., 0] > 0)
+        self.run["request"]["inputs"].pop("resolution")
+
+        # 5. Explicit JSON nulls are handled cleanly without AttributeError.
+        null_run = dict(self.run, request=None, shot_sequence=None, encoder=None)
+        (self.root / "run.json").write_text(json.dumps(null_run))
+        report = observe_motion(
+            self.source, self.root, masks=self.frames[14:17, ..., 0] > 0
+        )
+        self.assertTrue(report["complete"])
+
+    def test_subject_plan_fails_closed_on_invalid_h3_resolution(self):
+        from lsp.analysis import Track
+        from lsp.subject import Subject
+
+        frames = np.zeros((5, 360, 640, 3), dtype=np.uint8)
+        matte = np.zeros((5, 360, 640), dtype=np.float32)
+        matte[:, 100:140, 200:240] = 1.0
+        track = Track("actor", matte, frames, False, "cpu")
+        subject = Subject(track, 24)
+        subject.move([(0, 0.3, 0.3), (1, 0.6, 0.3)])
+        with self.assertRaisesRegex(ValueError, "unsupported H3 resolution"):
+            subject.plan()
+
+        removed = Subject(track, 24)
+        removed.remove()
+        with self.assertRaisesRegex(ValueError, "unsupported H3 resolution"):
+            removed.plan()
+
+        # Valid H3 resolutions succeed and preserve exact resolution.
+        for width, height in ((384, 256), (1344, 768)):
+            h3_frames = np.zeros((2, height, width, 3), dtype=np.uint8)
+            h3_matte = np.zeros((2, height, width), dtype=np.float32)
+            h3_matte[:, 20:40, 20:40] = 1.0
+            h3_subj = Subject(Track("ok", h3_matte, h3_frames, False, "cpu"), 24)
+            h3_subj.move([(0, 0.2, 0.2), (1, 0.5, 0.2)])
+            planned = h3_subj.plan()
+            self.assertEqual(planned.resolution, f"{width}x{height}")

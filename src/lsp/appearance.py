@@ -11,6 +11,7 @@ from .ops import checked
 from .scene import _pixel_stats
 
 GRADE_STAGE = "vae.encoder.conv_in.causal_features"
+_REC709_LUMA = (0.2126, 0.7152, 0.0722)
 
 
 def _reference_means(image, stem):
@@ -101,32 +102,47 @@ def grade(
         raise ValueError("reference_mix requires a reference")
     means = _reference_means(reference, stem) if reference is not None else None
 
-    mean, std = _pixel_stats(stem.weight.detach().float().cpu())
-    mean_over_std = (mean / std).reshape(3)
+    mean, std = _pixel_stats(stem.weight.detach().double().cpu())
+    mean_vec = mean.reshape(3)
+    std_vec = std.reshape(3)
+    mean_over_std = mean_vec / std_vec
 
-    # Weight each output channel by its filter energy in the input and opponent axes,
-    # and precompute each tap's response to mean/std so multiplicative controls act in
-    # black-anchored linear RGB coordinates: K * (p / std) = K * u + K * (mean / std).
-    scales = []
-    black_offsets = []
-    for kernel in stem.weight.detach().float().cpu().unbind(2)[::-1]:
-        energy = kernel.square().sum((2, 3))
-        total_energy = energy.sum(1, keepdim=True).clamp_min(1e-20)
-        sensitivity = energy / total_energy
-        opponent = (kernel - kernel.mean(1, keepdim=True)).square().sum((1, 2, 3))
-        fraction = (opponent / total_energy[:, 0]).clamp(0, 1)
-        color = 1 + (gain[:, :, 0, 0] - 1) @ sensitivity.T
-        scales.append(
-            color[:, :, None, None] * (1 + (sat - 1) * fraction[None, :, None, None])
-        )
-        black_offsets.append((kernel.sum((2, 3)) @ mean_over_std).view(1, -1, 1, 1))
-
-    neutral_scale = (
-        bool((ev == 0).all())
-        and bool((light == 0).all())
-        and bool((sat == 1).all())
-        and bool((gain == 1).all())
+    # Build the exact 3x3 linear-RGB color operator M_t = diag(gain) @ (sat * I + (1 - sat) * 1 * l^T)
+    # conjugated into ImageNet-normalized coordinates:
+    #   A_t = diag(1/std) @ M_t @ diag(std),  b_t = (M_t @ mean - mean) / std
+    # and project per causal tap via T_d = I + K_d @ ((A_t - I) kron I_9) @ K_d^+ + K_d.sum((2,3)) @ b_t.
+    eye3 = torch.eye(3, dtype=torch.float64)
+    luma = torch.tensor(_REC709_LUMA, dtype=torch.float64)
+    gray_proj = torch.ones((3, 1), dtype=torch.float64) * luma[None, :]
+    sat_v = sat[:, 0, 0, 0].double()
+    gain_v = gain[:, :, 0, 0].double()
+    sat_mat = (
+        sat_v[:, None, None] * eye3[None]
+        + (1.0 - sat_v[:, None, None]) * gray_proj[None]
     )
+    color_mat = gain_v[:, :, None] * sat_mat
+    norm_a = (1.0 / std_vec)[None, :, None] * color_mat * std_vec[None, None, :]
+    delta_a = (norm_a - eye3[None]).float()
+    norm_b = (color_mat @ mean_vec - mean_vec[None]) / std_vec[None]
+    color_active = (sat[:, 0, 0, 0] != 1) | (gain[:, :, 0, 0] != 1).any(dim=1)
+
+    kernels_flat = []
+    kernels_pinv = []
+    color_offsets = []
+    black_offsets = []
+    for kernel in stem.weight.detach().double().cpu().unbind(2)[::-1]:
+        c_out = kernel.shape[0]
+        k_flat = kernel.reshape(c_out, 27)
+        k_pinv = torch.linalg.pinv(k_flat, rcond=1e-6)
+        k_sum = kernel.sum((2, 3))
+        kernels_flat.append(k_flat.float())
+        kernels_pinv.append(k_pinv.float())
+        color_offsets.append((norm_b @ k_sum.T).float().view(total, c_out, 1, 1))
+        black_offsets.append((k_sum @ mean_over_std).float().view(1, c_out, 1, 1))
+
+    neutral_color = not bool(color_active.any())
+    neutral_stops = bool((ev == 0).all()) and bool((light == 0).all())
+    neutral_scale = neutral_color and neutral_stops
 
     @torch.no_grad()
     def edit(features, offset, *, delay):
@@ -152,17 +168,38 @@ def grade(
         if neutral_scale:
             scaled = response
         else:
-            stops = ev[span].to(device)
-            if light[span].any():
-                x, y = position[span].to(device).split(1, dim=1)
-                dx = (torch.arange(w, device=device) + 0.5 - x * w) / h
-                dy = (torch.arange(h, device=device)[:, None] + 0.5 - y * h) / h
-                stops = stops + light[span].to(device) / (
-                    1 + (dx.square() + dy.square()) / radius[span].to(device).square()
+            colored = response
+            span_color_active = color_active[span]
+            if bool(span_color_active.any()):
+                act_idx = span_color_active.nonzero(as_tuple=True)[0]
+                r_act = response[act_idx]
+                m = r_act.shape[0]
+                k_pinv_dev = kernels_pinv[delay].to(device)
+                k_dev = kernels_flat[delay].to(device)
+                da_act = delta_a[span][act_idx].to(device)
+                o_act = color_offsets[delay][span][act_idx].to(device)
+                u_hat = torch.matmul(k_pinv_dev, r_act.reshape(m, channels, h * w))
+                du = torch.bmm(da_act, u_hat.reshape(m, 3, 9 * h * w)).reshape(
+                    m, 27, h * w
                 )
-            zero = black_offsets[delay].to(device)
-            factor = scales[delay][span].to(device) * stops.exp2()
-            scaled = response * factor + zero * (factor - 1.0)
+                df = torch.matmul(k_dev, du).reshape(m, channels, h, w)
+                colored = response.clone()
+                colored[act_idx] = r_act + df + o_act
+            if neutral_stops:
+                scaled = colored
+            else:
+                stops = ev[span].to(device)
+                if light[span].any():
+                    x, y = position[span].to(device).split(1, dim=1)
+                    dx = (torch.arange(w, device=device) + 0.5 - x * w) / h
+                    dy = (torch.arange(h, device=device)[:, None] + 0.5 - y * h) / h
+                    stops = stops + light[span].to(device) / (
+                        1
+                        + (dx.square() + dy.square()) / radius[span].to(device).square()
+                    )
+                zero = black_offsets[delay].to(device)
+                factor = stops.exp2()
+                scaled = colored * factor + zero * (factor - 1.0)
         out = torch.lerp(base, scaled, alpha).to(features.dtype)
         return checked(features, out.transpose(0, 1).unsqueeze(0))
 

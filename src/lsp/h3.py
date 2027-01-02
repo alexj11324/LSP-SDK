@@ -1,5 +1,6 @@
 """MiniMax-H3 joint video and audio workflow, using Modular Diffusers' public step callback."""
 
+import inspect
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -23,9 +24,9 @@ from diffusers.modular_pipelines.modular_pipeline_utils import InputParam
 from huggingface_hub import snapshot_download
 
 from .community import community_only
-from .contracts import MODELS, Program
-from .ops import align_drift, checked
-from .regions import resolve_schedule_grids
+from .contracts import Program, h3_video_latents, is_h3, is_valid_h3_frames
+from .ops import checked
+from .regions import resolve_schedule_grids, validate_schedule
 from .scene import Sample, _CleanAnchor
 
 
@@ -142,20 +143,197 @@ def _grid(rows, shape):
     )
 
 
-def _is_h3_model(model):
-    base = MODELS["minimax-h3"]
-    return (
-        model.id == base.id
-        and model.revision == base.revision
-        and model.adapter == base.adapter
-        and model.layout == base.layout
-        and model.scheduler == base.scheduler
-        and model.license == base.license
-        and model.hook == base.hook
-        and type(model.frames) is int
-        and 124 <= model.frames <= 345
-        and (model.frames - 5) % 17 == 0
-    )
+def shift_threshold(strength: float, *, shift: float = 12.0) -> float:
+    """Map linear release strength g in [0, 1] onto H3's shifted sigma curve."""
+    if (
+        type(strength) not in (int, float)
+        or not math.isfinite(strength)
+        or not 0.0 <= strength <= 1.0
+    ):
+        raise ValueError("strength must be a finite number in [0, 1]")
+    if type(shift) not in (int, float) or not math.isfinite(shift) or shift <= 0.0:
+        raise ValueError("shift must be a positive finite number")
+    g = float(strength)
+    if g == 0.0:
+        return 0.0
+    if g == 1.0:
+        return 1.0
+    s = float(shift)
+    return (s * g) / (1.0 + (s - 1.0) * g)
+
+
+def _shift_threshold_tensor(levels: torch.Tensor, shift: float = 12.0) -> torch.Tensor:
+    """Tensor version of shift_threshold preserving exact 0 -> 0 and 1 -> 1."""
+    if type(shift) not in (int, float) or not math.isfinite(shift) or shift <= 0.0:
+        raise ValueError("shift must be a positive finite number")
+    s = float(shift)
+    out_dtype = levels.dtype if levels.is_floating_point() else torch.float32
+    g = levels.to(dtype=torch.float64)
+    shifted = (s * g) / (1.0 + (s - 1.0) * g)
+    shifted = torch.where(g == 0.0, torch.zeros_like(shifted), shifted)
+    shifted = torch.where(g == 1.0, torch.ones_like(shifted), shifted)
+    return shifted.to(dtype=out_dtype)
+
+
+def _scheduler_flow_shift(pipe) -> float:
+    scheduler = getattr(pipe, "scheduler", None)
+    cfg = getattr(scheduler, "config", None)
+    for candidate in (
+        getattr(cfg, "flow_shift", None),
+        getattr(scheduler, "shift", None),
+        getattr(cfg, "shift", None),
+    ):
+        if (
+            type(candidate) in (int, float)
+            and math.isfinite(candidate)
+            and candidate > 0.0
+        ):
+            return float(candidate)
+    return 12.0
+
+
+def _align_release_to_patches(levels: torch.Tensor) -> torch.Tensor:
+    """Conservatively lock any 2x2 H3 spatial patch touching a locked (0) cell."""
+    t, h, w = levels.shape
+    if h % 2 or w % 2:
+        raise ValueError("expected even spatial dimensions for H3 2x2 patch grid")
+    patch_locked = (levels == 0).reshape(t, h // 2, 2, w // 2, 2).any(dim=(2, 4))
+    cell_locked = patch_locked.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+    return torch.where(cell_locked, torch.zeros_like(levels), levels)
+
+
+def _park_for_dit(pipe, module, args) -> None:
+    """Ensure VAE is parked before step-0 DiT pre-hooks allocate CUDA tensors."""
+    park = getattr(pipe, "_lsp_enter_phase", None)
+    if callable(park):
+        park("dit")
+        return
+    if getattr(pipe, "_lsp_offload_plan", None) is not None:
+        for hook in list(getattr(module, "_forward_pre_hooks", {}).values()):
+            if getattr(hook, "__name__", None) == "_park_vae":
+                hook(module, args)
+                break
+
+
+def _extract_clean_guide_state(anchor):
+    prepare_fn = getattr(anchor, "prepare", None)
+    if not callable(prepare_fn):
+        return None
+    try:
+        nonlocals = inspect.getclosurevars(prepare_fn).nonlocals
+    except TypeError:
+        return None
+    sample_obj = nonlocals.get("self")
+    levels = nonlocals.get("levels")
+    if (
+        isinstance(sample_obj, Sample)
+        and isinstance(levels, torch.Tensor)
+        and tuple(levels.shape) == tuple(sample_obj.grid.shape[2:])
+    ):
+        return sample_obj, levels
+    return None
+
+
+def _align_affine_from_probe(
+    target: torch.Tensor,
+    probe: torch.Tensor,
+    ref: torch.Tensor,
+    *,
+    mask: torch.Tensor,
+    mode: Literal["mean_std", "mean"],
+    strength: float,
+    per_frame: bool,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Estimate per-channel affine drift of probe vs ref over mask and apply to target."""
+    if strength == 0:
+        return checked(target, target.clone())
+    target_f = target.float()
+    probe_f = probe.float()
+    ref_f = ref.float()
+    weights = mask.float()
+    reduce_dims = (3, 4) if per_frame else (2, 3, 4)
+    count = weights.sum(dim=reduce_dims, keepdim=True)
+
+    if per_frame:
+        valid_t = count[0, 0, :, 0, 0] > 0
+        if not valid_t.any():
+            return checked(target, target.clone())
+        safe_count = count.clamp_min(1.0)
+        probe_mean = (probe_f * weights).sum(dim=reduce_dims, keepdim=True) / safe_count
+        ref_mean = (ref_f * weights).sum(dim=reduce_dims, keepdim=True) / safe_count
+        if mode == "mean_std":
+            probe_var = ((probe_f - probe_mean).square() * weights).sum(
+                dim=reduce_dims, keepdim=True
+            ) / safe_count
+            ref_var = ((ref_f - ref_mean).square() * weights).sum(
+                dim=reduce_dims, keepdim=True
+            ) / safe_count
+            probe_std = probe_var.sqrt()
+            ref_std = ref_var.sqrt()
+            valid_std = (probe_std >= eps) & (ref_std >= eps)
+            scale = torch.where(
+                valid_std,
+                ref_std / probe_std.clamp_min(eps),
+                torch.ones_like(probe_std),
+            )
+        else:
+            scale = torch.ones_like(probe_mean)
+        offset = ref_mean - scale * probe_mean
+        if not valid_t.all():
+            valid_idx = valid_t.nonzero(as_tuple=True)[0].tolist()
+            scale = scale.clone()
+            offset = offset.clone()
+            pos = 0
+            for t in range(target.shape[2]):
+                if valid_t[t]:
+                    continue
+                while pos + 1 < len(valid_idx) and valid_idx[pos + 1] < t:
+                    pos += 1
+                if t < valid_idx[0]:
+                    src_i = valid_idx[0]
+                    scale[:, :, t] = scale[:, :, src_i]
+                    offset[:, :, t] = offset[:, :, src_i]
+                elif t > valid_idx[-1]:
+                    src_i = valid_idx[-1]
+                    scale[:, :, t] = scale[:, :, src_i]
+                    offset[:, :, t] = offset[:, :, src_i]
+                else:
+                    lo = valid_idx[pos]
+                    hi = valid_idx[pos + 1]
+                    alpha = (t - lo) / (hi - lo)
+                    scale[:, :, t] = torch.lerp(scale[:, :, lo], scale[:, :, hi], alpha)
+                    offset[:, :, t] = torch.lerp(
+                        offset[:, :, lo], offset[:, :, hi], alpha
+                    )
+        aligned = target_f * scale + offset
+    else:
+        if not (count > 0).all():
+            return checked(target, target.clone())
+        probe_mean = (probe_f * weights).sum(dim=reduce_dims, keepdim=True) / count
+        ref_mean = (ref_f * weights).sum(dim=reduce_dims, keepdim=True) / count
+        if mode == "mean_std":
+            probe_var = ((probe_f - probe_mean).square() * weights).sum(
+                dim=reduce_dims, keepdim=True
+            ) / count
+            ref_var = ((ref_f - ref_mean).square() * weights).sum(
+                dim=reduce_dims, keepdim=True
+            ) / count
+            probe_std = probe_var.sqrt()
+            ref_std = ref_var.sqrt()
+            valid_std = (probe_std >= eps) & (ref_std >= eps)
+            scale = torch.where(
+                valid_std,
+                ref_std / probe_std.clamp_min(eps),
+                torch.ones_like(probe_std),
+            )
+        else:
+            scale = torch.ones_like(probe_mean)
+        offset = ref_mean - scale * probe_mean
+        aligned = target_f * scale + offset
+
+    updated = torch.lerp(target_f, aligned, float(strength)).to(target.dtype)
+    return checked(target, updated)
 
 
 @dataclass
@@ -178,7 +356,7 @@ class SchedulePlan:
 
     def __post_init__(self):
         if isinstance(self.source, Sample):
-            if not _is_h3_model(self.source.model):
+            if not is_h3(self.source.model):
                 raise ValueError("SchedulePlan requires a MiniMax-H3 source sample")
             grid = self.source.grid
         elif isinstance(self.source, torch.Tensor):
@@ -213,8 +391,13 @@ class SchedulePlan:
             raise ValueError("align_mask requires align_drift=True")
 
         cell_shape = tuple(self.source.shape[2:])
+        raw_schedule = torch.as_tensor(self.schedule)
+        if tuple(raw_schedule.shape) == cell_shape:
+            raw_schedule = _align_release_to_patches(
+                validate_schedule(raw_schedule, shape=cell_shape)
+            )
         cell_g, patch_g = resolve_schedule_grids(
-            torch.as_tensor(self.schedule), cell_shape, reduce=self.reduce
+            raw_schedule, cell_shape, reduce=self.reduce
         )
         self.cell_schedule = cell_g.detach().to("cpu", copy=True)
         self.patch_schedule = patch_g.detach().to("cpu", copy=True)
@@ -263,8 +446,17 @@ def _run_scheduled_context(pipe, request, plan, info, *, anchor=None):
         raise TypeError("plan must be a SchedulePlan")
     if not isinstance(info, dict):
         raise TypeError("info must be a mutable dict")
-    if not _is_h3_model(request.capability.model):
+    if not is_h3(request.capability.model):
         raise ValueError("scheduled_context requires MiniMax-H3")
+    transformer = getattr(pipe, "transformer", None)
+    if transformer is None:
+        raise ValueError(
+            "scheduled_context requires pipe.transformer (Ref2VA transformer_ref is unsupported)"
+        )
+    if getattr(getattr(pipe.scheduler, "config", None), "stochastic_sampling", False):
+        raise ValueError(
+            "scheduled_context does not support stochastic_sampling schedulers"
+        )
     program = request.capability.program
     if not isinstance(program, Program):
         raise TypeError("scheduled_context requires a Program request")
@@ -324,6 +516,7 @@ def _run_scheduled_context(pipe, request, plan, info, *, anchor=None):
         prev_f = prev_grid.float()
         model_f = z_model_next.float()
         z_next = (prev_f + cell_g_5d * (model_f - prev_f)).to(z_model_next.dtype)
+        anchor_val = src if next_sigma == 0.0 else fixed
 
         if plan.align_drift:
             if next_sigma == 0.0:
@@ -333,36 +526,23 @@ def _run_scheduled_context(pipe, request, plan, info, *, anchor=None):
                     src.float(), noise.float(), cell_g_5d * next_sigma
                 ).to(src.dtype)
                 draft_ref = torch.where(locked_cells, fixed, draft_mix)
-            if plan.align_per_frame and align_mask_5d is None:
-                editable = ~locked_cells
-                active_t = editable[0, 0].any(dim=(1, 2))
-                if active_t.any():
-                    z_active = align_drift(
-                        z_next[:, :, active_t],
-                        draft_ref[:, :, active_t],
-                        mask=editable[:, :, active_t],
-                        mode=plan.align_mode,
-                        strength=plan.align_strength,
-                        per_frame=True,
-                    )
-                    z_next = z_next.clone()
-                    z_next[:, :, active_t] = z_active
-            else:
-                mask = align_mask_5d
-                if mask is None:
-                    editable = ~locked_cells
-                    mask = editable if editable.any() else None
-                if mask is not None or not locked_cells.all():
-                    z_next = align_drift(
-                        z_next,
-                        draft_ref,
-                        mask=mask,
-                        mode=plan.align_mode,
-                        strength=plan.align_strength,
-                        per_frame=plan.align_per_frame,
-                    )
+            # Measure locked cells from pre-clamp z_model_next (never clamped fixed),
+            # and explicitly masked unlocked cells from g-scaled z_next vs draft_mix.
+            probe = torch.where(locked_cells, z_model_next, z_next)
+            mask = align_mask_5d
+            if mask is None:
+                mask = locked_cells if locked_cells.any() else None
+            if mask is not None:
+                z_next = _align_affine_from_probe(
+                    z_next,
+                    probe,
+                    draft_ref,
+                    mask=mask,
+                    mode=plan.align_mode,
+                    strength=plan.align_strength,
+                    per_frame=plan.align_per_frame,
+                )
 
-        anchor_val = src if next_sigma == 0.0 else fixed
         z_next = torch.where(locked_cells, anchor_val, z_next)
         checked(z_model_next, z_next)
         info["steps"].append(
@@ -386,6 +566,7 @@ def _run_scheduled_context(pipe, request, plan, info, *, anchor=None):
         nonlocal noise, src, fixed, cell_g_5d, patch_g_flat
         nonlocal locked_cells, locked_patches, align_mask_5d
         nonlocal prev_grid, active_step, last_unique_timesteps
+        _park_for_dit(pipe, module, args)
         i = scheduler.step_index or 0
         packed = kwargs["hidden_states"]
         count = packed.shape[1] - expected_rows
@@ -492,7 +673,7 @@ def _run_scheduled_context(pipe, request, plan, info, *, anchor=None):
         if anchor is None:
             scheduler.step = stepped
             wrapped_scheduler = True
-        with pipe.transformer.register_forward_pre_hook(
+        with transformer.register_forward_pre_hook(
             prepare, with_kwargs=True, prepend=True
         ):
             yield info
@@ -535,6 +716,17 @@ def clean_context(pipe, request, anchor, info):
         with _run_scheduled_context(pipe, request, plan, info, anchor=anchor):
             yield
         return
+    if not is_h3(request.capability.model):
+        raise ValueError("clean_context requires MiniMax-H3")
+    transformer = getattr(pipe, "transformer", None)
+    if transformer is None:
+        raise ValueError(
+            "clean_context requires pipe.transformer (Ref2VA transformer_ref is unsupported)"
+        )
+    if getattr(getattr(pipe.scheduler, "config", None), "stochastic_sampling", False):
+        raise ValueError(
+            "clean_context does not support stochastic_sampling schedulers"
+        )
     program = request.capability.program
     if anchor.seed != request.seed or program.stop != request.capability.steps:
         raise ValueError(
@@ -551,10 +743,13 @@ def clean_context(pipe, request, anchor, info):
     _, _, frames, h, w = shape
     frame_size = h * w // 4
     scheduler = pipe.scheduler
+    flow_shift = _scheduler_flow_shift(pipe)
+    guide_state = _extract_clean_guide_state(anchor)
     noise = None
 
     def prepare(module, args, kwargs):
         nonlocal noise
+        _park_for_dit(pipe, module, args)
         i = scheduler.step_index or 0
         packed = kwargs["hidden_states"]
         count = packed.shape[1] - frames * frame_size
@@ -578,21 +773,54 @@ def clean_context(pipe, request, anchor, info):
         if i == program.start:
             grid = _grid(rows, shape)
             sigma = float(scheduler.sigmas[i])
-            initial, locked, anchor.post = anchor.prepare(
-                grid,
-                noise,
-                i,
-                sigma,
-                request.inputs,
-                grid.new_tensor(pipe.keyframe_noise_aug),
-            )
+            anchor_time = grid.new_tensor(pipe.keyframe_noise_aug)
+            if guide_state is not None:
+                sample_obj, raw_levels = guide_state
+                source = checked(grid, sample_obj.grid.to(grid))
+                aligned_levels = _align_release_to_patches(
+                    raw_levels.to(device=grid.device, dtype=torch.float32)
+                )
+                threshold = _shift_threshold_tensor(aligned_levels, flow_shift)
+                locked = aligned_levels == 0
+                fixed_anchor = (
+                    source.float() * anchor_time.float()
+                    + noise.float() * (1.0 - anchor_time.float())
+                ).to(grid.dtype)
+
+                def hold_clean(x, step, cur_sigma, inputs):
+                    if not 0 <= cur_sigma <= 1:
+                        raise ValueError("invalid flow sigma")
+                    draft = torch.where(
+                        cur_sigma > threshold,
+                        torch.lerp(source.float(), noise.float(), float(cur_sigma)).to(
+                            x.dtype
+                        ),
+                        x,
+                    )
+                    return torch.where(
+                        locked, source if cur_sigma == 0 else fixed_anchor, draft
+                    )
+
+                initial = hold_clean(grid, i, sigma, request.inputs)
+                anchor.post = hold_clean
+            else:
+                initial, locked, anchor.post = anchor.prepare(
+                    grid,
+                    noise,
+                    i,
+                    sigma,
+                    request.inputs,
+                    anchor_time,
+                )
             checked(grid, initial)
-            # A packed H3 row shares one timestep across all four latent cells.
-            fixed = locked.reshape(frames, h // 2, 2, w // 2, 2).all((2, 4)).flatten()
+            # A packed H3 row shares one timestep across all four latent cells;
+            # any 2x2 patch touching a locked cell is conservatively locked.
+            fixed = locked.reshape(frames, h // 2, 2, w // 2, 2).any((2, 4)).flatten()
             pipe._lsp_clean_rows = fixed
             info.update(
                 step=i,
                 sigma=sigma,
+                flow_shift=flow_shift,
                 delta=float((initial - grid).abs().mean()),
                 locked_patches=int(fixed.sum()),
             )
@@ -604,7 +832,7 @@ def clean_context(pipe, request, anchor, info):
         )
 
     try:
-        with pipe.transformer.register_forward_pre_hook(
+        with transformer.register_forward_pre_hook(
             prepare, with_kwargs=True, prepend=True
         ):
             yield
@@ -641,6 +869,10 @@ def generate(
     ):
         raise ValueError("expected the native H3 stereo audio decoder")
     model = request.capability.model
+    if not is_valid_h3_frames(model.frames) or request.latent_shape[
+        2
+    ] != h3_video_latents(model.frames):
+        raise ValueError("unsupported MiniMax-H3 frame count or latent grid")
     steps = request.capability.steps
     width, height = request.inputs.size
     h, w = request.latent_shape[-2:]

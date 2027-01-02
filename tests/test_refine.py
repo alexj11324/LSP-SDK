@@ -184,3 +184,54 @@ class RefineTests(unittest.TestCase):
         runtime.adapter.pipe.vae = None
         with self.assertRaisesRegex(TypeError, "VAE"):
             hook(x, 0, 0, inputs)
+
+    def test_decoder_refine_rejects_nonzero_sigma_and_infers_variable_h3_frames(self):
+        # 1. Non-zero sigma (noisy latent) MUST fail closed before touching VAE.
+        vae = Probe(torch.float32).eval().requires_grad_(False)
+        runtime = runtime_with("qwen-image", vae)
+        inputs = Inputs(prompt="test", target_region=(0, 0, 1, 1))
+        x = torch.zeros(1, 12, 1, 2, 3)
+        hook = decoder_refine(runtime, red_loss)
+        for bad_sigma in (0.01, 0.5, 1.0):
+            with self.assertRaisesRegex(ValueError, "sigma == 0"):
+                hook(x, 0, bad_sigma, inputs)
+        self.assertEqual(vae.seen, [])
+
+        # 2. Default 124f H3 runtime dynamically infers 243f from a 72-token latent grid!
+        class _VarH3VAE(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dtype = torch.float32
+                self.scale = torch.nn.Parameter(torch.tensor(0.5), requires_grad=False)
+                self.config = SimpleNamespace(
+                    latent_channels=24,
+                    latents_mean=[0.0] * 24,
+                    latents_std=[1.0] * 24,
+                )
+                self.decoder = torch.nn.Module()
+                self.seen_t = []
+
+            def _decode_clip(self, z):
+                return z
+
+            def decode(self, z, return_dict=False):
+                self.seen_t.append(z.shape[2])
+                frames = ((z.shape[2] - 2) // 5) * 17 + 5
+                y = (z[:, :3] * self.scale).tanh()
+                out = torch.nn.functional.interpolate(
+                    y, size=(frames, 256, 384), mode="trilinear", align_corners=False
+                )
+                return (out,)
+
+        h3_vae = _VarH3VAE().eval().requires_grad_(False)
+        h3_rt = runtime_with("minimax-h3", h3_vae)
+        self.assertEqual(h3_rt.adapter.model.frames, 124)
+        h3_hook = decoder_refine(h3_rt, red_loss, iterations=1, max_delta=0.04)
+        grid_243 = torch.randn(1, 24, 72, 16, 24)
+        y = h3_hook(grid_243, 15, 0.0, inputs)
+        self.assertEqual(y.shape, grid_243.shape)
+        self.assertEqual(h3_vae.seen_t, [72])
+        self.assertFalse(torch.equal(y, grid_243))
+        # Invalid latent token length (not 5n+2 in [37, 102]) fails closed.
+        with self.assertRaisesRegex(ValueError, "layout"):
+            h3_hook(torch.zeros(1, 24, 40, 16, 24), 15, 0.0, inputs)

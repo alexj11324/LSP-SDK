@@ -10,7 +10,7 @@ import subprocess
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 
 import imageio_ffmpeg
 
@@ -38,8 +38,10 @@ _BLOCKED_EXTENSIONS = frozenset(
 _INPUT_DEMUXER_RE = re.compile(r"^Input #0,\s*([^,]+(?:,[^,]+)*),\s*from\b")
 
 
-def read_regular_bytes(path) -> bytes:
+def read_regular_bytes(path, *, max_bytes: int | None = None) -> bytes:
     """Read a regular file once without following symlinks."""
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1):
+        raise ValueError("max_bytes must be a positive integer")
     target = Path(path)
     if target.is_symlink():
         raise ValueError("expected an existing regular file")
@@ -53,7 +55,12 @@ def read_regular_bytes(path) -> bytes:
             raise ValueError("expected an existing regular file")
         with os.fdopen(fd, "rb") as stream:
             fd = -1
-            return stream.read()
+            if max_bytes is None:
+                return stream.read()
+            data = stream.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"file exceeds maximum size of {max_bytes} bytes")
+            return data
     finally:
         if fd >= 0:
             os.close(fd)
@@ -61,9 +68,24 @@ def read_regular_bytes(path) -> bytes:
 
 def write_private_exclusive(path, data: bytes) -> str:
     """Atomically write mode-0600 bytes without overwriting or following symlinks."""
-    fd = os.open(Path(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
+    dest = Path(path)
+    tmp_fd, tmp_name = mkstemp(prefix=".lsp-tmp-", dir=dest.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(tmp_fd, 0o600)
+        with os.fdopen(tmp_fd, "wb") as stream:
+            tmp_fd = -1
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(tmp_path, dest)
+    finally:
+        if tmp_fd >= 0:
+            os.close(tmp_fd)
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
     return hashlib.sha256(data).hexdigest()
 
 
@@ -428,7 +450,21 @@ def join_audio(prefix, tail, *, cut, overlap, fps=24):
     if not second.numel():
         return (first, rate) if first.numel() else (None, None)
     if first.shape[1] < stop:
-        first = torch.nn.functional.pad(first, (0, stop - first.shape[1]))
+        gap = stop - first.shape[1]
+        short_tail_limit = round(0.015 * rate)
+        if first.shape[1] > 0 and gap < short_tail_limit:
+            # Smooth cosine bridge across sub-15 ms H3 slot-rounding tails (e.g. 267 samples on F%3==2)
+            # instead of inserting a hard zero-silence click at shot joins.
+            t = torch.arange(
+                1, gap + 1, dtype=first.dtype, device=first.device
+            ) / float(gap + 1)
+            weight = 0.5 * (1.0 - torch.cos(math.pi * t))
+            end_sample = first[:, -1:]
+            next_sample = second[:, :1].to(dtype=first.dtype, device=first.device)
+            bridge = end_sample * (1.0 - weight) + next_sample * weight
+            first = torch.cat((first, bridge), dim=1)
+        else:
+            first = torch.nn.functional.pad(first, (0, gap))
     return torch.cat((first, second), dim=1), rate
 
 

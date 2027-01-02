@@ -138,21 +138,40 @@ class FlowPreviewTests(unittest.TestCase):
     def test_flow_preview_x0_noise_and_data_directions(self):
         z = torch.tensor([[[[[2.0, -1.0]]]]])
         v = torch.tensor([[[[[0.5, 4.0]]]]])
-        x0_noise = flow_preview_x0(z, v, 0.4)
+        x0_noise = flow_preview_x0(z, v, 0.4, direction="noise")
         torch.testing.assert_close(x0_noise, z - 0.4 * v)
 
         x0_data = flow_preview_x0(z, v, 0.4, direction="data")
         torch.testing.assert_close(x0_data, z + 0.4 * v)
 
+        # Infer direction fail-closed from model or scheduler.
+        torch.testing.assert_close(
+            flow_preview_x0(z, v, 0.4, model=MODELS["minimax-h3"]), x0_data
+        )
+        torch.testing.assert_close(
+            flow_preview_x0(z, v, 0.4, model="minimax-h3"), x0_data
+        )
+        torch.testing.assert_close(
+            flow_preview_x0(z, v, 0.4, scheduler="MiniMaxH3Scheduler"), x0_data
+        )
+        torch.testing.assert_close(
+            flow_preview_x0(z, v, 0.4, model=MODELS["qwen-image"]), x0_noise
+        )
+        torch.testing.assert_close(
+            flow_preview_x0(z, v, 0.4, scheduler="FlowMatchEulerDiscreteScheduler"),
+            x0_noise,
+        )
+
         sigma_tensor = torch.tensor([[[[[0.25, 0.75]]]]])
         torch.testing.assert_close(
-            flow_preview_x0(z, v, sigma_tensor), z - sigma_tensor * v
+            flow_preview_x0(z, v, sigma_tensor, direction="noise"),
+            z - sigma_tensor * v,
         )
 
         # Verify bf16 computes cleanly and preserves dtype.
         z_bf16 = z.bfloat16()
         v_bf16 = v.bfloat16()
-        out = flow_preview_x0(z_bf16, v_bf16, 0.5)
+        out = flow_preview_x0(z_bf16, v_bf16, 0.5, direction="noise")
         self.assertEqual(out.dtype, torch.bfloat16)
 
         preview = make_x0_preview(
@@ -162,21 +181,47 @@ class FlowPreviewTests(unittest.TestCase):
         )
         self.assertAlmostEqual(preview(z, 3, 0.4), float((z - 0.4 * (z * 0.5)).mean()))
 
+        h3_preview = make_x0_preview(
+            lambda cand, step, sigma: cand * 0.5,
+            model=MODELS["minimax-h3"],
+        )
+        torch.testing.assert_close(h3_preview(z, 3, 0.4), z + 0.4 * (z * 0.5))
+
     def test_flow_preview_rejects_invalid_inputs(self):
         z = torch.ones(1, 2, 1, 2, 2)
         v = torch.ones(1, 2, 1, 2, 2)
+        # Fail closed when neither direction nor model/scheduler is supplied.
+        with self.assertRaisesRegex(ValueError, "direction is required"):
+            flow_preview_x0(z, v, 0.5)
+        with self.assertRaisesRegex(ValueError, "direction is required"):
+            make_x0_preview(lambda cand, step, sigma: cand)
+        # Fail closed on conflicting direction vs model/scheduler or unknown model/scheduler.
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            flow_preview_x0(z, v, 0.5, direction="noise", model=MODELS["minimax-h3"])
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            flow_preview_x0(
+                z,
+                v,
+                0.5,
+                model=MODELS["minimax-h3"],
+                scheduler="FlowMatchEulerDiscreteScheduler",
+            )
+        with self.assertRaisesRegex(ValueError, "cannot infer"):
+            flow_preview_x0(z, v, 0.5, model=MODELS["wan"])
+        with self.assertRaisesRegex(ValueError, "cannot infer"):
+            flow_preview_x0(z, v, 0.5, scheduler="UniPCMultistepScheduler")
         with self.assertRaises(ValueError):
-            flow_preview_x0(z, v[:, :1], 0.5)
+            flow_preview_x0(z, v[:, :1], 0.5, direction="noise")
         with self.assertRaises(ValueError):
-            flow_preview_x0(z, v, 1.5)
+            flow_preview_x0(z, v, 1.5, direction="noise")
         with self.assertRaises(ValueError):
-            flow_preview_x0(z, v, -0.1)
+            flow_preview_x0(z, v, -0.1, direction="noise")
         with self.assertRaises(ValueError):
-            flow_preview_x0(z, v, True)
+            flow_preview_x0(z, v, True, direction="noise")
         with self.assertRaises(ValueError):
             flow_preview_x0(z, v, 0.5, direction="other")
         with self.assertRaises(ValueError):
-            flow_preview_x0(z, v, torch.tensor([0.2, 0.3, 0.4]))
+            flow_preview_x0(z, v, torch.tensor([0.2, 0.3, 0.4]), direction="noise")
 
 
 @unittest.skipUnless(HAS_TORCH, "requires torch")

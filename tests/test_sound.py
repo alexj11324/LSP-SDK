@@ -13,7 +13,16 @@ from unittest.mock import patch
 
 import torch
 
-from lsp.contracts import MODELS, Capability, Inputs, Request
+from lsp.audio import read_audio
+from lsp.contracts import (
+    MODELS,
+    Capability,
+    Inputs,
+    Request,
+    h3_audio_latents,
+    h3_audio_samples,
+    h3_model,
+)
 from lsp.scene import Sample, _clean_anchor
 from lsp.sound import (
     H3_AUDIO_CHANNELS,
@@ -314,6 +323,145 @@ class DirectLatentAudioEditTests(unittest.TestCase):
         self.assertEqual(expanded.shape, (2, 32, 5))
         for i in range(5):
             self.assertTrue(torch.equal(expanded[:, :, i], win[:, :, 0]))
+
+        # Verify align_corners=False on both upsampling and downsampling.
+        down = retime_audio(win, target_slots=10)
+        expected_down = torch.nn.functional.interpolate(
+            win, size=10, mode="linear", align_corners=False
+        )
+        torch.testing.assert_close(down, expected_down)
+        expected_up = torch.nn.functional.interpolate(
+            win, size=40, mode="linear", align_corners=False
+        )
+        torch.testing.assert_close(stretched, expected_up)
+
+    def test_tile_room_tone_defaults_to_sample_frames_on_long_h3_clips(self):
+        for frames in (141, 243, 345):
+            slots = h3_audio_latents(frames)
+            sample = AudioSample(
+                torch.randn(2, 32, slots), model=h3_model(frames=frames)
+            )
+            bed = tile_room_tone(sample, start=4, stop=16)
+            self.assertEqual(bed.frames, slots)
+            self.assertEqual(bed.model.frames, frames)
+
+    def test_all_14_h3_durations_roundtrip_encode_guide_and_refine(self):
+        import subprocess
+
+        import imageio_ffmpeg
+
+        vae = MockAudioVAE(seed=41)
+        valid_frames = [17 * n + 5 for n in range(7, 21)]
+        self.assertEqual(len(valid_frames), 14)
+
+        for frames in valid_frames:
+            model = h3_model(frames=frames)
+            expected_slots = h3_audio_latents(frames)
+            expected_samples = h3_audio_samples(frames)
+            # Exact 24 fps video-duration sample count returned by read_audio().
+            n_read = round(frames * H3_AUDIO_SAMPLE_RATE / 24)
+            t = torch.arange(n_read, dtype=torch.float32) / H3_AUDIO_SAMPLE_RATE
+            wav = torch.stack(
+                [
+                    0.35 * torch.sin(2.0 * math.pi * 220.0 * t),
+                    0.30 * torch.cos(2.0 * math.pi * 330.0 * t),
+                ],
+                dim=0,
+            )
+            with self.subTest(frames=frames):
+                sample = encode_audio(vae, wav, model=model)
+                self.assertEqual(sample.frames, expected_slots)
+                self.assertEqual(sample.num_samples, expected_samples)
+
+                # Guide hook must accept exact native H3 latent shape for this duration.
+                rel = audio_release(
+                    [(0, min(10, expected_slots))], total=expected_slots
+                )
+                hook = sample.guide(rel, seed=7)
+                live = torch.zeros((2, 32, expected_slots), dtype=torch.float32)
+                out = hook(live, 0, 0.0, None)
+                self.assertEqual(tuple(out.shape), (2, 32, expected_slots))
+
+                # refine_audio accepts the exact read_audio waveform length (delta <= 800 samples).
+                perturbed = AudioSample(sample.grid + 0.08, model=model)
+                refined, report = refine_audio(
+                    vae,
+                    perturbed,
+                    wav,
+                    iterations=2,
+                    lr=0.05,
+                    max_delta=0.2,
+                    fft_sizes=(128, 256),
+                )
+                self.assertEqual(refined.frames, expected_slots)
+                self.assertLessEqual(report["after_loss"], report["before_loss"])
+
+        # Genuinely mismatched durations (> 800 samples off) and align_to_slots=False still fail closed.
+        sample_124 = AudioSample(torch.zeros(2, 32, 207), model=h3_model(frames=124))
+        with self.assertRaisesRegex(ValueError, "target_waveform"):
+            refine_audio(
+                vae,
+                sample_124,
+                torch.zeros(2, 165600 + 801, dtype=torch.float32),
+                iterations=1,
+            )
+        with self.assertRaisesRegex(ValueError, "target_waveform"):
+            refine_audio(
+                vae,
+                sample_124,
+                torch.zeros(2, 165333, dtype=torch.float32),
+                iterations=1,
+                align_to_slots=False,
+            )
+
+        # Real FFmpeg read_audio -> encode_audio -> refine_audio roundtrip for all F % 3 residues.
+        with tempfile.TemporaryDirectory() as tmp:
+            for frames in (124, 141, 158):
+                clip = Path(tmp) / f"clip_{frames}.mp4"
+                dur = frames / 24
+                subprocess.run(
+                    [
+                        imageio_ffmpeg.get_ffmpeg_exe(),
+                        "-nostdin",
+                        "-loglevel",
+                        "error",
+                        "-xerror",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=black:s=384x256:r=24:d={dur:.6f}",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"sine=frequency=440:sample_rate=32000:duration={dur + 0.1:.6f}",
+                        "-frames:v",
+                        str(frames),
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "ultrafast",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "128k",
+                        "-shortest",
+                        str(clip),
+                    ],
+                    check=True,
+                )
+                pcm, sr = read_audio(clip, frames=frames, fps=24)
+                self.assertEqual(sr, 32000)
+                model = h3_model(frames=frames)
+                enc = encode_audio(vae, pcm, model=model)
+                self.assertEqual(enc.frames, h3_audio_latents(frames))
+                _, rep = refine_audio(
+                    vae,
+                    AudioSample(enc.grid + 0.05, model=model),
+                    pcm,
+                    iterations=2,
+                    fft_sizes=(128, 256),
+                )
+                self.assertLessEqual(rep["after_loss"], rep["before_loss"])
 
     def test_tile_room_tone_ping_pong_seamless_boundaries(self):
         bed = tile_room_tone(self.base, start=10, stop=25, total=H3_AUDIO_LATENT_FRAMES)

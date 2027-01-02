@@ -1,15 +1,20 @@
 """MiniMax-H3 INT8 weight-only loading, hybrid VRAM residency, and frozen-parameter verification."""
 
+import logging
 import math
 import os
+from threading import RLock
 
 import torch
+
+_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_VRAM_HEADROOM_GIB = 12.0
 DEFAULT_VAE_BACKWARD_EXTRA_GIB = 8.0
 VRAM_HEADROOM_ENV = "LSP_H3_VRAM_HEADROOM_GIB"
 _GIB = 1024**3
 _CPU = torch.device("cpu")
+_VALID_PHASES = frozenset({"text_encoder", "dit", "video_vae", "audio_vae"})
 
 
 def hash_parameter(digest, parameter):
@@ -223,6 +228,36 @@ def _vae_device(vae: torch.nn.Module) -> torch.device | None:
     return _module_device(vae)
 
 
+def ensure_vae_onloaded(vae, *, backward: bool = False):
+    """Ensure a coordinated Video- or Audio-VAE is onloaded before reading its device."""
+    ensure = getattr(vae, "_lsp_ensure_onloaded", None)
+    if callable(ensure):
+        if backward:
+            try:
+                ensure(backward=True)
+            except TypeError:
+                ensure()
+        else:
+            ensure()
+
+
+def _tensor_on_device(tensor, target: torch.device) -> bool:
+    if hasattr(tensor, "__tensor_flatten__"):
+        names, _ = tensor.__tensor_flatten__()
+        return all(_tensor_on_device(getattr(tensor, n), target) for n in names)
+    return _same_device(tensor.device, target)
+
+
+def _block_all_on_device(block: torch.nn.Module, target: torch.device) -> bool:
+    for param in block.parameters():
+        if not _tensor_on_device(param, target):
+            return False
+    for buf in block.buffers():
+        if not _tensor_on_device(buf, target):
+            return False
+    return True
+
+
 def _apply_wrapper_tensor(tensor, fn):
     names, context = tensor.__tensor_flatten__()
     inner = {}
@@ -327,40 +362,67 @@ class _ResidentBlockStager:
     def backward_only_blocks(self):
         return self.blocks[: self.forward_offset]
 
+    def _restore_block_to_offload(self, block) -> None:
+        for param in block.parameters():
+            if _tensor_on_device(param, self.offload_device):
+                continue
+            src = self._cpu_params[param]
+            if hasattr(param, "__tensor_flatten__"):
+                # Rebuild outer wrapper so swap_tensors drops GPU inner tensors
+                # instead of moving them into self._cpu_params.
+                fresh = _apply_wrapper_tensor(src, lambda t: t)
+                _swap_param(param, fresh)
+            else:
+                _swap_param(param, src.detach())
+        for buf in block.buffers():
+            if _tensor_on_device(buf, self.offload_device):
+                continue
+            src = self._cpu_buffers[buf]
+            if hasattr(buf, "__tensor_flatten__"):
+                fresh = _apply_wrapper_tensor(src, lambda t: t)
+                torch.utils.swap_tensors(buf, fresh)
+            else:
+                torch.utils.swap_tensors(buf, src.detach())
+
     def _onload_blocks(self, targets) -> bool:
         moved_any = False
         with torch.no_grad():
             for block in targets:
-                dev = _module_device(block)
-                if dev is None or _same_device(dev, self.onload_device):
+                if _block_all_on_device(block, self.onload_device):
                     continue
                 moved_any = True
-                for param in block.parameters():
-                    src = self._cpu_params[param]
-                    if hasattr(param, "__tensor_flatten__"):
-                        moved = _apply_wrapper_tensor(
-                            src, lambda t: t.to(self.onload_device)
-                        )
-                        _swap_param(param, moved)
-                    else:
-                        param.data = src.to(self.onload_device)
-                for buf in block.buffers():
-                    src = self._cpu_buffers[buf]
-                    if hasattr(buf, "__tensor_flatten__"):
-                        moved = _apply_wrapper_tensor(
-                            src, lambda t: t.to(self.onload_device)
-                        )
-                        torch.utils.swap_tensors(buf, moved)
-                    else:
-                        buf.data = src.to(self.onload_device)
+                try:
+                    for param in block.parameters():
+                        if _tensor_on_device(param, self.onload_device):
+                            continue
+                        src = self._cpu_params[param]
+                        if hasattr(param, "__tensor_flatten__"):
+                            moved = _apply_wrapper_tensor(
+                                src, lambda t: t.to(self.onload_device)
+                            )
+                            _swap_param(param, moved)
+                        else:
+                            _swap_param(param, src.to(self.onload_device))
+                    for buf in block.buffers():
+                        if _tensor_on_device(buf, self.onload_device):
+                            continue
+                        src = self._cpu_buffers[buf]
+                        if hasattr(buf, "__tensor_flatten__"):
+                            moved = _apply_wrapper_tensor(
+                                src, lambda t: t.to(self.onload_device)
+                            )
+                            torch.utils.swap_tensors(buf, moved)
+                        else:
+                            torch.utils.swap_tensors(buf, src.to(self.onload_device))
+                except BaseException:
+                    self._restore_block_to_offload(block)
+                    raise
         return moved_any
 
     def is_on_device(self) -> bool:
-        for block in self.blocks:
-            dev = _module_device(block)
-            if dev is not None and not _same_device(dev, self.onload_device):
-                return False
-        return True
+        return all(
+            _block_all_on_device(block, self.onload_device) for block in self.blocks
+        )
 
     def onload(self) -> bool:
         if not self.blocks:
@@ -374,26 +436,10 @@ class _ResidentBlockStager:
         moved_any = False
         with torch.no_grad():
             for block in targets:
-                dev = _module_device(block)
-                if dev is None or _same_device(dev, self.offload_device):
+                if _block_all_on_device(block, self.offload_device):
                     continue
                 moved_any = True
-                for param in block.parameters():
-                    src = self._cpu_params[param]
-                    if hasattr(param, "__tensor_flatten__"):
-                        # Rebuild outer wrapper so swap_tensors drops GPU inner tensors
-                        # instead of moving them into self._cpu_params.
-                        fresh = _apply_wrapper_tensor(src, lambda t: t)
-                        _swap_param(param, fresh)
-                    else:
-                        param.data = src
-                for buf in block.buffers():
-                    src = self._cpu_buffers[buf]
-                    if hasattr(buf, "__tensor_flatten__"):
-                        fresh = _apply_wrapper_tensor(src, lambda t: t)
-                        torch.utils.swap_tensors(buf, fresh)
-                    else:
-                        buf.data = src
+                self._restore_block_to_offload(block)
         return moved_any
 
 
@@ -447,17 +493,16 @@ def _apply_transformer_offload(
     ):
         backward_extra = round(DEFAULT_VAE_BACKWARD_EXTRA_GIB * _GIB)
         forward_coexist_budget = max(0, plan["budget_bytes"] - vae_bytes)
-        backward_coexist_budget = max(
-            0, plan["budget_bytes"] - vae_bytes - backward_extra
-        )
         if plan["resident_bytes"] + vae_bytes > plan["budget_bytes"]:
             forward_safe_prefix = _prefix_fitting_budget(
                 non_block_bytes, block_sizes[:resident_blocks], forward_coexist_budget
             )
         if plan["resident_bytes"] + vae_bytes + backward_extra > plan["budget_bytes"]:
-            backward_safe_prefix = _prefix_fitting_budget(
-                non_block_bytes, block_sizes[:resident_blocks], backward_coexist_budget
-            )
+            # During FP32 Video-VAE or HiFi-GAN Audio-VAE autograd backward the
+            # transformer is idle; yielding all resident blocks via the zero-copy CPU
+            # reference stager takes <1 ms and gives full VRAM headroom on tight GPUs
+            # while keeping all resident blocks on GPU during DiT.
+            backward_safe_prefix = 0
         backward_safe_prefix = min(backward_safe_prefix, forward_safe_prefix)
         if backward_safe_prefix < resident_blocks:
             stager = _ResidentBlockStager(
@@ -546,6 +591,9 @@ def _apply_transformer_offload(
         registry.register_hook(hook, _GROUP_OFFLOADING)
         offloaded_hooks.append(hook)
 
+    for old_handle in getattr(transformer, "_lsp_offload_handles", ()):
+        old_handle.remove()
+    prefetch_handles = []
     if stream is not None and offloaded_hooks:
         for i in range(len(offloaded_hooks) - 1):
             offloaded_hooks[i].next_group = offloaded_hooks[i + 1].group
@@ -556,14 +604,125 @@ def _apply_transformer_offload(
         def _prefetch_first_offloaded(_module, _args):
             first_group.onload_()
 
-        block_list[resident_blocks - 1].register_forward_pre_hook(
-            _prefetch_first_offloaded
+        prefetch_handles.append(
+            block_list[resident_blocks - 1].register_forward_pre_hook(
+                _prefetch_first_offloaded
+            )
         )
+    transformer._lsp_offload_handles = tuple(prefetch_handles)
 
     if hasattr(transformer, "_diffusers_hook"):
         transformer._diffusers_hook.invalidate_child_registries_cache()
 
     return stager
+
+
+def _detach_phase_coordinator(pipe) -> None:
+    if pipe is None:
+        return
+    for handle in getattr(pipe, "_lsp_offload_handles", ()):
+        handle.remove()
+    if hasattr(pipe, "_lsp_offload_handles"):
+        delattr(pipe, "_lsp_offload_handles")
+    if hasattr(pipe, "_lsp_enter_phase"):
+        delattr(pipe, "_lsp_enter_phase")
+    for attr in ("vae", "audio_vae"):
+        mod = getattr(pipe, attr, None)
+        if mod is not None and hasattr(mod, "_lsp_ensure_onloaded"):
+            delattr(mod, "_lsp_ensure_onloaded")
+
+
+def offload_stranded_h3(pipe) -> None:
+    """Return stranded stager blocks, group-offload hooks, and VAEs to CPU and empty CUDA cache."""
+    if pipe is None:
+        return
+    seen_groups = set()
+    candidates = []
+    components = getattr(pipe, "components", None)
+    if isinstance(components, dict):
+        candidates.extend(components.values())
+    for attr in ("transformer", "transformer_ref", "text_encoder"):
+        mod = getattr(pipe, attr, None)
+        if mod is not None:
+            candidates.append(mod)
+    seen_mods = set()
+    for root in candidates:
+        if not isinstance(root, torch.nn.Module) or id(root) in seen_mods:
+            continue
+        seen_mods.add(id(root))
+        for mod in root.modules():
+            registry = getattr(mod, "_diffusers_hook", None)
+            hooks = getattr(registry, "hooks", None)
+            if not isinstance(hooks, dict):
+                continue
+            for hook in hooks.values():
+                group = getattr(hook, "group", None)
+                if group is None or id(group) in seen_groups:
+                    continue
+                seen_groups.add(id(group))
+                stream = getattr(group, "stream", None)
+                if stream is not None and hasattr(stream, "synchronize"):
+                    stream.synchronize()
+                if callable(getattr(group, "offload_", None)):
+                    group.offload_()
+
+    enter_phase = getattr(pipe, "_lsp_enter_phase", None)
+    if callable(enter_phase):
+        enter_phase("text_encoder")
+    else:
+        stager = getattr(pipe, "_lsp_stager", None)
+        if stager is not None and callable(getattr(stager, "offload", None)):
+            stager.offload(backward=True)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def detach_h3_offload(pipe) -> None:
+    """Remove all LSP offload hooks, Diffusers offload hooks, and stager reference cycles."""
+    if pipe is None:
+        return
+    try:
+        offload_stranded_h3(pipe)
+    except Exception:
+        _LOGGER.debug(
+            "failed to offload stranded H3 components during detach", exc_info=True
+        )
+    _detach_phase_coordinator(pipe)
+
+    stager = getattr(pipe, "_lsp_stager", None)
+    if stager is not None:
+        if hasattr(stager, "_cpu_params"):
+            stager._cpu_params.clear()
+        if hasattr(stager, "_cpu_buffers"):
+            stager._cpu_buffers.clear()
+        if hasattr(stager, "blocks"):
+            stager.blocks.clear()
+        delattr(pipe, "_lsp_stager")
+
+    for attr in ("transformer", "transformer_ref", "text_encoder"):
+        mod = getattr(pipe, attr, None)
+        if mod is None:
+            continue
+        for handle in getattr(mod, "_lsp_offload_handles", ()):
+            handle.remove()
+        if hasattr(mod, "_lsp_offload_handles"):
+            delattr(mod, "_lsp_offload_handles")
+        if isinstance(mod, torch.nn.Module):
+            try:
+                from diffusers.hooks.group_offloading import _GROUP_OFFLOADING
+            except ImportError:
+                _GROUP_OFFLOADING = None
+            if _GROUP_OFFLOADING is not None:
+                for sub in mod.modules():
+                    registry = getattr(sub, "_diffusers_hook", None)
+                    if registry is not None and hasattr(registry, "remove_hook"):
+                        registry.remove_hook(_GROUP_OFFLOADING, recurse=False)
+
+    manager = getattr(pipe, "_components_manager", None)
+    if manager is not None and callable(
+        getattr(manager, "disable_auto_cpu_offload", None)
+    ):
+        manager.disable_auto_cpu_offload()
 
 
 def _park_vae_during_dit(
@@ -574,9 +733,23 @@ def _park_vae_during_dit(
     offload_device="cpu",
     stager=None,
 ):
-    """Park pipe.vae on CPU during DiT forward and reload automatically on VAE encode/decode."""
+    """Install a unified, lock-guarded 4-phase GPU coordinator on pipe.
+
+    Phases (``pipe._lsp_enter_phase(phase, *, backward=False)``):
+    - ``"text_encoder"``: park ``vae`` + ``audio_vae``, yield all staged blocks, ``empty_cache()``
+    - ``"dit"``: park ``vae`` + ``audio_vae``, ``empty_cache()``, onload staged resident blocks
+    - ``"video_vae"``: park ``audio_vae``, yield all staged blocks, ``empty_cache()``, onload ``vae``
+    - ``"audio_vae"``: park ``vae``, yield all staged blocks, ``empty_cache()``, onload ``audio_vae``
+    """
+    _detach_phase_coordinator(pipe)
+
     vae = getattr(pipe, "vae", None)
-    if not isinstance(vae, torch.nn.Module):
+    audio_vae = getattr(pipe, "audio_vae", None)
+    text_encoder = getattr(pipe, "text_encoder", None)
+    has_vae = isinstance(vae, torch.nn.Module)
+    has_audio_vae = isinstance(audio_vae, torch.nn.Module)
+    has_text_encoder = isinstance(text_encoder, torch.nn.Module)
+    if not (has_vae or has_audio_vae or has_text_encoder or stager is not None):
         return ()
 
     onload = _normalize_device(device)
@@ -584,47 +757,98 @@ def _park_vae_during_dit(
     if _same_device(onload, offload):
         return ()
 
-    def ensure_onloaded(backward: bool = False):
-        if stager is not None and stager.offload(backward=backward):
-            _empty_cuda_cache(onload)
-        current = _vae_device(vae)
+    phase_lock = RLock()
+
+    def _park_module(mod) -> bool:
+        if not isinstance(mod, torch.nn.Module):
+            return False
+        current = _vae_device(mod)
+        if current is not None and not _same_device(current, offload):
+            mod.to(offload)
+            return True
+        return False
+
+    def _onload_module(mod) -> bool:
+        if not isinstance(mod, torch.nn.Module):
+            return False
+        current = _vae_device(mod)
         if current is None or not _same_device(current, onload):
-            vae.to(onload)
-        return vae
+            mod.to(onload)
+            return True
+        return False
 
-    vae._lsp_ensure_onloaded = ensure_onloaded
-
-    audio_vae = getattr(pipe, "audio_vae", None)
-    if isinstance(audio_vae, torch.nn.Module):
-
-        def ensure_audio_onloaded(backward: bool = False):
-            freed = False
-            if backward:
-                current_vid = _vae_device(vae)
-                if current_vid is not None and not _same_device(current_vid, offload):
-                    vae.to(offload)
+    def enter_phase(phase: str, *, backward: bool = False):
+        if phase not in _VALID_PHASES:
+            raise ValueError(f"unsupported GPU phase {phase!r}")
+        with phase_lock:
+            if phase == "dit":
+                freed = False
+                if _park_module(vae):
                     freed = True
-            if stager is not None and stager.offload(backward=backward):
+                if _park_module(audio_vae):
+                    freed = True
+                if freed:
+                    _empty_cuda_cache(onload)
+                if stager is not None:
+                    stager.onload()
+                return transformer
+            if phase == "video_vae":
+                freed = False
+                if _park_module(audio_vae):
+                    freed = True
+                if stager is not None and stager.offload(backward=True):
+                    freed = True
+                if freed:
+                    _empty_cuda_cache(onload)
+                _onload_module(vae)
+                return vae
+            if phase == "audio_vae":
+                freed = False
+                if _park_module(vae):
+                    freed = True
+                if stager is not None and stager.offload(backward=True):
+                    freed = True
+                if freed:
+                    _empty_cuda_cache(onload)
+                _onload_module(audio_vae)
+                return audio_vae
+            # phase == "text_encoder"
+            freed = False
+            if _park_module(vae):
+                freed = True
+            if _park_module(audio_vae):
+                freed = True
+            if stager is not None and stager.offload(backward=True):
                 freed = True
             if freed:
                 _empty_cuda_cache(onload)
-            current_aud = _vae_device(audio_vae)
-            if current_aud is None or not _same_device(current_aud, onload):
-                audio_vae.to(onload)
-            return audio_vae
+            return text_encoder
+
+    pipe._lsp_enter_phase = enter_phase
+    pipe._lsp_stager = stager
+
+    if has_vae:
+
+        def ensure_onloaded(backward: bool = False):
+            return enter_phase("video_vae", backward=backward)
+
+        vae._lsp_ensure_onloaded = ensure_onloaded
+
+    if has_audio_vae:
+
+        def ensure_audio_onloaded(backward: bool = False):
+            return enter_phase("audio_vae", backward=backward)
 
         audio_vae._lsp_ensure_onloaded = ensure_audio_onloaded
 
-    def _park_vae(_module, _args):
-        current = _vae_device(vae)
-        if current is not None and not _same_device(current, offload):
-            vae.to(offload)
-            _empty_cuda_cache(onload)
-        if stager is not None:
-            stager.onload()
+    def _enter_dit(_module, _args):
+        enter_phase("dit")
+
+    def _enter_text_encoder(_module, _args):
+        enter_phase("text_encoder")
 
     def _onload_vae(module, args):
-        ensure_onloaded()
+        enter_phase("video_vae", backward=torch.is_grad_enabled())
         actual = _module_device(module)
         if (
             actual is not None
@@ -635,23 +859,58 @@ def _park_vae_during_dit(
             return (args[0].to(actual), *args[1:])
         return None
 
-    handles = [transformer.register_forward_pre_hook(_park_vae, prepend=True)]
+    def _onload_audio_vae(module, args):
+        enter_phase("audio_vae", backward=torch.is_grad_enabled())
+        actual = _module_device(module)
+        if (
+            actual is not None
+            and args
+            and isinstance(args[0], torch.Tensor)
+            and not _same_device(args[0].device, actual)
+        ):
+            return (args[0].to(actual), *args[1:])
+        return None
+
+    handles = []
+    if isinstance(transformer, torch.nn.Module):
+        handles.append(transformer.register_forward_pre_hook(_enter_dit, prepend=True))
+    if has_text_encoder:
+        handles.append(
+            text_encoder.register_forward_pre_hook(_enter_text_encoder, prepend=True)
+        )
 
     # Hook VAE entry submodules (not bound instance methods) so shallow copy(vae)
     # in refine._checkpoint_h3 still binds local._decode_clip and triggers onload.
-    hooked = set()
-    targets = [vae]
-    for attr in ("encoder", "quant_conv", "post_quant_conv", "decoder"):
-        sub = getattr(vae, attr, None)
-        if isinstance(sub, torch.nn.Module):
-            targets.append(sub)
-    for target in targets:
-        if id(target) in hooked:
-            continue
-        hooked.add(id(target))
-        handles.append(target.register_forward_pre_hook(_onload_vae, prepend=True))
+    if has_vae:
+        hooked = set()
+        targets = [vae]
+        for attr in ("encoder", "quant_conv", "post_quant_conv", "decoder"):
+            sub = getattr(vae, attr, None)
+            if isinstance(sub, torch.nn.Module):
+                targets.append(sub)
+        for target in targets:
+            if id(target) in hooked:
+                continue
+            hooked.add(id(target))
+            handles.append(target.register_forward_pre_hook(_onload_vae, prepend=True))
 
-    return tuple(handles)
+    if has_audio_vae:
+        hooked_audio = set()
+        audio_targets = [audio_vae]
+        for attr in ("encoder", "dec_in_proj", "decoder"):
+            sub = getattr(audio_vae, attr, None)
+            if isinstance(sub, torch.nn.Module):
+                audio_targets.append(sub)
+        for target in audio_targets:
+            if id(target) in hooked_audio:
+                continue
+            hooked_audio.add(id(target))
+            handles.append(
+                target.register_forward_pre_hook(_onload_audio_vae, prepend=True)
+            )
+
+    pipe._lsp_offload_handles = tuple(handles)
+    return pipe._lsp_offload_handles
 
 
 def load_h3_int8(
@@ -726,7 +985,7 @@ def load_h3_int8(
             ),
             **options,
         )
-    return attach_h3_int8(
+    pipe = attach_h3_int8(
         pipe,
         name,
         transformer,
@@ -734,6 +993,12 @@ def load_h3_int8(
         device=device,
         reserve_gib=reserve_gib,
     )
+    from .contracts import MODELS
+
+    base = MODELS["minimax-h3"]
+    pipe._lsp_weights_source = {"repo": base.id, "revision": base.revision}
+    pipe._lsp_int8_offload = True
+    return pipe
 
 
 def attach_h3_int8(
@@ -799,4 +1064,5 @@ def attach_h3_int8(
 
     transformer._lsp_offload_plan = dict(plan)
     pipe._lsp_offload_plan = dict(plan)
+    pipe._lsp_int8_offload = True
     return pipe

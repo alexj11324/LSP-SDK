@@ -1,7 +1,9 @@
 """A shared screen, clock and set of tracks for trusted H3 edit programs."""
 
+import gc
 import hashlib
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from os import PathLike
@@ -28,6 +30,7 @@ from .contracts import (
     is_valid_h3_frames,
 )
 from .object_motion import within_window
+from .offload import ensure_vae_onloaded
 from .optics import CameraPath
 from .repair import repair_release
 from .runtime import Result, Runtime, _sdk_digest, weights
@@ -340,6 +343,7 @@ def _render(
             )
         if runtime is not None and getattr(runtime.adapter, "audio", True) is False:
             raise ValueError("generated audio requires a runtime with audio enabled")
+    owns_runtime = False
     if req is not None:
         if runtime is None:
             rt_options = {}
@@ -348,10 +352,20 @@ def _render(
             if model.frames != MODELS["minimax-h3"].frames:
                 rt_options["frames"] = model.frames
             runtime = Runtime.local(model.id, model.revision, **rt_options)
-        runtime.plan(req, source=True, capture=True)
+            owns_runtime = True
+        try:
+            runtime.plan(req, source=True, capture=True)
+        except BaseException:
+            if owns_runtime:
+                runtime.close()
+            raise
     if type(seed) is not int or not 0 <= seed < 2**63 or type(max_steps) is not int:
+        if owns_runtime:
+            runtime.close()
         raise ValueError("expected an integer seed and step budget")
     if req is None and max_steps:
+        if owns_runtime:
+            runtime.close()
         raise ValueError("denoising requires a redraw instruction")
     if (
         req is None
@@ -364,66 +378,104 @@ def _render(
         raise ValueError("image conditioning requires a compatible denoising pass")
     implementation = _sdk_digest()
     begin = time.monotonic()
-    supplied = vae
-    if vae is None:
-        vae, reused = shot._acquire_vae(runtime)
-        if reused:
+    try:
+        lock_ctx = runtime._lock if runtime is not None else nullcontext()
+        with lock_ctx:
+            if runtime is not None and runtime._tainted:
+                raise RuntimeError("model parameters changed")
             supplied = vae
-    components = SimpleNamespace(components={"vae": vae})
-    before = weights(components)
-    prepared = prepare(vae)
-    metadata = prepared.metadata
-    refine = prepared.feedback is not None or prepared.repair is not None
-    if weights(components) != before:
-        raise RuntimeError("encoder weights changed")
-    if req is not None:
-        # Free the standalone encoder before loading the denoiser.
-        del vae, components
-        if prepared.regions is None:
-            result = shot._guided(runtime, req, prepared.sample, prepared.release)
-        else:
-            with runtime._lock:
-                if runtime._tainted:
-                    raise RuntimeError("model parameters changed")
-                with prepared.regions.attention(runtime.adapter.load()):
-                    result = shot._guided(
-                        runtime, req, prepared.sample, prepared.release
+            reused = False
+            components = None
+            try:
+                if vae is None:
+                    vae, reused = shot._acquire_vae(runtime)
+                    if reused:
+                        supplied = vae
+                else:
+                    ensure_vae_onloaded(vae)
+                vae_weights_source = getattr(vae, "_lsp_weights_source", None)
+                components = SimpleNamespace(components={"vae": vae})
+                before = weights(components)
+                prepared = prepare(vae)
+                metadata = prepared.metadata
+                refine = prepared.feedback is not None or prepared.repair is not None
+                if weights(components) != before:
+                    raise RuntimeError("encoder weights changed")
+                if req is not None:
+                    # Free the standalone encoder before loading the denoiser.
+                    standalone = not reused and supplied is None
+                    vae = None
+                    components = None
+                    if standalone:
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    if prepared.regions is None:
+                        result = shot._guided(
+                            runtime, req, prepared.sample, prepared.release
+                        )
+                    else:
+                        if runtime._tainted:
+                            raise RuntimeError("model parameters changed")
+                        with prepared.regions.attention(runtime.adapter.load()):
+                            result = shot._guided(
+                                runtime, req, prepared.sample, prepared.release
+                            )
+                        metadata["appearance"] = prepared.regions.report()
+                    # The inner re-noising request alone cannot reproduce this scene.
+                    for key in ("request", "capability_digest", "execution_plan"):
+                        if key in result.metrics:
+                            result.metrics["sampler_" + key] = result.metrics.pop(key)
+                    if refine:
+                        if supplied is not None:
+                            vae = supplied
+                            reused = True
+                        else:
+                            vae, reused = shot._acquire_vae(runtime)
+                        ensure_vae_onloaded(vae, backward=True)
+                        components = SimpleNamespace(components={"vae": vae})
+                        if weights(components) != before:
+                            raise RuntimeError(
+                                "feedback requires the original frozen VAE"
+                            )
+                else:
+                    result = Result([], {}, model.revision, prepared.sample)
+                if prepared.feedback is not None:
+                    from .refine import refine_region
+
+                    frames, feedback, editable = prepared.feedback
+                    result.sample, metadata["feedback"] = refine_region(
+                        vae,
+                        result.sample,
+                        frames,
+                        feedback,
+                        editable=editable,
                     )
-            metadata["appearance"] = prepared.regions.report()
-        # The inner re-noising request alone cannot reproduce this scene.
-        for key in ("request", "capability_digest", "execution_plan"):
-            if key in result.metrics:
-                result.metrics["sampler_" + key] = result.metrics.pop(key)
-        if refine:
-            # Never move shared sampler components outside the runtime lock.
-            vae = supplied if supplied is not None else shot.load_vae()
-            components = SimpleNamespace(components={"vae": vae})
-            if weights(components) != before:
-                raise RuntimeError("feedback requires the original frozen VAE")
-    else:
-        result = Result([], {}, model.revision, prepared.sample)
-    if prepared.feedback is not None:
-        from .refine import refine_region
+                if prepared.repair is not None:
+                    from .repair import auto_repair
 
-        frames, feedback, editable = prepared.feedback
-        result.sample, metadata["feedback"] = refine_region(
-            vae,
-            result.sample,
-            frames,
-            feedback,
-            editable=editable,
-        )
-    if prepared.repair is not None:
-        from .repair import auto_repair
-
-        frames, protected = prepared.repair
-        result.sample, metadata["auto_repair"] = auto_repair(
-            vae, result.sample, frames, protect=protected
-        )
-    if req is None or refine:
-        result._decoded(decode(vae, result.sample))
-        if weights(components) != before:
-            raise RuntimeError("decoder weights changed")
+                    frames, protected = prepared.repair
+                    result.sample, metadata["auto_repair"] = auto_repair(
+                        vae, result.sample, frames, protect=protected
+                    )
+                if req is None or refine:
+                    result._decoded(decode(vae, result.sample))
+                    if weights(components) != before:
+                        raise RuntimeError("decoder weights changed")
+            finally:
+                if vae is not None and not reused and supplied is None:
+                    vae = None
+                    components = None
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+            pipe = getattr(getattr(runtime, "adapter", None), "pipe", None)
+            stamped_source = getattr(pipe, "_lsp_weights_source", None)
+            if stamped_source is None:
+                stamped_source = vae_weights_source
+    finally:
+        if owns_runtime:
+            runtime.close()
     muted = audio is False or (
         runtime is not None and getattr(runtime.adapter, "audio", True) is False
     )
@@ -441,7 +493,9 @@ def _render(
         result.metrics.setdefault(
             "audio_source", "generated" if result.audio is not None else "silent"
         )
-    if community_only():
+    if stamped_source is not None:
+        metadata["weights_source"] = dict(stamped_source)
+    elif community_only():
         metadata["weights_source"] = community_source()
     result.metrics.update(
         **metadata,
@@ -504,6 +558,24 @@ class Redraw:
         return repair_release(
             selected, protect=locked, strength=self.strength
         ), selected & ~locked
+
+
+def _grade_background(bg, color, start):
+    """Apply the scene color grade to background stem taps so paste halos stay aligned."""
+
+    @torch.no_grad()
+    def graded_bg(delay, offset, count):
+        if callable(bg):
+            reliable, tap = bg(delay, offset, count)
+        else:
+            valid, taps = bg
+            reliable = valid[None].expand(count, -1, -1, -1)
+            tap = taps[delay].expand(count, -1, -1, -1)
+        chunk = tap.transpose(0, 1).unsqueeze(0)
+        graded = color[delay](chunk, start + offset)
+        return reliable, graded[0].transpose(0, 1)
+
+    return graded_bg
 
 
 class _Layers:
@@ -601,10 +673,15 @@ class _Layers:
                 self.vacated[span] |= erased
                 self.support[span] |= erased
             if obj.mode != "remove":
+                paste_bg = (
+                    _grade_background(bg, self.color, start)
+                    if self.color is not None
+                    else bg
+                )
                 copier, alpha, changed, record = shot._object_layer(
                     inputs,
                     obj.matte,
-                    bg,
+                    paste_bg,
                     fixed,
                     "copy",
                     warp=obj._warp,
@@ -666,10 +743,22 @@ class _Layers:
         return tuple(partial(self._apply, delay=d) for d in range(3))
 
     def _apply(self, features, offset, *, delay):
-        original = self.color[delay](features, offset) if self.color else features
-        canvas = original
-        for remove in self.erase:
-            canvas = remove[delay](canvas, offset)
+        if self.erase:
+            # Erase in ungraded stem feature space first so vacated holes receive
+            # consistent background taps, then grade the entire erased canvas.
+            canvas = features
+            for remove in self.erase:
+                canvas = remove[delay](canvas, offset)
+            if self.color:
+                canvas = self.color[delay](canvas, offset)
+            original = (
+                self.color[delay](features, offset)
+                if (self.color and self.layers)
+                else features
+            )
+        else:
+            original = self.color[delay](features, offset) if self.color else features
+            canvas = original
         if self.camera is not None:
             canvas = self.camera(canvas, offset, delay=delay)
         span = slice(offset, offset + features.shape[2])

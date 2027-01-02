@@ -15,6 +15,7 @@ from PIL import Image
 
 from lsp import MODELS, Capability, Inputs, Runtime
 from lsp.attention import temporal_attention
+from lsp.audio import _local, read_regular_bytes
 from lsp.motion import plan_path, track_centroids
 from lsp.ops import region_mask
 from lsp.refine import decoder_refine
@@ -224,11 +225,29 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    stream = imageio_ffmpeg.read_frames(str(args.source))
-    size = next(stream)["size"]
-    if size != (384, 256):
-        raise ValueError("expected 384x256")
-    frames = [Image.frombytes("RGB", size, raw) for _, raw in zip(range(18), stream)]
+    source_path = _local(args.source)
+    source_digest = hashlib.sha256(read_regular_bytes(source_path)).hexdigest()
+    stream = imageio_ffmpeg.read_frames(
+        str(source_path),
+        input_params=[
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mov",
+            "-enable_drefs",
+            "0",
+            "-xerror",
+        ],
+    )
+    try:
+        size = next(stream)["size"]
+        if size != (384, 256):
+            raise ValueError("expected 384x256")
+        frames = [
+            Image.frombytes("RGB", size, raw) for _, raw in zip(range(18), stream)
+        ]
+    finally:
+        stream.close()
     model = MODELS["wan"]
     if len(frames) != model.frames:
         raise ValueError("expected 17 frames")
@@ -279,7 +298,7 @@ def main():
         "custom_hook": True,
         "edit": "encoder.conv_in",
         "inputs": inputs.model_dump(),
-        "source_sha256": hashlib.sha256(args.source.read_bytes()).hexdigest(),
+        "source_sha256": source_digest,
         "source_path": path,
         "scene": vars(scene),
         "output_centers": track_centroids([red_mask(f) for f in result.frames]),

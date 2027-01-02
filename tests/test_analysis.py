@@ -383,3 +383,199 @@ class AnalysisTests(TestCase):
                 tracker=tracker,
             )
         tracker.assert_not_called()
+
+    def test_vision_and_analysis_models_release_vram_and_hoist_single_sam2_load(self):
+        from transformers import (
+            DepthAnythingForDepthEstimation,
+            DPTImageProcessor,
+            Owlv2ForObjectDetection,
+            Owlv2ImageProcessor,
+            Owlv2Processor,
+            Sam2Model,
+            Sam2Processor,
+            Sam2VideoModel,
+            Sam2VideoProcessor,
+        )
+
+        from lsp import vision
+
+        # 1. track_group & vision.analyze load Sam2VideoModel ONCE across multiple tracks
+        #    and move it to CPU + empty CUDA cache on exit (and on error).
+        video_moves = []
+
+        class _FakeSam2Video:
+            def to(self, dev):
+                video_moves.append(str(dev))
+                return self
+
+            def eval(self):
+                return self
+
+            def propagate_in_video_iterator(self, session, start_frame_idx=0):
+                for i in range(len(session)):
+                    yield SimpleNamespace(
+                        frame_idx=i,
+                        pred_masks=torch.full((1, 1, 16, 32), 2.0),
+                    )
+
+        fake_video_proc = Mock()
+        fake_video_proc.init_video_session.side_effect = lambda video, **kw: video
+        fake_video_proc.post_process_masks.side_effect = lambda masks, sizes, **kw: (
+            masks
+        )
+        cache_clears = []
+        with (
+            patch.object(
+                Sam2VideoProcessor, "from_pretrained", return_value=fake_video_proc
+            ),
+            patch.object(
+                Sam2VideoModel, "from_pretrained", return_value=_FakeSam2Video()
+            ) as load_sam_vid,
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.empty_cache", side_effect=lambda: cache_clears.append(1)),
+        ):
+            out = vision.track_group(
+                self.frames,
+                [(0, 4, 4, 12, 12), (1, 4, 4, 12, 12), (2, 4, 4, 12, 12)],
+                device="cpu",
+            )
+        self.assertEqual(out.shape, (5, 16, 32))
+        self.assertEqual(load_sam_vid.call_count, 1)
+        self.assertEqual(video_moves[-1], "cpu")
+        self.assertGreaterEqual(len(cache_clears), 1)
+
+        # 2. _prompt_masks closes generator & moves Sam2Model to CPU even when _segment raises mid-clip.
+        prompt_moves = []
+
+        class _FakeSam2Prompt:
+            def to(self, dev):
+                prompt_moves.append(str(dev))
+                return self
+
+            def eval(self):
+                return self
+
+            def __call__(self, **kw):
+                # Return all-negative logits so _segment raises on frame 0!
+                return SimpleNamespace(pred_masks=torch.full((1, 1, 16, 32), -5.0))
+
+        fake_prompt_proc = Mock()
+        fake_prompt_proc.return_value = {
+            "original_sizes": [(16, 32)],
+            "to": lambda d: {},
+        }
+        fake_prompt_inputs = Mock()
+        fake_prompt_inputs.pop.return_value = [(16, 32)]
+        fake_prompt_inputs.to.return_value = {}
+        fake_prompt_proc.return_value = fake_prompt_inputs
+        fake_prompt_proc.post_process_masks.side_effect = lambda m, s, **kw: [m]
+        with (
+            patch.object(
+                Sam2Processor, "from_pretrained", return_value=fake_prompt_proc
+            ),
+            patch.object(Sam2Model, "from_pretrained", return_value=_FakeSam2Prompt()),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.empty_cache", side_effect=lambda: cache_clears.append(1)),
+            self.assertRaisesRegex(ValueError, "foreground and background"),
+        ):
+            vision._segment(self.frames, np.array([[4, 4, 12, 12]] * 5), "cpu")
+        self.assertEqual(prompt_moves[-1], "cpu")
+
+        # 3. _disparity moves DepthAnything to CPU + empties cache even on error.
+        depth_moves = []
+
+        class _FakeDepth:
+            def to(self, dev):
+                depth_moves.append(str(dev))
+                return self
+
+            def eval(self):
+                return self
+
+            def __call__(self, **kw):
+                raise RuntimeError("depth failure")
+
+        fake_dpt_proc = Mock()
+        fake_dpt_proc.return_value.to.return_value = {}
+        with (
+            patch.object(
+                DPTImageProcessor, "from_pretrained", return_value=fake_dpt_proc
+            ),
+            patch.object(
+                DepthAnythingForDepthEstimation,
+                "from_pretrained",
+                return_value=_FakeDepth(),
+            ),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.empty_cache", side_effect=lambda: cache_clears.append(1)),
+            self.assertRaisesRegex(RuntimeError, "depth failure"),
+        ):
+            vision._disparity(self.frames, "cpu")
+        self.assertEqual(depth_moves[-1], "cpu")
+
+        # 4. OWLv2 detector moves model to CPU & empties cache when Analysis.find finishes or fails.
+        owl_moves = []
+
+        class _FakeOwl:
+            def to(self, dev):
+                owl_moves.append(str(dev))
+                return self
+
+            def eval(self):
+                return self
+
+            def __call__(self, **kw):
+                return SimpleNamespace(
+                    logits=torch.tensor([[[-5.0]]]),
+                    pred_boxes=torch.tensor([[[0.5, 0.5, 0.2, 0.2]]]),
+                )
+
+        owl_proc = Mock()
+        owl_proc.return_value.to.return_value = {}
+        owl_proc.image_processor = Owlv2ImageProcessor()
+        owl_proc.post_process_grounded_object_detection = (
+            Owlv2Processor.post_process_grounded_object_detection.__get__(owl_proc)
+        )
+        with (
+            patch.object(Owlv2Processor, "from_pretrained", return_value=owl_proc),
+            patch.object(
+                Owlv2ForObjectDetection, "from_pretrained", return_value=_FakeOwl()
+            ),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.empty_cache", side_effect=lambda: cache_clears.append(1)),
+            self.assertRaises(LookupError),
+        ):
+            analyze(self.frames, device="cpu").find("missing-object")
+        self.assertEqual(owl_moves[-1], "cpu")
+
+        # 5. KeypointRCNN moves model to CPU & empties cache on exit / error.
+        pose_moves = []
+
+        class _FakePose:
+            def to(self, dev):
+                pose_moves.append(str(dev))
+                return self
+
+            def eval(self):
+                return self
+
+            def __call__(self, images):
+                raise RuntimeError("pose failure")
+
+        with (
+            patch(
+                "torchvision.models.detection.keypointrcnn_resnet50_fpn",
+                return_value=_FakePose(),
+            ),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.empty_cache", side_effect=lambda: cache_clears.append(1)),
+            self.assertRaisesRegex(RuntimeError, "pose failure"),
+        ):
+            _ = (
+                analyze(
+                    self.frames, subjects={"person": self.mask}, pose=True, device="cpu"
+                )
+                .find("person")
+                .pose
+            )
+        self.assertEqual(pose_moves[-1], "cpu")

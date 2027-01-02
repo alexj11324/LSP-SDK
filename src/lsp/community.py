@@ -101,7 +101,7 @@ def _vae(root):
     import torch
     from diffusers import AutoencoderKLMiniMaxH3
 
-    return (
+    vae = (
         AutoencoderKLMiniMaxH3.from_pretrained(
             root / "vae",
             local_files_only=True,
@@ -112,6 +112,9 @@ def _vae(root):
         .requires_grad_(False)
         .to("cuda")
     )
+    vae._lsp_weights_source = community_source()
+    vae._lsp_int8_offload = False
+    return vae
 
 
 def load_community_vae():
@@ -177,4 +180,7 @@ def load_community_pipeline(
         use_safetensors=True,
         dtype=torch.bfloat16,
     )
-    return attach_h3_int8(pipe, name, _transformer(root / name), encoder)
+    pipe = attach_h3_int8(pipe, name, _transformer(root / name), encoder)
+    pipe._lsp_weights_source = community_source()
+    pipe._lsp_int8_offload = True
+    return pipe

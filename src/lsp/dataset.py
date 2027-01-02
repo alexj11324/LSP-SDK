@@ -16,10 +16,17 @@ import os
 import stat
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 
 from pydantic import Field, model_validator
 
+from .audio import write_private_exclusive
 from .contracts import Contract
 from .iteration import Attempt, Iteration
 
@@ -162,8 +169,12 @@ class RepairPair(Contract):
             raise ValueError("fix_code_sha256 requires fix_code")
         if self.fix_rationale is not None and not self.fix_rationale.strip():
             raise ValueError("fix_rationale must be non-empty when provided")
-        if self.sdk_source_sha256 is not None and not self.sdk_source_sha256.strip():
-            raise ValueError("sdk_source_sha256 must be non-empty when provided")
+        if self.sdk_source_sha256 is not None and not _is_sha256_hex(
+            self.sdk_source_sha256
+        ):
+            raise ValueError(
+                "sdk_source_sha256 must be a 64-character lowercase SHA-256 hex digest"
+            )
         if self.score_before is not None:
             if self.delta_score is None or not math.isclose(
                 self.delta_score,
@@ -172,8 +183,23 @@ class RepairPair(Contract):
                 abs_tol=1e-9,
             ):
                 raise ValueError("delta_score must equal score_after - score_before")
-        elif self.delta_score is not None:
-            raise ValueError("delta_score must be None when score_before is None")
+            if not math.isclose(
+                self.reward, self.delta_score, rel_tol=1e-9, abs_tol=1e-9
+            ):
+                raise ValueError(
+                    "reward must equal delta_score when score_before is set"
+                )
+        else:
+            if self.delta_score is not None:
+                raise ValueError("delta_score must be None when score_before is None")
+            if not math.isclose(
+                self.reward, self.score_after, rel_tol=1e-9, abs_tol=1e-9
+            ):
+                raise ValueError(
+                    "reward must equal score_after when score_before is None"
+                )
+        if self.reward <= 0:
+            raise ValueError("reward must be positive for a repair transition")
         if self.weights_source is not None:
             _ensure_json_safe(self.weights_source, "weights_source")
         if self.fix_capability is not None:
@@ -280,6 +306,7 @@ def extract_repair_samples(
     sdk_source_sha256: str | None = None,
     observation_before: ObservationBundle | dict[str, Any] | None = None,
     observation_after: ObservationBundle | dict[str, Any] | None = None,
+    observations: Mapping[int, ObservationBundle | dict[str, Any]] | None = None,
     feedback_patches: Sequence[Any] = (),
     require_verified: bool = True,
 ) -> tuple[RepairPair, ...]:
@@ -289,6 +316,8 @@ def extract_repair_samples(
     emitted only when the fix attempt has ``frozen_weights_verified is True``,
     ``latent_only_verified is True``, ``rejected_regression is False``, no error, and
     strictly improves over the incumbent baseline score (when the baseline was scored).
+    Pass per-attempt ``observations={attempt_index: ObservationBundle}`` so multi-step
+    traces attach each step's own observation instead of reusing one global pair.
     """
     if not isinstance(iteration, Iteration):
         raise TypeError("expected an Iteration instance")
@@ -304,10 +333,30 @@ def extract_repair_samples(
         if not isinstance(weights_source, dict):
             raise TypeError("weights_source must be a dict or None")
         weights_source = _ensure_json_safe(weights_source, "weights_source")
-    if sdk_source_sha256 is not None and (
-        not isinstance(sdk_source_sha256, str) or not sdk_source_sha256.strip()
-    ):
-        raise ValueError("sdk_source_sha256 must be a non-empty string or None")
+    if sdk_source_sha256 is not None and not _is_sha256_hex(sdk_source_sha256):
+        raise ValueError(
+            "sdk_source_sha256 must be a 64-character lowercase SHA-256 hex digest"
+        )
+    per_attempt_obs: dict[int, ObservationBundle | None] | None = None
+    if observations is not None:
+        if not isinstance(observations, Mapping):
+            raise TypeError("observations must be a mapping of attempt index -> bundle")
+        per_attempt_obs = {}
+        for k, v in observations.items():
+            if type(k) is not int or k < 0:
+                raise ValueError(
+                    "observations keys must be nonnegative integer indices"
+                )
+            if v is None:
+                per_attempt_obs[k] = None
+            elif isinstance(v, ObservationBundle):
+                per_attempt_obs[k] = v
+            elif isinstance(v, dict):
+                per_attempt_obs[k] = ObservationBundle.model_validate(v)
+            else:
+                raise TypeError(
+                    "observations values must be ObservationBundle, dict, or None"
+                )
 
     extra_patches = _normalize_patches(feedback_patches)
     samples: list[RepairPair] = []
@@ -340,7 +389,11 @@ def extract_repair_samples(
             continue
 
         if incumbent_scored is None:
-            if latest_failure is not None and has_fix_artifact:
+            if (
+                latest_failure is not None
+                and has_fix_artifact
+                and float(attempt.evaluation.score) > 0.0
+            ):
                 base_idx, base_attempt = latest_failure
                 if require_verified and (
                     base_attempt.frozen_weights_verified is False
@@ -348,6 +401,16 @@ def extract_repair_samples(
                 ):
                     incumbent_scored = (idx, attempt)
                     continue
+                obs_before_src = (
+                    per_attempt_obs[base_idx]
+                    if per_attempt_obs is not None and base_idx in per_attempt_obs
+                    else observation_before
+                )
+                obs_after_src = (
+                    per_attempt_obs[idx]
+                    if per_attempt_obs is not None and idx in per_attempt_obs
+                    else observation_after
+                )
                 sample = _build_pair(
                     base_idx=base_idx,
                     base_attempt=base_attempt,
@@ -358,8 +421,8 @@ def extract_repair_samples(
                     model_revision=model_revision,
                     weights_source=weights_source,
                     sdk_source_sha256=sdk_source_sha256,
-                    observation_before=observation_before,
-                    observation_after=observation_after,
+                    observation_before=obs_before_src,
+                    observation_after=obs_after_src,
                     extra_patches=extra_patches,
                 )
                 samples.append(sample)
@@ -374,6 +437,16 @@ def extract_repair_samples(
             continue
 
         if has_fix_artifact:
+            obs_before_src = (
+                per_attempt_obs[base_idx]
+                if per_attempt_obs is not None and base_idx in per_attempt_obs
+                else observation_before
+            )
+            obs_after_src = (
+                per_attempt_obs[idx]
+                if per_attempt_obs is not None and idx in per_attempt_obs
+                else observation_after
+            )
             sample = _build_pair(
                 base_idx=base_idx,
                 base_attempt=base_attempt,
@@ -384,8 +457,8 @@ def extract_repair_samples(
                 model_revision=model_revision,
                 weights_source=weights_source,
                 sdk_source_sha256=sdk_source_sha256,
-                observation_before=observation_before,
-                observation_after=observation_after,
+                observation_before=obs_before_src,
+                observation_after=obs_after_src,
                 extra_patches=extra_patches,
             )
             samples.append(sample)
@@ -532,31 +605,38 @@ def export_jsonl(
     nofollow = getattr(os, "O_NOFOLLOW", 0)
 
     if not append:
-        if dest.exists() or dest.is_symlink():
-            raise FileExistsError(dest)
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(payload)
-        return hashlib.sha256(payload).hexdigest()
+        return write_private_exclusive(dest, payload)
 
     fd = os.open(dest, os.O_RDWR | os.O_CREAT | os.O_APPEND | nofollow, 0o600)
+    locked = False
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("expected a regular file")
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
         with os.fdopen(fd, "r+b") as stream:
             fd = -1
-            stream.seek(0)
-            existing = stream.read()
-            if existing and not existing.endswith(b"\n"):
-                raise ValueError("existing JSONL file is missing trailing newline")
-            stream.write(payload)
-            stream.flush()
-            stream.seek(0)
-            full_bytes = stream.read()
+            try:
+                stream.seek(0)
+                existing = stream.read()
+                if existing and not existing.endswith(b"\n"):
+                    raise ValueError("existing JSONL file is missing trailing newline")
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.seek(0)
+                full_bytes = stream.read()
+            finally:
+                if locked and fcntl is not None:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                    locked = False
         return hashlib.sha256(full_bytes).hexdigest()
     finally:
         if fd >= 0:
+            if locked and fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
 
@@ -618,43 +698,50 @@ def export_bundle(
     dest_dir = Path(directory)
     if dest_dir.exists() or dest_dir.is_symlink():
         raise FileExistsError(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=False)
-    os.chmod(dest_dir, 0o700)
 
-    samples_path = dest_dir / "samples.jsonl"
-    samples_digest = export_jsonl(validated, samples_path, append=False)
+    referenced: set[str] = set()
+    for sample in validated:
+        referenced.update(sample.observation_before.artifact_files)
+        if sample.observation_after is not None:
+            referenced.update(sample.observation_after.artifact_files)
+    missing = sorted(referenced - seen_rel)
+    if missing:
+        raise ValueError(
+            f"bundle is missing referenced observation artifacts: {', '.join(missing)}"
+        )
 
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    manifest_artifacts: dict[str, dict[str, Any]] = {}
-    for rel_path, raw_bytes, digest in artifact_entries:
-        target = dest_dir / PurePosixPath(rel_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw_bytes)
-        manifest_artifacts[rel_path] = {
-            "sha256": digest,
-            "bytes": len(raw_bytes),
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".lsp-bundle-", dir=dest_dir.parent) as scratch:
+        staging = Path(scratch)
+        os.chmod(staging, 0o700)
+        samples_digest = export_jsonl(
+            validated, staging / "samples.jsonl", append=False
+        )
+        manifest_artifacts: dict[str, dict[str, Any]] = {}
+        for rel_path, raw_bytes, digest in artifact_entries:
+            target = staging / PurePosixPath(rel_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            write_private_exclusive(target, raw_bytes)
+            manifest_artifacts[rel_path] = {
+                "sha256": digest,
+                "bytes": len(raw_bytes),
+            }
+
+        manifest = {
+            "schema_id": BUNDLE_SCHEMA_ID,
+            "sample_schema_id": SCHEMA_ID,
+            "sample_count": len(validated),
+            "samples_file": "samples.jsonl",
+            "samples_sha256": samples_digest,
+            "artifacts": manifest_artifacts,
         }
-
-    manifest = {
-        "schema_id": BUNDLE_SCHEMA_ID,
-        "sample_schema_id": SCHEMA_ID,
-        "sample_count": len(validated),
-        "samples_file": "samples.jsonl",
-        "samples_sha256": samples_digest,
-        "artifacts": manifest_artifacts,
-    }
-    manifest_bytes = (
-        json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    ).encode("utf-8")
-    fd = os.open(
-        dest_dir / "manifest.json",
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
-        0o600,
-    )
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(manifest_bytes)
+        manifest_bytes = (
+            json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        write_private_exclusive(staging / "manifest.json", manifest_bytes)
+        if dest_dir.exists() or dest_dir.is_symlink():
+            raise FileExistsError(dest_dir)
+        staging.rename(dest_dir)
     return dest_dir
 
 
@@ -666,11 +753,22 @@ _SFT_SYSTEM_PROMPT = (
 )
 
 
-def to_sft_messages(sample: RepairPair) -> dict[str, Any]:
+def to_sft_messages(
+    sample: RepairPair, *, require_verified: bool = True
+) -> dict[str, Any]:
     """Format a verified ``RepairPair`` into an SFT/RLVR chat training record."""
     if not isinstance(sample, RepairPair):
         raise TypeError("expected a RepairPair instance")
+    if type(require_verified) is not bool:
+        raise TypeError("require_verified must be a boolean")
     sample = RepairPair.model_validate(sample.model_dump())
+    if require_verified and not (
+        sample.verified_frozen_weights and sample.verified_latent_only
+    ):
+        raise ValueError(
+            "refusing unverified RepairPair for SFT/RLVR export "
+            "(verified_frozen_weights and verified_latent_only must both be True)"
+        )
 
     user_payload: dict[str, Any] = {
         "goal": sample.goal,

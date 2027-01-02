@@ -18,6 +18,31 @@ class _Region(Contract):
     frames: tuple[int, int] | None = None
 
 
+def _shifted_sigma_schedule(steps: int, shift: float = 12.0) -> list[float]:
+    base = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32)
+    sigmas = shift * base / (1.0 + (shift - 1.0) * base)
+    return [float(s) for s in torch.unique_consecutive(sigmas)]
+
+
+def _has_released_step(
+    steps: int, start: int, stop: int, strength: float, *, shift: float = 12.0
+) -> bool:
+    sigmas = _shifted_sigma_schedule(steps, shift=shift)
+    if strength <= 0.0:
+        return False
+    thr = (
+        1.0
+        if strength == 1.0
+        else float(
+            torch.tensor(
+                (shift * strength) / (1.0 + (shift - 1.0) * strength),
+                dtype=torch.float32,
+            )
+        )
+    )
+    return any(sigmas[i + 1] <= thr for i in range(start, min(stop, len(sigmas) - 1)))
+
+
 class Appearance:
     """One H3 prompt with separate strength and attention for each region."""
 
@@ -62,6 +87,11 @@ class Appearance:
             pos = self.prompt.index(other.phrase)
             if pos < left + len(phrase) and left < pos + len(other.phrase):
                 raise ValueError("regional prompt phrases must not overlap")
+        if not _has_released_step(self.steps, self.start, self.stop, region.strength):
+            raise ValueError(
+                f"no active released H3 denoising steps in [{self.start}, {self.stop}) "
+                f"for {region.phrase!r} at strength={region.strength}"
+            )
         self._regions.append(region)
         return self
 
@@ -120,6 +150,13 @@ class Appearance:
             patches = owner == i
             if not patches.any():
                 raise ValueError(f"no editable H3 patches for {region.phrase!r}")
+            if not _has_released_step(
+                self.steps, self.start, self.stop, region.strength
+            ):
+                raise ValueError(
+                    f"no active released H3 denoising steps in [{self.start}, {self.stop}) "
+                    f"for {region.phrase!r} at strength={region.strength}"
+                )
             targets.append((patches, region.bias, (self.prompt, region.phrase)))
         strengths = torch.tensor(
             [0.0] + [r.strength for r in self._regions], dtype=torch.float32
@@ -147,8 +184,18 @@ class _Plan:
     @contextmanager
     def attention(self, pipe):
         """Wrap one full encode/denoise call. Record only verified attention passes."""
+        from .h3 import _scheduler_flow_shift
         from .h3_attention import _attention
 
+        shift = _scheduler_flow_shift(pipe)
+        for region in self._regions:
+            if not _has_released_step(
+                self.steps, self.start, self.stop, region["strength"], shift=shift
+            ):
+                raise ValueError(
+                    f"no active released H3 denoising steps in [{self.start}, {self.stop}) "
+                    f"for {region['phrase']!r} at strength={region['strength']} (shift={shift})"
+                )
         self._events, self._observed = [], {}
         with _attention(
             pipe, self.layers, self.start, self.stop, self._targets, isolate=True

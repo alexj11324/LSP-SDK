@@ -1540,7 +1540,7 @@ class TimeMapping:
 
     @property
     def audio_latent_frames(self) -> int:
-        return round(self.frames / self.fps * self.audio_latents_per_second)
+        return round(Fraction(self.frames * self.audio_latents_per_second, self.fps))
 
     @property
     def total_audio_samples(self) -> int:
@@ -1604,9 +1604,9 @@ class TimeMapping:
         return start, stop
 
     def frame_to_audio_latent(self, frame: int) -> int:
-        """Map an output frame to its starting H3 audio latent index (0..206 for 124 frames)."""
+        """Map an output frame to its nearest H3 audio latent index (matches lsp.sound.frame_to_slot)."""
         self._check_frame(frame)
-        idx = int(frame * self.audio_latents_per_second // self.fps)
+        idx = round(Fraction(frame * self.audio_latents_per_second, self.fps))
         return min(self.audio_latent_frames - 1, idx)
 
     def frame_to_audio_latent_span(self, frame: int) -> tuple[int, int]:
@@ -1618,6 +1618,7 @@ class TimeMapping:
         return min(total - 1, start), min(total, max(start + 1, stop))
 
     def audio_latent_to_frame(self, audio_latent: int) -> int:
+        """Map an H3 audio latent index back to its nearest output frame (matches lsp.sound.slot_to_frame)."""
         total = self.audio_latent_frames
         if type(audio_latent) is not int or not (0 <= audio_latent < total):
             raise ValueError(
@@ -1625,7 +1626,7 @@ class TimeMapping:
             )
         return min(
             self.frames - 1,
-            int(audio_latent * self.fps // self.audio_latents_per_second),
+            round(Fraction(audio_latent * self.fps, self.audio_latents_per_second)),
         )
 
     def audio_latent_to_sample_span(self, audio_latent: int) -> tuple[int, int]:

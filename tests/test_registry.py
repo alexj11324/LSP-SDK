@@ -1074,3 +1074,78 @@ class RegistryTests(unittest.TestCase):
         )
         self.assertEqual(result.metrics["prompt"], "ten second shot")
         self.assertEqual(result.metrics["adapter_frames"], 124)
+
+    def test_source_audio_fails_closed_on_corrupted_or_multichannel_media(self):
+        import subprocess
+
+        import imageio_ffmpeg
+
+        from lsp.registry import _source_audio
+
+        harbor = Path(__file__).resolve().parents[1] / "docs" / "assets" / "harbor.mp4"
+        # Silent clip genuinely lacking audio still returns (None, None).
+        self.assertEqual(_source_audio(harbor, frames=124, fps=24), (None, None))
+
+        # Corrupted media file must fail closed instead of returning silent audio.
+        corrupt = self.root / "corrupt.mp4"
+        corrupt.write_bytes(b"not a valid mp4 container")
+        with self.assertRaises((OSError, ValueError, RuntimeError)):
+            _source_audio(corrupt, frames=124, fps=24)
+
+        # 5.1 surround audio must fail closed instead of silently dropping audio.
+        surround = self.root / "surround51.mp4"
+        subprocess.run(
+            [
+                imageio_ffmpeg.get_ffmpeg_exe(),
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-xerror",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=384x256:r=24:d=0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.5,aformat=channel_layouts=5.1",
+                "-frames:v",
+                "12",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+                "-ac",
+                "6",
+                "-shortest",
+                str(surround),
+            ],
+            check=True,
+        )
+        with self.assertRaisesRegex(ValueError, "mono or stereo"):
+            _source_audio(surround, frames=12, fps=24)
+
+    def test_registry_run_passes_model_frames_to_runtime_local_for_h3(self):
+        model_243 = h3_model(frames=243)
+        base = Capability.load(EXAMPLES / "minimax-h3")
+        cap_243 = base.model_copy(
+            update={"id": "h3-ten-sec", "model": model_243, "attention": None}
+        )
+        digest = self.store.export(cap_243)
+        dummy_rt = Runtime.local(model_243.id, model_243.revision, frames=243)
+        fake_res = Result([], {"ok": True}, model_243.revision)
+        with (
+            patch.object(Runtime, "local", return_value=dummy_rt) as local_mock,
+            patch.object(Runtime, "execute", return_value=fake_res),
+        ):
+            self.store.run(
+                cap_243.id,
+                cap_243.version,
+                expected_digest=digest,
+                inputs=inputs("minimax-h3"),
+                seed=7,
+                budget={"max_inference_steps": cap_243.steps},
+            )
+        local_mock.assert_called_once_with(model_243.id, model_243.revision, frames=243)

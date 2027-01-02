@@ -2,6 +2,7 @@
 
 import itertools
 import math
+from typing import Literal
 
 import torch
 
@@ -158,7 +159,15 @@ def frame_end(index):
     return 17 * (index // 5) + 4 * (index % 5)
 
 
-def time_at(index, frames):
+def time_at(index, frames, *, clock: Literal["auto", "uniform", "h3_latent"] = "auto"):
+    if clock not in ("auto", "uniform", "h3_latent"):
+        raise ValueError("clock must be 'auto', 'uniform', or 'h3_latent'")
+    if clock == "uniform":
+        return index / max(frames - 1, 1)
+    if clock == "h3_latent":
+        if frames <= 1:
+            return 0.0
+        return frame_end(index) / frame_end(frames - 1)
     if 37 <= frames <= 102 and (frames - 2) % 5 == 0:
         return frame_end(index) / frame_end(frames - 1)
     return index / max(frames - 1, 1)
@@ -190,17 +199,32 @@ def region_mask(x, inputs):
 
 
 def intervene(x, inputs, program, sigma, generator):
+    checked(x, x)
     mask = region_mask(x, inputs)
     if program.op == "transport":
         other = x.clone()
         for dst, src in _regions(x, inputs):
             other[dst] = x[src]
-    else:
-        if not 0 <= sigma <= 1:
-            raise ValueError("invalid flow sigma")
-        noise = torch.randn(
-            x.shape, device=x.device, dtype=x.dtype, generator=generator
-        )
-        # Mix a fresh flow sample based on the current latent as a clean estimate.
-        other = torch.lerp(x, noise, sigma)
-    return blend(x, other, mask, program.strength)
+        return blend(x, other, mask, program.strength)
+    if (
+        type(sigma) not in (int, float)
+        or not math.isfinite(sigma)
+        or not 0 <= sigma <= 1
+    ):
+        raise ValueError("invalid flow sigma")
+    weight = float(program.strength) * float(sigma)
+    if weight == 0.0 or not mask.any():
+        return checked(x, x.clone())
+    x_f = x.float()
+    mask_f = mask.float()
+    count = mask_f.sum(dim=(2, 3, 4), keepdim=True).clamp_min(1.0)
+    # Variance-preserving spherical perturbation matched to per-channel masked RMS
+    # so repeated renoise steps preserve E[||x'||^2] == E[||x||^2] without signal decay.
+    rms = ((x_f.square() * mask_f).sum(dim=(2, 3, 4), keepdim=True) / count).sqrt()
+    scale = torch.where(rms > 0, rms, torch.ones_like(rms))
+    keep = math.sqrt(max(0.0, 1.0 - weight * weight))
+    noise = torch.randn(
+        x.shape, device=x.device, dtype=torch.float32, generator=generator
+    )
+    perturbed = (x_f * keep + noise * (weight * scale)).to(dtype=x.dtype)
+    return checked(x, torch.where(mask, perturbed, x))

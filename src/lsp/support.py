@@ -148,6 +148,23 @@ def preflight(
         (int8_offload or (h3 and backend == "local" and community_only()))
         and workflow != "vae"
     )
+    quality_warnings: list[str] = []
+    if h3:
+        if request.inputs.resolution == "384x256":
+            quality_warnings.append(
+                "H3 resolution '384x256' is a smoke/wiring canvas, not native '1344x768' acceptance resolution"
+            )
+        if 0 < cap.steps < 16:
+            terminal_sigma = 12.0 / (cap.steps + 11.0)
+            quality_warnings.append(
+                f"un-distilled H3 steps={cap.steps} (< 16) produces a large terminal Euler jump "
+                f"(sigma={terminal_sigma:.2f} -> 0.0); use steps >= 16 for visual acceptance"
+            )
+    quality_tier = (
+        "smoke"
+        if h3 and (request.inputs.resolution == "384x256" or 0 < cap.steps < 16)
+        else "acceptance"
+    )
     plan = {
         "backend": backend,
         "workflow": workflow,
@@ -165,6 +182,8 @@ def preflight(
         "steps": cap.steps,
         "max_inference_steps": request.max_inference_steps,
         "conditional_repair": shot and cap.program.repair is not None,
+        "quality_tier": quality_tier,
+        "quality_warnings": quality_warnings,
     }
     if h3:
         plan["weights_source"] = (

@@ -1,5 +1,6 @@
 import hashlib
 import math
+from fractions import Fraction
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -14,6 +15,9 @@ H3_MIN_VIDEO_LATENTS = 37
 H3_MAX_VIDEO_LATENTS = 102
 H3_MIN_SECONDS = 5.0
 H3_MAX_SECONDS = 15.0
+H3_AUDIO_SAMPLE_RATE = 32000
+H3_AUDIO_LATENT_RATE = 40
+H3_AUDIO_HOP_SAMPLES = H3_AUDIO_SAMPLE_RATE // H3_AUDIO_LATENT_RATE
 
 
 def is_valid_h3_frames(frames: int) -> bool:
@@ -92,7 +96,12 @@ def h3_audio_latents(frames: int) -> int:
             f"MiniMax H3 frames must be 17*n + 5 in "
             f"[{H3_MIN_FRAMES}, {H3_MAX_FRAMES}], got {frames!r}"
         )
-    return round(frames / H3_FPS * 40)
+    return round(Fraction(frames * H3_AUDIO_LATENT_RATE, H3_FPS))
+
+
+def h3_audio_samples(frames: int) -> int:
+    """Return MiniMax-H3 32 kHz PCM sample count ``h3_audio_latents(frames) * 800``."""
+    return h3_audio_latents(frames) * H3_AUDIO_HOP_SAMPLES
 
 
 class Contract(BaseModel):

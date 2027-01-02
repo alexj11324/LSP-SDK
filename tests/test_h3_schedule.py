@@ -33,13 +33,15 @@ if HAS_TORCH:
         splice_latents,
     )
     from lsp.ops import align_drift as ops_align_drift
-    from lsp.ops import frame_end, time_at
+    from lsp.ops import frame_end, intervene, time_at
     from lsp.regions import (
         moving_envelope,
         patch_schedule,
+        release_map,
         resolve_schedule_grids,
         schedule_map,
         temporal_ramp,
+        time_ramp,
         validate_schedule,
     )
     from lsp.scene import Sample, compose
@@ -482,10 +484,121 @@ class DriftAlignmentAndSpliceTests(unittest.TestCase):
             self.assertAlmostEqual(
                 time_at(5, frames), frame_end(5) / frame_end(frames - 1), places=7
             )
-        # Non-H3 frame counts keep linear spacing.
+            # Explicit clock overrides auto detection cleanly.
+            self.assertAlmostEqual(
+                time_at(5, frames, clock="h3_latent"),
+                frame_end(5) / frame_end(frames - 1),
+                places=7,
+            )
+            self.assertAlmostEqual(
+                time_at(5, frames, clock="uniform"), 5 / (frames - 1), places=7
+            )
+        # Non-H3 frame counts keep linear spacing under auto, and h3_latent works explicitly.
         self.assertAlmostEqual(time_at(2, 5), 0.5, places=7)
+        self.assertAlmostEqual(
+            time_at(2, 5, clock="h3_latent"), frame_end(2) / frame_end(4), places=7
+        )
         self.assertAlmostEqual(time_at(20, 40), 20 / 39, places=7)
         self.assertAlmostEqual(time_at(1, 107), 1 / 106, places=7)
+        with self.assertRaises(ValueError):
+            time_at(0, 37, clock="invalid")
+
+    def test_time_ramp_preserves_locked_cells_and_caps_below_before(self):
+        levels = torch.ones(37, 4, 4, dtype=torch.float32)
+        levels[:, :2, :2] = 0.0  # locked subject
+        levels[:, 2:, :2] = 0.15  # softly-held region below default before=0.3
+        ramped = time_ramp(levels, {"frame": 60, "ramp": 10})
+        # Locked cells stay strictly 0.0 across all frames (never unlocked to before=0.3).
+        self.assertTrue((ramped[:, :2, :2] == 0.0).all())
+        # Regions with target < before stay capped at target (never raised to before=0.3).
+        torch.testing.assert_close(ramped[:, 2:, :2], torch.full((37, 2, 2), 0.15))
+        # Active target=1.0 cells start at before=0.3 before frame 60 and reach 1.0 after.
+        torch.testing.assert_close(ramped[0, 2:, 2:], torch.full((2, 2), 0.3))
+        torch.testing.assert_close(ramped[-1, 2:, 2:], torch.ones(2, 2))
+
+        # release_map with locked subject + default before=0.3 also preserves locks.
+        labels = torch.zeros(5, 32, 64, dtype=torch.uint8)
+        labels[:, :, :32] = 1
+        out = release_map(
+            labels,
+            {"bg": 0, "subject": 1},
+            [{"region": "all", "noise": 1}, {"region": "subject", "noise": 0}],
+            change={"frame": 3, "ramp": 4},
+        )
+        self.assertTrue((out[:, :, :2] == 0.0).all())
+        self.assertTrue((out[0, :, 2:] == 0.3).all())
+
+    def test_ops_renoise_variance_preserving_and_bounded(self):
+        from lsp import Capability, Inputs
+        from lsp.contracts import Program
+
+        cap = Capability(
+            schema_id="lsp.capability/v1",
+            id="vp-renoise",
+            version="0.1.0",
+            sdk="0.1.0",
+            model=MODELS["wan"],
+            steps=10,
+            program=Program(op="renoise", start=0, stop=10, strength=0.6),
+        )
+        inputs = Inputs(prompt="test", target_region=(0.0, 0.0, 1.0, 1.0))
+
+        for scale in (0.5, 1.0, 2.5):
+            gen_x = torch.Generator().manual_seed(17)
+            x0 = torch.randn((1, 8, 5, 16, 24), generator=gen_x) * scale
+            energy_before = float(x0.square().mean())
+            x = x0.clone()
+            gen = torch.Generator().manual_seed(99)
+            for _ in range(10):
+                nxt = intervene(x, inputs, cap.program, 0.5, gen)
+                delta = float((nxt - x).abs().mean())
+                self.assertGreater(delta, 0.0)
+                self.assertLess(delta, 2.0 * scale)
+                x = nxt
+            energy_after = float(x.square().mean())
+            # 10 repeated renoise steps preserve variance without (1 - sigma)^k decay.
+            self.assertAlmostEqual(energy_after / energy_before, 1.0, delta=0.12)
+
+        # sigma == 0 is exact no-op; invalid sigma fails closed.
+        x_small = torch.randn(1, 4, 5, 8, 8)
+        self.assertTrue(
+            torch.equal(
+                intervene(
+                    x_small, inputs, cap.program, 0.0, torch.Generator().manual_seed(1)
+                ),
+                x_small,
+            )
+        )
+        for bad_sigma in (-0.1, 1.1, float("nan"), True):
+            with self.assertRaises(ValueError):
+                intervene(
+                    x_small,
+                    inputs,
+                    cap.program,
+                    bad_sigma,
+                    torch.Generator().manual_seed(1),
+                )
+
+    def test_semantic_appearance_fails_closed_when_zero_steps_released(self):
+        from lsp.semantic import Appearance
+
+        # Under H3 shift=12 with steps=20, strength=0.65 only releases at step >= 6
+        # (post-step sigma <= shift_threshold(0.65) starting at i=6 -> sigmas[7]).
+        with self.assertRaisesRegex(ValueError, "no active released"):
+            Appearance("A red ball.", steps=20, start=0, stop=5).region(
+                "red", strength=0.65
+            )
+        with self.assertRaisesRegex(ValueError, "no active released"):
+            Appearance("A red ball.", steps=20, start=0, stop=5).region(
+                "red", strength=0.2
+            )
+        # Window [0, 10) includes released steps 6..9 -> compiles cleanly.
+        plan = (
+            Appearance("A red ball.", steps=20, start=0, stop=10)
+            .region("red", strength=0.65)
+            .compile((124, 64, 64))
+        )
+        self.assertEqual(plan.steps, 20)
 
 
 @unittest.skipUnless(pipeline.HAS_H3, "requires Diffusers with MiniMax-H3")
@@ -623,9 +736,9 @@ class H3ScheduleTests(unittest.TestCase):
             sl = slice(idx * frame_size, (idx + 1) * frame_size)
             expected = (1.0 - weight) * src_rows[sl] + weight * noise_rows[sl]
             torch.testing.assert_close(rows0[sl], expected, atol=1e-6, rtol=1e-6)
-        # Single locked cell in frame 4 patch 0 starts at clean anchor.
-        self.assertTrue(
-            torch.equal(rows0[4 * frame_size, ::4], fixed_rows[4 * frame_size, ::4])
+        # Single locked cell in frame 4 patch 0 conservatively locks the whole 2x2 patch.
+        torch.testing.assert_close(
+            rows0[4 * frame_size], fixed_rows[4 * frame_size], atol=0, rtol=0
         )
 
         # Every step receives exact per-patch DiT timesteps time_p = 1 - g_p * s.
@@ -648,9 +761,9 @@ class H3ScheduleTests(unittest.TestCase):
                     atol=1e-6,
                     rtol=1e-6,
                 )
-            # Frame 4 patch 0 has 1 locked cell and 3 active cells -> max reduction gives g=1.0 -> t_global.
+            # Frame 4 patch 0 touched a locked cell -> conservatively locked to clean_t.
             self.assertAlmostEqual(
-                float(times[video[4 * frame_size]]), t_global, places=6
+                float(times[video[4 * frame_size]]), clean_t, places=6
             )
             # Verify scaled update fed into the next step matches z_prev + g * (z_model_next - z_prev).
             if i + 1 < len(self.inputs):
@@ -666,15 +779,16 @@ class H3ScheduleTests(unittest.TestCase):
                         next_rows[sl], expected_next, atol=1e-5, rtol=1e-5
                     )
 
-        # Final g == 0 cells (including single locked cell in frame 4) are bit-for-bit source.
+        # Final g == 0 cells (including conservatively locked 2x2 patch in frame 4) are bit-for-bit source.
         locked = g == 0
+        locked[4, :2, :2] = True
         self.assertTrue(
             torch.equal(
                 result.sample.grid[:, :, locked], self.source.grid[:, :, locked]
             )
         )
         info = result.metrics["anchor_start"]
-        self.assertEqual(info["locked_patches"], frame_size)
+        self.assertEqual(info["locked_patches"], frame_size + 1)
         self.assertEqual(info["partial_patches"], 3 * frame_size)
         self.assertEqual(len(info["steps"]), self.cap.steps)
         self.assertFalse(hasattr(self.pipe, "_lsp_clean_rows"))
@@ -778,15 +892,19 @@ class H3ScheduleTests(unittest.TestCase):
             torch.equal(result.sample.grid[:, :, 0], self.source.grid[:, :, 0])
         )
 
-        # Mean reduction on a partially locked 2x2 patch gives patch_g = 0.25 -> time_p = 1 - 0.25 * s.
+        # Mean reduction on a non-uniform active 2x2 patch gives patch_g = 0.25 -> time_p = 1 - 0.25 * s,
+        # while a patch touching a locked (0) cell is conservatively locked to clean_t.
         cell_g = torch.zeros(self.shape[2:])
-        cell_g[5, 0, 0] = 1.0  # 1 of 4 cells in patch (5, 0, 0) -> mean = 0.25
+        cell_g[5, 0:2, 0:2] = torch.tensor([[0.1, 0.3], [0.3, 0.3]])
+        cell_g[5, 0:2, 2:4] = torch.tensor([[0.0, 1.0], [1.0, 1.0]])
         cell_g[6:] = 1.0
         self.run_hook(scheduled_guide(self.source, cell_g, seed=42, reduce="mean"))
         video0 = self.inputs[0][2]
         times0 = self.inputs[0][3]
         s0 = float(self.pipe.scheduler.sigmas[0])
+        clean_t = float(self.pipe.keyframe_noise_aug)
         self.assertAlmostEqual(float(times0[video0[5 * 96]]), 1.0 - 0.25 * s0, places=6)
+        self.assertAlmostEqual(float(times0[video0[5 * 96 + 1]]), clean_t, places=6)
 
     def test_binary_schedule_matches_clean_context_exactly(self):
         self.setup_pipe()
@@ -1141,7 +1259,7 @@ class H3ScheduleTests(unittest.TestCase):
         self.assertTrue(
             torch.equal(aligned.sample.grid[:, :, 25:], self.source.grid[:, :, 25:])
         )
-        # Per-frame drift inside both holes is eliminated compared to unaligned output.
+        # Per-frame drift inside both holes is reduced strongly without clamping editable content.
         for start, stop in holes:
             un_err = (
                 (
@@ -1160,7 +1278,129 @@ class H3ScheduleTests(unittest.TestCase):
                 .mean()
             )
             self.assertGreater(float(un_err), 0.5)
-            self.assertLess(float(al_err), 1e-4)
+            self.assertLess(float(al_err), float(un_err) * 0.1)
+
+    def test_align_drift_corrects_exact_2_mean_and_1p5_std_from_pre_clamp_locked_cells(
+        self,
+    ):
+        self.setup_pipe()
+        # Use a 2-step run so we can inject exact +2.0 mean / 1.5x std drift on final z_model_next.
+        self.cap = self.cap.model_copy(
+            update={
+                "steps": 2,
+                "program": self.cap.program.model_copy(update={"start": 0, "stop": 2}),
+            }
+        )
+        # Editable frames carry a genuine +3.0 content signal relative to source that must survive!
+        true_target = self.source.grid.clone()
+        true_target[:, :, 10:20] = self.source.grid[:, :, 10:20] + 3.0
+        target_rows = self.pack(true_target)
+        orig_step = self.pipe.scheduler.step
+
+        def drifted_step(prediction, t, sample, **kwargs):
+            res = orig_step(prediction, t, sample, **kwargs)
+            # On every step, synthesize a clean target + global 1.5x std / +2.0 mean drift!
+            drifted = target_rows.to(res[0].dtype) * 1.5 + 2.0
+            if isinstance(res, tuple):
+                return (drifted, *res[1:])
+            return type(res)(prev_sample=drifted)
+
+        g = torch.zeros(self.shape[2:])
+        g[10:20] = 1.0
+        locked_mask = g == 0
+
+        with patch.object(self.pipe.scheduler, "step", drifted_step):
+            unaligned = self.run_hook(
+                scheduled_guide(self.source, g, seed=42, align_drift=False)
+            )
+            aligned_default = self.run_hook(
+                scheduled_guide(self.source, g, seed=42, align_drift=True)
+            )
+            aligned_explicit = self.run_hook(
+                scheduled_guide(
+                    self.source,
+                    g,
+                    seed=42,
+                    align_drift=True,
+                    align_mask=locked_mask,
+                )
+            )
+
+        # Unaligned suffers the full +2.0 mean / 1.5x std drift on editable frames 10:20.
+        un_err = float(
+            (unaligned.sample.grid[:, :, 10:20] - true_target[:, :, 10:20]).abs().mean()
+        )
+        self.assertGreater(un_err, 2.0)
+
+        # Both align_mask=None (uses locked cells' pre-clamp z_model_next) and
+        # align_mask=locked_mask recover true_target (including its +3.0 genuine edit!) to < 1e-4.
+        for res in (aligned_default, aligned_explicit):
+            torch.testing.assert_close(
+                res.sample.grid[:, :, 10:20],
+                true_target[:, :, 10:20],
+                atol=1e-4,
+                rtol=1e-4,
+            )
+            self.assertTrue(
+                torch.equal(
+                    res.sample.grid[:, :, locked_mask],
+                    self.source.grid[:, :, locked_mask],
+                )
+            )
+
+        # When align_mask=None and NO locked cells exist, align_drift skips cleanly (never fights edits).
+        all_editable = torch.full(self.shape[2:], 0.5)
+        with patch.object(self.pipe.scheduler, "step", drifted_step):
+            no_lock_unaligned = self.run_hook(
+                scheduled_guide(self.source, all_editable, seed=42, align_drift=False)
+            )
+            no_lock_aligned = self.run_hook(
+                scheduled_guide(self.source, all_editable, seed=42, align_drift=True)
+            )
+        self.assertTrue(
+            torch.equal(no_lock_aligned.sample.grid, no_lock_unaligned.sample.grid)
+        )
+
+    def test_scheduled_context_guards_ref2va_stochastic_and_parks_before_alloc(self):
+        self.setup_pipe()
+        g = hole_release(37, (7, 23), shape=(16, 24))
+        plan = SchedulePlan(self.source, g, seed=42)
+        req = self.make_request(seed=42)
+
+        # Ref2VA (pipe.transformer is None) raises ValueError, not AttributeError.
+        saved_tr = self.pipe.transformer
+        self.pipe.transformer = None
+        try:
+            with (
+                self.assertRaisesRegex(ValueError, "pipe.transformer"),
+                scheduled_context(self.pipe, req, plan, {}),
+            ):
+                pass
+        finally:
+            self.pipe.transformer = saved_tr
+
+        # stochastic_sampling=True raises ValueError.
+        from diffusers import MiniMaxH3Scheduler
+
+        with (
+            patch.object(
+                self.pipe,
+                "scheduler",
+                MiniMaxH3Scheduler(shift=12.0, stochastic_sampling=True),
+            ),
+            self.assertRaisesRegex(ValueError, "stochastic_sampling"),
+            scheduled_context(self.pipe, req, plan, {}),
+        ):
+            pass
+
+        # _lsp_enter_phase("dit") is called before prepare allocates on each step.
+        phases = []
+        self.pipe._lsp_enter_phase = lambda phase: phases.append(phase)
+        try:
+            self.run_hook(scheduled_guide(self.source, g, seed=42))
+        finally:
+            del self.pipe._lsp_enter_phase
+        self.assertEqual(phases, ["dit"] * self.cap.steps)
 
         # Also works when combined with a partial spatial_mask inside holes.
         spatial = torch.zeros(16, 24, dtype=torch.bool)

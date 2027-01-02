@@ -9,29 +9,10 @@ import torch.nn.functional as F
 from pydantic import Field, model_validator
 
 from .camera import subject_mask
-from .contracts import MODELS, Contract, Model, Unit
+from .contracts import Contract, Unit, is_h3
 from .motion import track_centroids
 from .ops import center, checked, frame_end
 from .transport import FeatureTransport, _translate
-
-
-def _is_h3_frames(frames: int) -> bool:
-    return type(frames) is int and 124 <= frames <= 345 and (frames - 5) % 17 == 0
-
-
-def _is_h3_model(model: Model) -> bool:
-    base = MODELS["minimax-h3"]
-    return (
-        isinstance(model, Model)
-        and model.id == base.id
-        and model.revision == base.revision
-        and model.adapter == base.adapter
-        and model.layout == base.layout
-        and model.scheduler == base.scheduler
-        and model.license == base.license
-        and model.hook == base.hook
-        and _is_h3_frames(model.frames)
-    )
 
 
 def _rgb(value):
@@ -236,7 +217,7 @@ def auto_repair(
     _limits(iterations, max_delta)
     if (
         not isinstance(sample, Sample)
-        or not _is_h3_model(sample.model)
+        or not is_h3(sample.model)
         or sample.grid.dtype not in (torch.float32, torch.float16, torch.bfloat16)
     ):
         raise ValueError("expected a MiniMax H3 sample")

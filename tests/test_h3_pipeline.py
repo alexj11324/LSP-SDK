@@ -278,6 +278,13 @@ class H3PipelineTests(unittest.TestCase):
         ):
             self.sample(None)
 
+    def test_generate_rejects_non_h3_frame_count(self):
+        bad_model = self.cap.model.model_copy(update={"frames": 125})
+        bad_cap = self.cap.model_copy(update={"model": bad_model})
+        bad_req = self.request.model_copy(update={"capability": bad_cap})
+        with self.assertRaisesRegex(ValueError, "unsupported MiniMax-H3 frame count"):
+            generate(self.runtime.adapter.pipe, bad_req, lambda *args: {})
+
     def test_saved_clip_reopens_after_intervention_window(self):
         from lsp.shot import read_clip
 

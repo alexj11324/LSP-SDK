@@ -1,0 +1,481 @@
+"""Offline unit tests for scripts/verify_h3.py and CI/Mergify regex alignment."""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import imageio_ffmpeg
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "verify_h3.py"
+HARBOR = ROOT / "docs" / "assets" / "harbor.mp4"
+
+
+def _load_verify_h3():
+    spec = importlib.util.spec_from_file_location("lsp_verify_h3_script", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+verify_h3 = _load_verify_h3()
+
+
+def _write_mp4(
+    dest: Path,
+    frames: np.ndarray,
+    *,
+    fps: int = 24,
+    audio_pcm: np.ndarray | None = None,
+    sample_rate: int = 32000,
+) -> Path:
+    """Encode an RGB uint8 THWC array with optional stereo float32 audio into an MP4."""
+    _t, h, w, c = frames.shape
+    assert c == 3 and frames.dtype == np.uint8
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    raw_video = np.ascontiguousarray(frames).tobytes()
+    if audio_pcm is None:
+        cmd = [
+            exe,
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-xerror",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            str(fps),
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "14",
+            "-pix_fmt",
+            "yuv420p",
+            str(dest),
+        ]
+        subprocess.run(cmd, input=raw_video, check=True)
+        return dest
+
+    wav_path = dest.with_suffix(".pcm")
+    audio_f32 = np.ascontiguousarray(audio_pcm.T, dtype="<f4")
+    wav_path.write_bytes(audio_f32.tobytes())
+    try:
+        cmd = [
+            exe,
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-xerror",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            str(fps),
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(audio_pcm.shape[0]),
+            "-i",
+            str(wav_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "14",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            str(dest),
+        ]
+        subprocess.run(cmd, input=raw_video, check=True)
+    finally:
+        wav_path.unlink(missing_ok=True)
+    return dest
+
+
+def _smooth_video(frames: int = 24, width: int = 384, height: int = 256) -> np.ndarray:
+    """Natural-contrast textured scene with smooth camera pan (zero strobe, rich dynamic range)."""
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    out = np.empty((frames, height, width, 3), dtype=np.uint8)
+    for idx in range(frames):
+        shift = idx * 3.0
+        x = xx + shift
+        r = 120.0 + 70.0 * np.sin(2.0 * math.pi * x / 160.0) * np.cos(
+            2.0 * math.pi * yy / 128.0
+        )
+        g = 115.0 + 60.0 * np.cos(2.0 * math.pi * x / 140.0 + 0.5)
+        b = 110.0 + 65.0 * np.sin(2.0 * math.pi * yy / 96.0 + idx * 0.08)
+        out[idx, ..., 0] = np.clip(r, 15, 240).astype(np.uint8)
+        out[idx, ..., 1] = np.clip(g, 15, 240).astype(np.uint8)
+        out[idx, ..., 2] = np.clip(b, 15, 240).astype(np.uint8)
+    return out
+
+
+def _clean_stereo_audio(frames: int = 24, fps: int = 24, sr: int = 32000) -> np.ndarray:
+    n = round(frames * sr / fps)
+    t = np.arange(n, dtype=np.float32) / sr
+    left = 0.25 * np.sin(2.0 * math.pi * 330.0 * t)
+    right = 0.20 * np.cos(2.0 * math.pi * 440.0 * t)
+    return np.stack([left, right], axis=0)
+
+
+class VerifyH3QualityGateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_probe_streams_works_without_ffprobe_and_fails_closed_on_corrupt(self):
+        clean = _write_mp4(
+            self.tmp / "clean.mp4",
+            _smooth_video(24),
+            audio_pcm=_clean_stereo_audio(24),
+        )
+        # Even with PATH cleared so system ffprobe cannot be found, _probe_streams works via bundled ffmpeg.
+        with patch.dict(os.environ, {"PATH": ""}, clear=False):
+            info = verify_h3._probe_streams(clean)
+        self.assertTrue(info["probed"])
+        self.assertTrue(info["has_audio"])
+        self.assertEqual(info["video"]["width"], 384)
+        self.assertEqual(info["video"]["height"], 256)
+        self.assertEqual(info["video"]["nb_frames"], 24)
+        self.assertEqual(info["audio"]["channels"], 2)
+        self.assertEqual(info["audio"]["sample_rate"], 32000)
+
+        corrupt = self.tmp / "corrupt.mp4"
+        corrupt.write_bytes(b"corrupted bytes")
+        with self.assertRaises((ValueError, RuntimeError)):
+            verify_h3._probe_streams(corrupt)
+
+    def test_clean_video_with_audio_and_real_harbor_pass_quality_gate(self):
+        clean = _write_mp4(
+            self.tmp / "clean.mp4",
+            _smooth_video(24),
+            audio_pcm=_clean_stereo_audio(24),
+        )
+        gate = verify_h3._media_quality_gate(
+            clean, expected_frames=24, expected_size=(384, 256), expect_audio=True
+        )
+        self.assertTrue(gate["passed"], msg=gate["reasons"])
+        self.assertEqual(gate["reasons"], [])
+        self.assertTrue(gate["audio"]["passed"])
+        self.assertGreater(gate["audio"]["rms"], 0.1)
+        self.assertLess(gate["audio"]["clipping_fraction"], 0.01)
+
+        # Real repository H3 clip passes with expect_audio=False.
+        harbor_gate = verify_h3._media_quality_gate(
+            HARBOR, expected_frames=124, expected_size=(1344, 768), expect_audio=False
+        )
+        self.assertTrue(harbor_gate["passed"], msg=harbor_gate["reasons"])
+
+    def test_rejects_black_white_luma_strobe(self):
+        frames = _smooth_video(24)
+        # Pure monochrome (R==G==B) alternating black/white strobe — chroma-only detector would miss this!
+        for i in range(len(frames)):
+            val = 230 if i % 2 == 0 else 25
+            frames[i] = val
+            frames[i, :32, :32] = 128  # give non-zero spatial std
+        clip = _write_mp4(self.tmp / "luma_strobe.mp4", frames)
+        gate = verify_h3._media_quality_gate(
+            clip, expected_frames=24, expected_size=(384, 256), expect_audio=False
+        )
+        self.assertFalse(gate["passed"])
+        self.assertTrue(
+            any("luma strobe" in reason for reason in gate["reasons"]),
+            msg=gate["reasons"],
+        )
+
+    def test_rejects_chroma_strobe_blobs(self):
+        frames = _smooth_video(24)
+        # Alternate green/magenta in a coarse 8x8 patch.
+        for i in range(len(frames)):
+            if i % 2 == 0:
+                frames[i, 0:64, 0:96] = (220, 40, 220)
+            else:
+                frames[i, 0:64, 0:96] = (40, 220, 40)
+        clip = _write_mp4(self.tmp / "chroma_strobe.mp4", frames)
+        gate = verify_h3._media_quality_gate(
+            clip, expected_frames=24, expected_size=(384, 256), expect_audio=False
+        )
+        self.assertFalse(gate["passed"])
+        self.assertTrue(
+            any("chroma strobe" in reason for reason in gate["reasons"]),
+            msg=gate["reasons"],
+        )
+
+    def test_rejects_frozen_and_black_videos_and_wrong_shape(self):
+        base = _smooth_video(24)
+        frozen = np.broadcast_to(base[:1], base.shape).copy()
+        frozen_mp4 = _write_mp4(self.tmp / "frozen.mp4", frozen)
+        gate_frozen = verify_h3._media_quality_gate(
+            frozen_mp4, expected_frames=24, expected_size=(384, 256), expect_audio=False
+        )
+        self.assertFalse(gate_frozen["passed"])
+        self.assertTrue(
+            any("frozen" in reason for reason in gate_frozen["reasons"]),
+            msg=gate_frozen["reasons"],
+        )
+
+        black = np.zeros((24, 256, 384, 3), dtype=np.uint8)
+        black_mp4 = _write_mp4(self.tmp / "black.mp4", black)
+        gate_black = verify_h3._media_quality_gate(
+            black_mp4, expected_frames=24, expected_size=(384, 256), expect_audio=False
+        )
+        self.assertFalse(gate_black["passed"])
+        self.assertTrue(
+            any(
+                "black" in reason or "dynamic range" in reason
+                for reason in gate_black["reasons"]
+            ),
+            msg=gate_black["reasons"],
+        )
+
+        # Wrong frame count / size rejected.
+        clean = _write_mp4(self.tmp / "size_check.mp4", base)
+        wrong_count = verify_h3._media_quality_gate(
+            clean, expected_frames=124, expected_size=(384, 256), expect_audio=False
+        )
+        self.assertFalse(wrong_count["passed"])
+        self.assertTrue(any("frame count" in r for r in wrong_count["reasons"]))
+
+        wrong_size = verify_h3._media_quality_gate(
+            clean, expected_frames=24, expected_size=(1344, 768), expect_audio=False
+        )
+        self.assertFalse(wrong_size["passed"])
+        self.assertTrue(any("size mismatch" in r for r in wrong_size["reasons"]))
+
+    def test_audio_qa_rejects_missing_silent_clipped_and_short_audio(self):
+        vid = _smooth_video(24)
+
+        # 1. Missing audio when expected.
+        no_audio = _write_mp4(self.tmp / "no_audio.mp4", vid)
+        g_missing = verify_h3._media_quality_gate(
+            no_audio, expected_frames=24, expected_size=(384, 256), expect_audio=True
+        )
+        self.assertFalse(g_missing["passed"])
+        self.assertTrue(
+            any("audio stream is missing" in r for r in g_missing["reasons"])
+        )
+
+        # 2. All-zero silent audio.
+        silent_pcm = np.zeros((2, 32000), dtype=np.float32)
+        silent_mp4 = _write_mp4(self.tmp / "silent.mp4", vid, audio_pcm=silent_pcm)
+        g_silent = verify_h3._media_quality_gate(
+            silent_mp4, expected_frames=24, expected_size=(384, 256), expect_audio=True
+        )
+        self.assertFalse(g_silent["passed"])
+        self.assertTrue(any("silence floor" in r for r in g_silent["reasons"]))
+
+        # 3. Heavily clipped audio (>= 1% clipped samples).
+        t = np.arange(32000, dtype=np.float32) / 32000
+        clipped_pcm = np.stack(
+            [np.sign(np.sin(2.0 * math.pi * 220.0 * t)) * 1.0] * 2, axis=0
+        ).astype(np.float32)
+        clipped_mp4 = _write_mp4(self.tmp / "clipped.mp4", vid, audio_pcm=clipped_pcm)
+        g_clipped = verify_h3._media_quality_gate(
+            clipped_mp4, expected_frames=24, expected_size=(384, 256), expect_audio=True
+        )
+        self.assertFalse(g_clipped["passed"])
+        self.assertTrue(any("clipping" in r for r in g_clipped["reasons"]))
+
+        # 4. Duration mismatch > 100 ms (0.5s audio for 1.0s video).
+        short_pcm = _clean_stereo_audio(12)
+        short_mp4 = _write_mp4(self.tmp / "short_audio.mp4", vid, audio_pcm=short_pcm)
+        g_short = verify_h3._media_quality_gate(
+            short_mp4, expected_frames=24, expected_size=(384, 256), expect_audio=True
+        )
+        self.assertFalse(g_short["passed"])
+        self.assertTrue(any("duration" in r for r in g_short["reasons"]))
+
+
+class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
+    def test_steps_cli_guardrail(self):
+        # 0 (VAE isolation) and >= 16 (acceptance) are allowed.
+        verify_h3._validate_steps_arg(0, allow_smoke=False)
+        verify_h3._validate_steps_arg(16, allow_smoke=False)
+        verify_h3._validate_steps_arg(30, allow_smoke=False)
+
+        # Under-sampled 1..15 steps rejected unless --allow-smoke is explicitly passed.
+        for bad in (1, 4, 8, 15):
+            with self.assertRaisesRegex(ValueError, "allow-smoke"):
+                verify_h3._validate_steps_arg(bad, allow_smoke=False)
+            verify_h3._validate_steps_arg(bad, allow_smoke=True)
+
+        # Negative or > 50 always rejected.
+        for invalid in (-1, 51):
+            with self.assertRaises(ValueError):
+                verify_h3._validate_steps_arg(invalid, allow_smoke=True)
+
+        # Verify main() rejects --steps 4 BEFORE probing media or loading weights.
+        with (
+            patch.object(
+                verify_h3,
+                "_probe_streams",
+                side_effect=AssertionError("should fail early"),
+            ),
+            self.assertRaisesRegex(ValueError, "allow-smoke"),
+        ):
+            verify_h3.main(
+                [
+                    "--source",
+                    str(HARBOR),
+                    "--box",
+                    "0.1",
+                    "0.1",
+                    "0.2",
+                    "0.2",
+                    "--output",
+                    "/tmp/unused",
+                    "--steps",
+                    "4",
+                ]
+            )
+
+    def test_runtime_integrity_checks_weights_and_event_count(self):
+        h = "a" * 64
+        ok_zero = SimpleNamespace(
+            metrics={"encoder": {"weights_before": h, "weights_after": h}}
+        )
+        self.assertTrue(verify_h3._check_runtime_integrity(ok_zero, steps=0)["passed"])
+
+        ok_steps = SimpleNamespace(
+            metrics={
+                "weights_before": h,
+                "weights_after": h,
+                "encoder": {"weights_before": h, "weights_after": h},
+                "events": [{"step": i} for i in range(16)],
+            }
+        )
+        self.assertTrue(
+            verify_h3._check_runtime_integrity(ok_steps, steps=16)["passed"]
+        )
+
+        # Mismatched weights fail.
+        bad_weights = SimpleNamespace(
+            metrics={
+                "weights_before": h,
+                "weights_after": "b" * 64,
+                "events": [{"step": i} for i in range(16)],
+            }
+        )
+        self.assertFalse(
+            verify_h3._check_runtime_integrity(bad_weights, steps=16)["passed"]
+        )
+
+        # Wrong denoising event count fails.
+        bad_events = SimpleNamespace(
+            metrics={
+                "weights_before": h,
+                "weights_after": h,
+                "events": [{"step": 0}],
+            }
+        )
+        self.assertFalse(
+            verify_h3._check_runtime_integrity(bad_events, steps=16)["passed"]
+        )
+
+    def test_make_comparison_uses_hardened_flags_and_preserves_single_audio_track(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        src = _write_mp4(
+            tmp / "src.mp4", _smooth_video(24), audio_pcm=_clean_stereo_audio(24)
+        )
+        edt = _write_mp4(
+            tmp / "edt.mp4", _smooth_video(24), audio_pcm=_clean_stereo_audio(24)
+        )
+        out = tmp / "review" / "compare.mp4"
+
+        seen_cmds: list[list[str]] = []
+        real_run = subprocess.run
+
+        def spy_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=spy_run):
+            verify_h3._make_comparison(src, edt, out)
+        self.assertTrue(out.is_file())
+        cmp_cmd = seen_cmds[-1]
+        self.assertIn("-protocol_whitelist", cmp_cmd)
+        self.assertIn("-enable_drefs", cmp_cmd)
+        self.assertIn("-xerror", cmp_cmd)
+        self.assertIn("-shortest", cmp_cmd)
+        self.assertEqual(cmp_cmd.count("-f"), 2)
+        self.assertEqual(cmp_cmd.count("mov"), 2)
+        probed = verify_h3._probe_streams(out)
+        self.assertTrue(probed["has_audio"])
+        self.assertEqual(probed["video"]["width"], 768)
+        self.assertEqual(probed["video"]["height"], 256)
+
+    def test_mergify_and_ci_paths_are_aligned_without_deadlock(self):
+        mergify_text = (ROOT / ".mergify.yml").read_text(encoding="utf-8")
+        ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+
+        m = re.search(r"files ~= (.+)", mergify_text)
+        self.assertIsNotNone(m)
+        assert m is not None
+        pattern = re.compile(m.group(1).strip())
+
+        # Code, tests, scripts, examples (including README), workflows, and pyproject.toml MUST match.
+        for path in (
+            "pyproject.toml",
+            "src/lsp/audio.py",
+            "tests/test_audio.py",
+            "scripts/verify_h3.py",
+            "examples/move_ball.py",
+            "examples/move-object/README.md",
+            ".github/workflows/ci.yml",
+        ):
+            self.assertIsNotNone(pattern.search(path), msg=f"expected match: {path}")
+
+        # Root docs and docs/ must NOT trigger required CI gate in Mergify.
+        for path in (
+            "README.md",
+            "AGENTS.md",
+            "docs/goals.md",
+            "pyproject.toml.bak",
+        ):
+            self.assertIsNone(pattern.search(path), msg=f"unexpected match: {path}")
+
+        # CI must NOT ignore '**/*.md' (which would deadlock examples/**/*.md) and must lint examples.
+        self.assertNotIn("'**/*.md'", ci_text)
+        self.assertIn("'*.md'", ci_text)
+        self.assertIn("ruff check src tests scripts examples", ci_text)
+        self.assertIn("ruff format --check src tests scripts examples", ci_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

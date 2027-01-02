@@ -23,8 +23,11 @@ from lsp.audio import (
     load_audio_latents,
     mux_audio,
     read_audio,
+    read_regular_bytes,
     save_audio_latents,
+    write_private_exclusive,
 )
+from lsp.contracts import h3_audio_latents, h3_audio_samples
 from lsp.runtime import Result
 
 CLIP = Path(__file__).resolve().parents[1] / "docs" / "assets" / "harbor.mp4"
@@ -288,6 +291,78 @@ class AudioTests(unittest.TestCase):
             join_audio((None, None), (None, None), cut=24, overlap=12, fps=24),
             (None, None),
         )
+
+    def test_h3_audio_samples_contract_and_join_audio_smooth_short_tail(self):
+        import torch
+
+        valid_frames = [17 * n + 5 for n in range(7, 21)]
+        self.assertEqual(len(valid_frames), 14)
+        for frames in valid_frames:
+            self.assertEqual(h3_audio_samples(frames), h3_audio_latents(frames) * 800)
+        self.assertEqual(h3_audio_samples(124), 165600)
+        self.assertEqual(h3_audio_samples(158), 210400)
+        with self.assertRaises(ValueError):
+            h3_audio_samples(125)
+
+        # F=158 (F % 3 == 2): H3 audio decode has 210,400 samples while cut=158 wants 210,667
+        # (267-sample = 8.34 ms gap < 15 ms). join_audio must smoothly bridge without dropping to 0.
+        prefix = torch.full((2, 210400), 0.5, dtype=torch.float32)
+        tail = torch.full((2, 210400), 0.25, dtype=torch.float32)
+        joined, rate = join_audio(
+            (prefix, 32000), (tail, 32000), cut=158, overlap=22, fps=24
+        )
+        self.assertEqual(rate, 32000)
+        stop = round(158 * 32000 / 24)
+        bridge = joined[:, 210400:stop]
+        self.assertEqual(bridge.shape, (2, 267))
+        # Must NOT drop to 0.0 (hard silence click); stays smoothly between 0.25 and 0.5.
+        self.assertGreaterEqual(float(bridge.min().item()), 0.249)
+        self.assertLessEqual(float(bridge.max().item()), 0.501)
+        seam = joined[:, 210398 : stop + 2]
+        max_step_jump = float((seam[:, 1:] - seam[:, :-1]).abs().max().item())
+        self.assertLess(max_step_jump, 0.01)
+
+        # Long shortfalls (>= 15 ms) still zero-pad genuine silence spans.
+        short_prefix = torch.full((2, 32000), 0.5, dtype=torch.float32)
+        long_joined, _ = join_audio(
+            (short_prefix, 32000), (tail, 32000), cut=48, overlap=0, fps=24
+        )
+        self.assertEqual(float(long_joined[:, 32000:64000].abs().max().item()), 0.0)
+
+    def test_write_private_exclusive_is_atomic_and_read_regular_bytes_enforces_cap(
+        self,
+    ):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target = root / "artifact.bin"
+        digest = write_private_exclusive(target, b"hello world")
+        self.assertEqual(digest, hashlib.sha256(b"hello world").hexdigest())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(read_regular_bytes(target, max_bytes=11), b"hello world")
+        with self.assertRaisesRegex(ValueError, "maximum size"):
+            read_regular_bytes(target, max_bytes=10)
+        with self.assertRaises(ValueError):
+            read_regular_bytes(target, max_bytes=0)
+
+        # Reject existing file, existing symlink, and dangling symlink without leaving temp files.
+        with self.assertRaises(FileExistsError):
+            write_private_exclusive(target, b"overwrite")
+        self.assertEqual(target.read_bytes(), b"hello world")
+
+        existing_link = root / "existing_link.bin"
+        existing_link.symlink_to(target)
+        with self.assertRaises(FileExistsError):
+            write_private_exclusive(existing_link, b"via-link")
+        self.assertEqual(target.read_bytes(), b"hello world")
+
+        dangling = root / "dangling_link.bin"
+        dangling.symlink_to(root / "never_created.bin")
+        with self.assertRaises(FileExistsError):
+            write_private_exclusive(dangling, b"via-dangling")
+        self.assertFalse((root / "never_created.bin").exists())
+
+        # No leaked .lsp-tmp-* files remain after success or failure.
+        leftovers = [p.name for p in root.iterdir() if p.name.startswith(".lsp-tmp-")]
+        self.assertEqual(leftovers, [])
 
     @unittest.skipUnless(
         os.getenv("LSP_AUDIO_TEST_FILE"), "requires a local recording with audio"

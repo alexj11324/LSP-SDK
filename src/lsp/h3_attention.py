@@ -5,7 +5,7 @@ import numbers
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import torch
 from diffusers import MiniMaxH3Scheduler, MiniMaxH3Transformer3DModel
@@ -16,7 +16,7 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
 )
 
 from .contracts import TextCue
-from .ops import frame_end
+from .ops import frame_end, time_at
 
 _MAX_PATCH_TOKENS = 102 * 24 * 42
 _MAX_HISTORY = 101
@@ -671,19 +671,44 @@ def _as_xy_pair(point):
     return x, y, is_float
 
 
-def _scale_xy_points(xs, ys, *, any_float, height, width):
-    if any(x > 1.0 or y > 1.0 for x, y in zip(xs, ys, strict=True)):
+def _is_h3_latent_frames(frames: int) -> bool:
+    return 37 <= frames <= 102 and (frames - 2) % 5 == 0
+
+
+def _scale_xy_points(xs, ys, *, any_float, height, width, coord_space="normalized"):
+    if coord_space == "normalized":
+        if any(x > 1.0 or y > 1.0 for x, y in zip(xs, ys, strict=True)):
+            raise ValueError(
+                "normalized trajectory coordinates must lie in [0, 1]; "
+                "pass coord_space='patch' for patch indices"
+            )
+        return [
+            (float(x) * width - 0.5, float(y) * height - 0.5)
+            for x, y in zip(xs, ys, strict=True)
+        ]
+    if coord_space == "patch":
         if any(x > width - 1 or y > height - 1 for x, y in zip(xs, ys, strict=True)):
             raise ValueError("patch trajectory coordinates exceed the MiniMax-H3 grid")
         return [(float(x), float(y)) for x, y in zip(xs, ys, strict=True)]
-    if any_float:
-        return [
-            (float(x) * (width - 1), float(y) * (height - 1))
-            for x, y in zip(xs, ys, strict=True)
-        ]
-    if any(x > width - 1 or y > height - 1 for x, y in zip(xs, ys, strict=True)):
-        raise ValueError("patch trajectory coordinates exceed the MiniMax-H3 grid")
-    return [(float(x), float(y)) for x, y in zip(xs, ys, strict=True)]
+    if coord_space == "auto":
+        if any(x > 1.0 or y > 1.0 for x, y in zip(xs, ys, strict=True)):
+            if any(
+                x > width - 1 or y > height - 1 for x, y in zip(xs, ys, strict=True)
+            ):
+                raise ValueError(
+                    "patch trajectory coordinates exceed the MiniMax-H3 grid"
+                )
+            return [(float(x), float(y)) for x, y in zip(xs, ys, strict=True)]
+        if any_float:
+            return [
+                (float(x) * width - 0.5, float(y) * height - 0.5)
+                for x, y in zip(xs, ys, strict=True)
+            ]
+        raise ValueError(
+            "ambiguous integer coordinates in [0, 1]; "
+            "specify coord_space='patch' or coord_space='normalized'"
+        )
+    raise ValueError("coord_space must be 'normalized', 'patch', or 'auto'")
 
 
 def _interp_uniform(pts, frames):
@@ -692,9 +717,10 @@ def _interp_uniform(pts, frames):
         return torch.tensor([pts[0]] * frames, dtype=torch.float64)
     if n == frames:
         return torch.tensor(pts, dtype=torch.float64)
+    clock = "h3_latent" if _is_h3_latent_frames(frames) else "uniform"
     out = []
     for frame in range(frames):
-        pos = (frame / (frames - 1)) * (n - 1)
+        pos = time_at(frame, frames, clock=clock) * (n - 1)
         lo = math.floor(pos)
         hi = min(lo + 1, n - 1)
         frac = pos - lo
@@ -713,23 +739,26 @@ def _interp_timed(ts, pts, *, any_float_t, frames):
         if idx > 0 and ti <= ts[idx - 1]:
             raise ValueError("trajectory timestamps must be strictly increasing")
     if all(ti <= 1.0 for ti in ts) and any_float_t:
-        t_frames = [float(ti) * (frames - 1) for ti in ts]
+        clock = "h3_latent" if _is_h3_latent_frames(frames) else "uniform"
+        t_targets = [float(ti) for ti in ts]
+        query_times = [time_at(frame, frames, clock=clock) for frame in range(frames)]
     else:
         if any(ti > frames - 1 for ti in ts):
             raise ValueError("trajectory frame timestamps exceed latent frame count")
-        t_frames = [float(ti) for ti in ts]
+        t_targets = [float(ti) for ti in ts]
+        query_times = [float(frame) for frame in range(frames)]
     out = []
     seg = 0
-    for frame in range(frames):
-        if len(t_frames) == 1 or frame <= t_frames[0]:
+    for q_t in query_times:
+        if len(t_targets) == 1 or q_t <= t_targets[0]:
             out.append(pts[0])
-        elif frame >= t_frames[-1]:
+        elif q_t >= t_targets[-1]:
             out.append(pts[-1])
         else:
-            while seg + 1 < len(t_frames) and t_frames[seg + 1] < frame:
+            while seg + 1 < len(t_targets) and t_targets[seg + 1] < q_t:
                 seg += 1
-            t0, t1 = t_frames[seg], t_frames[seg + 1]
-            frac = (frame - t0) / (t1 - t0)
+            t0, t1 = t_targets[seg], t_targets[seg + 1]
+            frac = (q_t - t0) / (t1 - t0)
             x = (1.0 - frac) * pts[seg][0] + frac * pts[seg + 1][0]
             y = (1.0 - frac) * pts[seg][1] + frac * pts[seg + 1][1]
             out.append((x, y))
@@ -878,7 +907,7 @@ def _extract_raw_path(raw_path):
     raise ValueError("unsupported trajectory path format")
 
 
-def _resolve_path(parsed_path, grid_shape):
+def _resolve_path(parsed_path, grid_shape, *, coord_space="normalized"):
     frames, height, width = grid_shape
     kind = parsed_path[0]
     if kind == "callable":
@@ -889,14 +918,35 @@ def _resolve_path(parsed_path, grid_shape):
             xs.append(x)
             ys.append(y)
             any_float = any_float or is_float
-        pts = _scale_xy_points(xs, ys, any_float=any_float, height=height, width=width)
+        pts = _scale_xy_points(
+            xs,
+            ys,
+            any_float=any_float,
+            height=height,
+            width=width,
+            coord_space=coord_space,
+        )
         return torch.tensor(pts, dtype=torch.float64)
     if kind == "uniform":
         _, xs, ys, any_float = parsed_path
-        pts = _scale_xy_points(xs, ys, any_float=any_float, height=height, width=width)
+        pts = _scale_xy_points(
+            xs,
+            ys,
+            any_float=any_float,
+            height=height,
+            width=width,
+            coord_space=coord_space,
+        )
         return _interp_uniform(pts, frames)
     _, ts, xs, ys, any_float_t, any_float_xy = parsed_path
-    pts = _scale_xy_points(xs, ys, any_float=any_float_xy, height=height, width=width)
+    pts = _scale_xy_points(
+        xs,
+        ys,
+        any_float=any_float_xy,
+        height=height,
+        width=width,
+        coord_space=coord_space,
+    )
     return _interp_timed(ts, pts, any_float_t=any_float_t, frames=frames)
 
 
@@ -979,7 +1029,14 @@ def _max_group_bias(key_coord_groups, active_biases_cpu):
 
 
 def _compile_trajectory_plan(
-    group_specs, grid_shape, *, history, sigma_patch, attn_dtype, limits
+    group_specs,
+    grid_shape,
+    *,
+    history,
+    sigma_patch,
+    attn_dtype,
+    limits,
+    coord_space="normalized",
 ):
     frames, height, width = grid_shape
     if history >= frames:
@@ -998,7 +1055,7 @@ def _compile_trajectory_plan(
             raise ValueError("keys mask spatial shape does not match MiniMax-H3 grid")
         if any(y >= height or x >= width for _, y, x in coords):
             raise ValueError("key coordinates exceed the MiniMax-H3 patch grid")
-        traj = _resolve_path(parsed_path, grid_shape)
+        traj = _resolve_path(parsed_path, grid_shape, coord_space=coord_space)
         strengths = _resolve_strength(
             raw_strength, frames=frames, history=history, limits=limits
         )
@@ -1046,6 +1103,7 @@ def trajectory_attention(
     min_sigma=0.0,
     history=1,
     shape=None,
+    coord_space: Literal["normalized", "patch", "auto"] = "normalized",
 ):
     """Apply a continuous trajectory-following Gaussian attention bias in MiniMax-H3.
 
@@ -1055,11 +1113,15 @@ def trajectory_attention(
     where ``d`` is Euclidean patch distance to ``path[t]``. Supports multi-frame
     ``history > 1`` both with and without FL2VA keyframes (resolving frame 0 from
     condition rows when present and frames ``1..history-1`` from generated rows).
-    Yields a list of ``AttentionEvent(step, layer, active_queries, max_bias, sigma)``.
+    ``coord_space`` defaults to ``"normalized"`` (mapping ``[0, 1]`` to cell centers
+    ``x * width - 0.5``); pass ``"patch"`` for patch indices or ``"auto"`` for
+    unambiguous backward compatibility. Yields ``AttentionEvent`` records.
     """
     model, scheduler, layers, attn_dtype, limits = _validate_h3_pipe(
         pipe, layers, start, stop
     )
+    if coord_space not in ("normalized", "patch", "auto"):
+        raise ValueError("coord_space must be 'normalized', 'patch', or 'auto'")
     min_sigma = _validate_min_sigma(min_sigma)
     if not _is_real_number(sigma_patch) or sigma_patch <= 0.0:
         raise ValueError("sigma_patch must be a positive finite number")
@@ -1111,6 +1173,7 @@ def trajectory_attention(
             sigma_patch=sigma_patch,
             attn_dtype=attn_dtype,
             limits=limits,
+            coord_space=coord_space,
         )
         if inferred_shape is not None
         else None
@@ -1156,6 +1219,7 @@ def trajectory_attention(
                 sigma_patch=sigma_patch,
                 attn_dtype=attn_dtype,
                 limits=limits,
+                coord_space=coord_space,
             )
         step_active = False
         active_rows = None

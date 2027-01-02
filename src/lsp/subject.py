@@ -285,8 +285,20 @@ class Subject:
 
     def plan(self, camera=None, *, disparity=None):
         """Compile the screen-space input. Camera motion never clips an intermediate path."""
+        if self.size == (1344, 768):
+            resolution = "1344x768"
+        elif self.size == (384, 256):
+            resolution = "384x256"
+        else:
+            raise ValueError(
+                f"unsupported H3 resolution {self.size}; expected (384, 256) or (1344, 768)"
+            )
         if self.mode == "remove":
-            return Inputs(prompt=self.name, target_region=self._box())
+            return Inputs(
+                prompt=self.name,
+                target_region=self._box(),
+                resolution=resolution,
+            )
         path = self.path
         scales = self._scales
         if camera is not None and self._space == "scene":
@@ -309,7 +321,7 @@ class Subject:
             target_region=self._box(),
             path=path,
             framing=self._framing,
-            resolution="1344x768" if self.size == (1344, 768) else "384x256",
+            resolution=resolution,
             angles=self._angles,
             scales=scales,
             goal=self.goal,

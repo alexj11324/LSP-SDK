@@ -7,7 +7,7 @@ merge_protections:
     description: All lint, offline unit tests, and minimal install checks must pass before merging into main
     if:
       - base = main
-      - files ~= ^(src|tests|scripts|examples|pyproject\.toml|\.github/workflows)/
+      - files ~= ^((src|tests|scripts|examples|\.github/workflows)/|pyproject\.toml$)
     success_conditions:
       - check-success = Lint & Format
       - check-success = Offline Unit Suite

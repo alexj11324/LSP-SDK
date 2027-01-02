@@ -1,6 +1,7 @@
 """Replayable H3 shot edits on an explicit local source."""
 
 import errno
+import gc
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ from .contracts import (
     is_h3,
     is_valid_h3_frames,
 )
+from .offload import _module_device, _vae_device, ensure_vae_onloaded
 from .ops import center
 from .runtime import Result, weights
 from .scene import Sample, decode, encode
@@ -212,7 +214,7 @@ def load_vae():
     root = snapshot_download(
         model.id, revision=model.revision, allow_patterns=["vae/*"]
     )
-    return (
+    vae = (
         AutoencoderKLMiniMaxH3.from_pretrained(
             Path(root) / "vae", torch_dtype=torch.float32, use_safetensors=True
         )
@@ -220,6 +222,9 @@ def load_vae():
         .requires_grad_(False)
         .to("cuda")
     )
+    vae._lsp_weights_source = {"repo": model.id, "revision": model.revision}
+    vae._lsp_int8_offload = False
+    return vae
 
 
 def _acquire_vae(runtime=None):
@@ -227,9 +232,7 @@ def _acquire_vae(runtime=None):
     pipe = getattr(getattr(runtime, "adapter", None), "pipe", None)
     existing = getattr(pipe, "vae", None)
     if existing is not None:
-        ensure = getattr(existing, "_lsp_ensure_onloaded", None)
-        if callable(ensure):
-            ensure()
+        ensure_vae_onloaded(existing)
         return existing, True
     return load_vae(), False
 
@@ -452,52 +455,64 @@ def _move_object(runtime, request, frames):
         protected = track_group(frames[:stop], _boxes(inputs.protect, inputs.size))[
             start:
         ]
-    vae, _ = _acquire_vae(runtime)
+    vae, reused = _acquire_vae(runtime)
+    vae_weights_source = getattr(vae, "_lsp_weights_source", None)
     components = SimpleNamespace(components={"vae": vae})
-    before = weights(components)
-    background = background_taps(
-        active,
-        matte if protected is None else np.maximum(matte, protected),
-        vae.encoder.conv_in,
-        offsets=inputs.camera_offsets or None,
-    )
-    mode = cap.program.mode or "move"
-    taps, target, support, motion = _object_layer(
-        inputs, matte, background, protected, mode
-    )
-    if not support.any():
-        raise ValueError("object is already on the requested path")
-    if mode == "copy":
-        # Hold both instances during local resampling.
-        keep = np.where(target.numpy() > 0, 0, matte)
-        protected = keep if protected is None else np.maximum(protected, keep)
-    draft = encode(
-        vae,
-        cap.model,
-        frames,
-        edit_features=within_window(taps, start, stop),
-        separate_time=True,
-    )
-    del taps, background
-    repair = cap.program.repair
-    release = None
-    if repair is not None:
-        release = motion_release(support, target, protected, start, len(frames), repair)
-    guided = release is not None and bool(release.any())
-    if not guided:
-        if getattr(getattr(runtime, "adapter", None), "pictures", ()):
-            raise ValueError("picture references require active denoising cells")
-        result = Result(decode(vae, draft), {}, cap.model.revision, draft)
+    try:
+        before = weights(components)
+        background = background_taps(
+            active,
+            matte if protected is None else np.maximum(matte, protected),
+            vae.encoder.conv_in,
+            offsets=inputs.camera_offsets or None,
+        )
+        mode = cap.program.mode or "move"
+        taps, target, support, motion = _object_layer(
+            inputs, matte, background, protected, mode
+        )
+        if not support.any():
+            raise ValueError("object is already on the requested path")
+        if mode == "copy":
+            # Hold both instances during local resampling.
+            keep = np.where(target.numpy() > 0, 0, matte)
+            protected = keep if protected is None else np.maximum(protected, keep)
+        draft = encode(
+            vae,
+            cap.model,
+            frames,
+            edit_features=within_window(taps, start, stop),
+            separate_time=True,
+        )
+        del taps, background
+        repair = cap.program.repair
+        release = None
         if repair is not None:
-            _record_repair_skipped(
-                result, "no unprotected motion cells", cap.selections
+            release = motion_release(
+                support, target, protected, start, len(frames), repair
             )
-    after = weights(components)
-    if before != after:
-        raise RuntimeError("VAE weights changed")
-    del vae, components
+        guided = release is not None and bool(release.any())
+        if not guided:
+            if getattr(getattr(runtime, "adapter", None), "pictures", ()):
+                raise ValueError("picture references require active denoising cells")
+            result = Result(decode(vae, draft), {}, cap.model.revision, draft)
+            if repair is not None:
+                _record_repair_skipped(
+                    result, "no unprotected motion cells", cap.selections
+                )
+        after = weights(components)
+        if before != after:
+            raise RuntimeError("VAE weights changed")
+    finally:
+        vae = None
+        components = None
+        if not reused:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     if guided:
         result = _guided(runtime, request, draft, release)
+    elif vae_weights_source is not None:
+        result.metrics.setdefault("weights_source", dict(vae_weights_source))
     result.metrics.update(
         edit="H3 encoder.conv_in object transport",
         aligned_background=bool(inputs.camera_offsets),
@@ -518,15 +533,24 @@ def _extend(runtime, request, source, frames, *, source_audio=(None, None)):
     audit = {}
     if source is None or start % 17:
         # Re-encode only when the chosen cut and the original temporal grid disagree.
-        vae, _ = _acquire_vae(runtime)
+        vae, reused = _acquire_vae(runtime)
         components = SimpleNamespace(components={"vae": vae})
-        before = weights(components)
-        clip = frames[start:end] + [frames[end - 1]] * (len(frames) - program.overlap)
-        source = encode(vae, request.capability.model, clip)
-        if before != weights(components):
-            raise RuntimeError("VAE weights changed")
-        audit["encoder"] = {"weights_before": before, "weights_after": before}
-        del vae, components
+        try:
+            before = weights(components)
+            clip = frames[start:end] + [frames[end - 1]] * (
+                len(frames) - program.overlap
+            )
+            source = encode(vae, request.capability.model, clip)
+            if before != weights(components):
+                raise RuntimeError("VAE weights changed")
+            audit["encoder"] = {"weights_before": before, "weights_after": before}
+        finally:
+            vae = None
+            components = None
+            if not reused:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         index = 0
     grid = torch.zeros_like(source.grid)
     grid[:, :, :count] = source.grid[:, :, index : index + count]
@@ -620,67 +644,126 @@ def _tracked(runtime, request, source, frames, offsets, capture):
     foreground, depth = analyze(frames, box, protect=protect)
     audit = {}
     repair = False
-    if not setting or source is None:
-        vae, _ = _acquire_vae(runtime)
-        components = SimpleNamespace(components={"vae": vae})
-        before = weights(components)
-        if source is None and cap.program.op != "reframe":
-            source = encode(vae, cap.model, frames)
-        if not setting:
-            source, camera, release = _camera(
-                request, source, frames, foreground, depth, vae, offsets, capture
-            )
-            repair = release is not None and bool(release.any())
-            if not repair:
-                if getattr(getattr(runtime, "adapter", None), "pictures", ()):
-                    raise ValueError(
-                        "picture references require active denoising cells"
+    vae = None
+    reused = False
+    vae_weights_source = None
+    try:
+        if not setting or source is None:
+            vae, reused = _acquire_vae(runtime)
+            vae_weights_source = getattr(vae, "_lsp_weights_source", None)
+            components = SimpleNamespace(components={"vae": vae})
+            try:
+                before = weights(components)
+                if source is None and cap.program.op != "reframe":
+                    source = encode(vae, cap.model, frames)
+                if not setting:
+                    source, camera, release = _camera(
+                        request,
+                        source,
+                        frames,
+                        foreground,
+                        depth,
+                        vae,
+                        offsets,
+                        capture,
                     )
-                result = Result([], camera, cap.model.revision, source)
-                if release is not None:
-                    _record_repair_skipped(
-                        result, "no exposed unprotected cells", cap.selections
-                    )
-                if not cap.program.refine_return:
-                    result._decoded(decode(vae, source))
-        after = weights(components)
-        if before != after:
-            raise RuntimeError("VAE weights changed")
-        audit = {"weights_before": before, "weights_after": after}
-        del components
+                    repair = release is not None and bool(release.any())
+                    if not repair:
+                        if getattr(getattr(runtime, "adapter", None), "pictures", ()):
+                            raise ValueError(
+                                "picture references require active denoising cells"
+                            )
+                        result = Result([], camera, cap.model.revision, source)
+                        if release is not None:
+                            _record_repair_skipped(
+                                result, "no exposed unprotected cells", cap.selections
+                            )
+                        if not cap.program.refine_return:
+                            result._decoded(decode(vae, source))
+                after = weights(components)
+                if before != after:
+                    raise RuntimeError("VAE weights changed")
+                audit = {"weights_before": before, "weights_after": after}
+            finally:
+                components = None
+                if setting or repair or not cap.program.refine_return:
+                    vae = None
+                    if not reused:
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+        if setting:
+            result = _setting(runtime, request, source, foreground)
+        elif repair:
+            result = _guided(runtime, request, source, release)
+            result.metrics.update(camera)
         if setting or repair:
-            del vae
-    if setting:
-        result = _setting(runtime, request, source, foreground)
-    elif repair:
-        result = _guided(runtime, request, source, release)
-        result.metrics.update(camera)
-    if setting or repair:
-        if audit:
-            result.metrics["encoder"] = audit
-    else:
-        result.metrics.update(audit)
-    if cap.program.refine_return:
-        from .refine import refine_return
+            if audit:
+                result.metrics["encoder"] = audit
+        else:
+            result.metrics.update(audit)
+            if vae_weights_source is not None:
+                result.metrics.setdefault("weights_source", dict(vae_weights_source))
+        if cap.program.refine_return:
+            from .refine import refine_return
 
-        if repair:
-            pipe = runtime.adapter.load()
-            ensure = getattr(pipe.vae, "_lsp_ensure_onloaded", None)
-            if getattr(pipe, "_lsp_offload_plan", None) is not None or callable(ensure):
-                if callable(ensure):
-                    ensure()
-                vae = pipe.vae
-            else:
-                pipe.transformer.to("cpu")
-                pipe.text_encoder.to("cpu")
-                vae = pipe.vae.to("cuda")
-        components = SimpleNamespace(components={"vae": vae})
-        before = weights(components)
-        result.sample, info = refine_return(vae, result.sample, frames)
-        result._decoded(decode(vae, result.sample))
-        if before != weights(components):
-            raise RuntimeError("VAE weights changed during return refinement")
-        result.metrics["return_refinement"] = info
+            moved_components = []
+            if repair:
+                pipe = runtime.adapter.load()
+                ensure = getattr(pipe.vae, "_lsp_ensure_onloaded", None)
+                manager = getattr(pipe, "_components_manager", None)
+                managed = (
+                    (
+                        manager is not None
+                        and getattr(manager, "_auto_offload_enabled", False)
+                    )
+                    or hasattr(pipe.vae, "_hf_hook")
+                    or hasattr(getattr(pipe, "transformer", None), "_hf_hook")
+                )
+                if getattr(pipe, "_lsp_offload_plan", None) is not None or callable(
+                    ensure
+                ):
+                    ensure_vae_onloaded(pipe.vae, backward=True)
+                    vae = pipe.vae
+                elif managed:
+                    # ComponentsManager auto-offload owns device placement; never raw .to("cpu").
+                    vae = pipe.vae
+                else:
+                    for attr in ("transformer", "text_encoder"):
+                        comp = getattr(pipe, attr, None)
+                        if isinstance(comp, torch.nn.Module):
+                            prev = _module_device(comp)
+                            if prev is not None and prev.type != "cpu":
+                                moved_components.append((comp, prev))
+                                comp.to("cpu")
+                    if moved_components and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    vae = pipe.vae
+                    prev_vae = _vae_device(vae)
+                    if prev_vae is not None and prev_vae.type != "cuda":
+                        moved_components.append((vae, prev_vae))
+                        vae.to("cuda")
+                reused = True
+            try:
+                components = SimpleNamespace(components={"vae": vae})
+                before = weights(components)
+                result.sample, info = refine_return(vae, result.sample, frames)
+                result._decoded(decode(vae, result.sample))
+                if before != weights(components):
+                    raise RuntimeError("VAE weights changed during return refinement")
+                result.metrics["return_refinement"] = info
+            finally:
+                components = None
+                for comp, prev in reversed(moved_components):
+                    comp.to(prev)
+                if moved_components and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+    finally:
+        if vae is not None and not reused:
+            vae = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     result.metrics.update(
         segmentation=SAM2_REVISION,
         depth=DEPTH_REVISION,

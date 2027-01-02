@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 
 from .community import community_only
-from .contracts import is_h3
+from .contracts import MODELS, is_h3
 from .keyframes import decode, parse_audio, parse_request
 from .runtime import Runtime
 from .support import capabilities, preflight
@@ -29,7 +29,10 @@ def handler(job):
         options = dict(images)
         if audio is not None:
             options["audio"] = audio
-        result = Runtime.local(spec.id, spec.revision, **options).execute(req)
+        if is_h3(spec) and spec.frames != MODELS["minimax-h3"].frames:
+            options["frames"] = spec.frames
+        with Runtime.local(spec.id, spec.revision, **options) as runtime:
+            result = runtime.execute(req)
         result.metrics["execution_plan"] = preflight(
             req,
             backend="runpod",

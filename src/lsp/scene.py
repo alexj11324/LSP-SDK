@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from .audio import read_regular_bytes, write_private_exclusive
 from .contracts import MODELS, Model, Program, is_h3
+from .offload import ensure_vae_onloaded
 from .ops import checked, region_mask
 
 
@@ -273,9 +274,7 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
     if len(frames) != model.frames or any(f.size != frames[0].size for f in frames):
         raise ValueError("expected a full sample with equal-sized frames")
     model.grid_shape(frames[0].size)
-    ensure = getattr(vae, "_lsp_ensure_onloaded", None)
-    if callable(ensure):
-        ensure()
+    ensure_vae_onloaded(vae)
     vae.eval().requires_grad_(False)
     from torchvision.transforms.functional import pil_to_tensor
 
@@ -286,9 +285,9 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
     h3 = is_h3(model)
     if h3:
         mean, std = _pixel_stats(pixels)
-        pixels = (pixels / 255 - mean) / std
+        pixels.div_(255).sub_(mean).div_(std)
     else:
-        pixels = pixels / 127.5 - 1
+        pixels.div_(127.5).sub_(1)
     if separate_time and edit_features is None:
         raise ValueError("separate_time needs a feature editor")
     if isinstance(edit_features, tuple) and (
@@ -297,6 +296,7 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
         or not all(map(callable, edit_features))
     ):
         raise ValueError("expected a separate editor for each of three time taps")
+    tiles = None
     if h3 and edit_features is not None:
         # Pad once as H3 would, so the hooks can share the encoder's pixel storage.
         pad = -len(frames) % vae.config.clip_length
@@ -336,11 +336,13 @@ def encode(vae, model, frames, *, edit_features=None, separate_time=False):
     finally:
         if handle is not None:
             handle.remove()
+        if tiles is not None:
+            tiles.close()
     if edit_features is not None and offset != len(frames):
         raise RuntimeError("unsupported VAE chunking")
     mean = z.new_tensor(vae.config.latents_mean).view(1, -1, 1, 1, 1)
     std = z.new_tensor(vae.config.latents_std).view(1, -1, 1, 1, 1)
-    z = (z - mean) / std
+    z = (z - mean).div_(std)
     if model.frames == 1:
         z = F.pixel_unshuffle(z.squeeze(2), 2).unsqueeze(2)
     return Sample(model, z)
@@ -351,9 +353,7 @@ def decode(vae, sample):
     """Decode normalized source latents without loading a denoiser."""
     from torchvision.transforms.functional import to_pil_image
 
-    ensure = getattr(vae, "_lsp_ensure_onloaded", None)
-    if callable(ensure):
-        ensure()
+    ensure_vae_onloaded(vae)
     z = sample.grid.to(device=vae.device, dtype=vae.dtype)
     if sample.model.frames == 1:
         z = F.pixel_shuffle(z.squeeze(2), 2).unsqueeze(2)
@@ -366,10 +366,13 @@ def decode(vae, sample):
     ):
         raise ValueError("invalid decoded media")
     if is_h3(sample.model):
+        rgb = rgb.float()
         mean, std = _pixel_stats(rgb)
-        rgb = (rgb.float() * std + mean).clamp(0, 1).mul(255).round().byte()
+        rgb.mul_(std).add_(mean).clamp_(0, 1).mul_(255).round_()
+        rgb = rgb.byte()
     else:
-        rgb = ((rgb.float() + 1) / 2).clamp(0, 1)
+        rgb = rgb.float()
+        rgb.add_(1).div_(2).clamp_(0, 1)
     return [to_pil_image(frame) for frame in rgb[0].cpu().unbind(1)]
 
 
@@ -398,10 +401,7 @@ def _h3_stem_tiles(vae, pixels, edit, separate_time):
         if separate_time:
             bank = _edit_temporal_taps(stem, clip, edit, offset=offset, delta_only=True)
         else:
-            # Call forward directly so this whole-canvas stem doesn't re-enter the tile hook.
-            raw = stem.forward(clip)
-            bank = checked(raw, edit(raw.clone(), offset)) - raw
-            del raw
+            bank = _edit_stem_chunked(stem, clip, edit, offset=offset)
         for y, tile_h in zip(ys, heights):
             for x, tile_w in zip(xs, widths):
                 tile = bank[..., y : y + tile_h, x : x + tile_w]
@@ -416,6 +416,87 @@ def _h3_stem_tiles(vae, pixels, edit, separate_time):
 
 
 _STEM_CHUNK_ELEMENTS = 16 * 1024**2
+
+
+def _edit_stem_chunked(stem, clip, edit, *, offset=0):
+    """Chunk separate_time=False stem edits along T with host staging to cap peak GPU VRAM."""
+    count = clip.shape[2]
+    per_frame = clip.shape[0] * stem.out_channels * clip.shape[-2] * clip.shape[-1]
+    span = min(count, max(1, _STEM_CHUNK_ELEMENTS // per_frame))
+    device = "cpu" if per_frame > _STEM_CHUNK_ELEMENTS else clip.device
+    temporal_pad = getattr(stem, "temporal_padding", None)
+    can_causal_chunk = (
+        temporal_pad is not None
+        and getattr(stem, "stride", None) == (1, 1, 1)
+        and getattr(stem, "dilation", None) == (1, 1, 1)
+    )
+    can_conv_chunk = (
+        not can_causal_chunk
+        and isinstance(stem, torch.nn.Conv3d)
+        and stem.stride == (1, 1, 1)
+        and stem.dilation == (1, 1, 1)
+    )
+    if span >= count or not (can_causal_chunk or can_conv_chunk):
+        # Call forward directly so this whole-canvas stem doesn't re-enter the tile hook.
+        raw = stem.forward(clip)
+        edited = checked(raw, edit(raw.clone(), offset))
+        bank = (edited - raw).to(device)
+        del edited, raw
+        return bank
+
+    bank = clip.new_zeros(
+        clip.shape[0], stem.out_channels, *clip.shape[2:], device=device
+    )
+    for start in range(0, count, span):
+        end = min(start + span, count)
+        if can_causal_chunk:
+            hist = min(start, temporal_pad)
+            left_zeros = temporal_pad - hist
+            window = clip[:, :, start - hist : end]
+            sp = getattr(stem, "spatial_padding", 0)
+            if sp > 0:
+                window = F.pad(
+                    window,
+                    (sp, sp, sp, sp, 0, 0),
+                    mode=getattr(stem, "spatial_padding_mode", "constant"),
+                )
+            if left_zeros > 0:
+                window = F.pad(window, (0, 0, 0, 0, left_zeros, 0), mode="constant")
+            raw = F.conv3d(
+                window,
+                stem.weight,
+                stem.bias,
+                stride=stem.stride,
+                padding=0,
+                dilation=stem.dilation,
+                groups=stem.groups,
+            )
+            del window
+        else:
+            pt, ph, pw = stem.padding
+            lo = max(0, start - pt)
+            hi = min(count, end + pt)
+            left_pad = max(0, pt - start)
+            right_pad = max(0, end + pt - count)
+            window = clip[:, :, lo:hi]
+            if left_pad or right_pad:
+                window = F.pad(
+                    window, (0, 0, 0, 0, left_pad, right_pad), mode="constant"
+                )
+            raw = F.conv3d(
+                window,
+                stem.weight,
+                stem.bias,
+                stride=stem.stride,
+                padding=(0, ph, pw),
+                dilation=stem.dilation,
+                groups=stem.groups,
+            )
+            del window
+        edited = checked(raw, edit(raw.clone(), offset + start))
+        bank[:, :, start:end] = (edited - raw).to(device)
+        del edited, raw
+    return bank
 
 
 def _edit_temporal_taps(layer, pixels, edit, *, offset=0, delta_only=False):

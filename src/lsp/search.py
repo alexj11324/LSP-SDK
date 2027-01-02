@@ -26,7 +26,7 @@ from typing import Any, Literal
 import torch
 from pydantic import Field, model_validator
 
-from .contracts import Contract, Request
+from .contracts import Contract, Model, Request, is_h3
 from .ops import checked
 from .runtime import Result
 
@@ -169,24 +169,91 @@ def vary_noise(
     return candidates
 
 
+def _infer_direction_from_scheduler(scheduler: Any) -> Literal["noise", "data"]:
+    sched_name = (
+        scheduler
+        if isinstance(scheduler, str)
+        else (
+            scheduler.__name__
+            if isinstance(scheduler, type)
+            else type(scheduler).__name__
+        )
+    )
+    if sched_name == "MiniMaxH3Scheduler":
+        return "data"
+    if sched_name == "FlowMatchEulerDiscreteScheduler":
+        return "noise"
+    raise ValueError(
+        f"cannot infer flow velocity direction from scheduler {sched_name!r}; "
+        "pass explicit direction='data' or 'noise'"
+    )
+
+
+def _infer_direction_from_model(model: Any) -> Literal["noise", "data"]:
+    if is_h3(model) or model == "minimax-h3":
+        return "data"
+    if model == "qwen-image":
+        return "noise"
+    if isinstance(model, Model):
+        return _infer_direction_from_scheduler(model.scheduler)
+    raise ValueError(
+        f"cannot infer flow velocity direction from model {model!r}; "
+        "pass explicit direction='data' or 'noise'"
+    )
+
+
+def _resolve_velocity_direction(
+    direction: Literal["noise", "data"] | None,
+    *,
+    model: Any = None,
+    scheduler: Any = None,
+) -> Literal["noise", "data"]:
+    inferred: list[Literal["noise", "data"]] = []
+    if model is not None:
+        inferred.append(_infer_direction_from_model(model))
+    if scheduler is not None:
+        inferred.append(_infer_direction_from_scheduler(scheduler))
+    if len(inferred) == 2 and inferred[0] != inferred[1]:
+        raise ValueError(
+            f"conflicting velocity directions inferred from model ({inferred[0]!r}) "
+            f"and scheduler ({inferred[1]!r})"
+        )
+    if direction is not None:
+        if direction not in ("noise", "data"):
+            raise ValueError("direction must be 'noise' or 'data'")
+        if inferred and inferred[0] != direction:
+            raise ValueError(
+                f"explicit direction={direction!r} conflicts with inferred direction {inferred[0]!r}"
+            )
+        return direction
+    if inferred:
+        return inferred[0]
+    raise ValueError(
+        "direction is required: pass explicit direction='data' (MiniMax-H3) or "
+        "direction='noise' (FlowMatchEuler), or supply model/scheduler"
+    )
+
+
 def flow_preview_x0(
     z: torch.Tensor,
     velocity: torch.Tensor,
     sigma: float | torch.Tensor,
     *,
-    direction: Literal["noise", "data"] = "noise",
+    direction: Literal["noise", "data"] | None = None,
+    model: Any = None,
+    scheduler: Any = None,
 ) -> torch.Tensor:
     """Compute a fast single-step clean latent estimate from a flow velocity.
 
-    - ``direction="noise"`` (default, standard rectified flow ``v = eps - x0``):
-      returns ``z - sigma * velocity``.
-    - ``direction="data"`` (MiniMax-H3 native data-ward velocity ``v = x0 - eps``):
-      returns ``z + sigma * velocity``.
+    Fail-closed on sign convention: supply explicit ``direction`` or ``model``/``scheduler``:
+    - ``direction="noise"`` (standard rectified flow ``v = eps - x0``, e.g.
+      ``FlowMatchEulerDiscreteScheduler``): returns ``z - sigma * velocity``.
+    - ``direction="data"`` (MiniMax-H3 native data-ward velocity ``v = x0 - eps``,
+      ``MiniMaxH3Scheduler``): returns ``z + sigma * velocity``.
     """
     checked(z, z)
     checked(z, velocity)
-    if direction not in ("noise", "data"):
-        raise ValueError("direction must be 'noise' or 'data'")
+    resolved = _resolve_velocity_direction(direction, model=model, scheduler=scheduler)
     compute_dtype = (
         torch.float32 if z.dtype in (torch.float16, torch.bfloat16) else z.dtype
     )
@@ -207,27 +274,28 @@ def flow_preview_x0(
 
     z_c = z.to(dtype=compute_dtype)
     v_c = velocity.to(dtype=compute_dtype)
-    estimate = z_c - sigma_val * v_c if direction == "noise" else z_c + sigma_val * v_c
+    estimate = z_c - sigma_val * v_c if resolved == "noise" else z_c + sigma_val * v_c
     return checked(z, estimate.to(dtype=z.dtype))
 
 
 def make_x0_preview(
     velocity_fn: Callable[[torch.Tensor, int, float], torch.Tensor],
     *,
-    direction: Literal["noise", "data"] = "noise",
+    direction: Literal["noise", "data"] | None = None,
+    model: Any = None,
+    scheduler: Any = None,
     decode_fn: Callable[[torch.Tensor], Any] | None = None,
 ) -> Callable[[torch.Tensor, int, float], Any]:
     """Compose a 1-step ``x0`` estimator (and optional local decoder) into a preview callback."""
     if not callable(velocity_fn):
         raise TypeError("velocity_fn must be callable")
-    if direction not in ("noise", "data"):
-        raise ValueError("direction must be 'noise' or 'data'")
+    resolved = _resolve_velocity_direction(direction, model=model, scheduler=scheduler)
     if decode_fn is not None and not callable(decode_fn):
         raise TypeError("decode_fn must be callable")
 
     def preview(candidate_z: torch.Tensor, step: int, sigma: float) -> Any:
         velocity = velocity_fn(candidate_z, step, sigma)
-        x0 = flow_preview_x0(candidate_z, velocity, sigma, direction=direction)
+        x0 = flow_preview_x0(candidate_z, velocity, sigma, direction=resolved)
         return decode_fn(x0) if decode_fn is not None else x0
 
     return preview
