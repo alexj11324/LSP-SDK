@@ -182,3 +182,99 @@ class ViewGuideTests(unittest.TestCase):
         sample = plan._draft(_ParkedVAE(), MODELS["minimax-h3"])
         self.assertEqual(sample.grid.shape, (1, 24, 37, 16, 24))
         self.assertEqual(events[:2], ["ensure", "device:True"])
+
+    def test_render_expands_unseen_borders_for_default_and_explicit_masks_and_fails_closed(
+        self,
+    ):
+        from unittest.mock import patch
+
+        import torch
+
+        from lsp.camera import subject_mask
+        from lsp.control import Redraw
+        from lsp.ops import _align_release_to_patches
+        from lsp.viewguide import ViewPlan
+
+        cam = Camera.from_fov((384, 256), 90)
+        rgb = np.full((256, 384, 3), 120, dtype=np.uint8)
+
+        # Cover both 16px (1-cell) and 48px (3-cell odd-column) unseen left borders,
+        # for BOTH redraw.mask=None AND explicit redraw.mask=plan.missing.
+        for border_px, expected_cols in ((16, 2), (48, 4)):
+            valid = np.ones((256, 384), dtype=bool)
+            valid[:, :border_px] = False
+            view = View(rgb, cam, mask=valid)
+            plan = ViewPlan([view], [cam] * 124, min_coverage=0.5)
+            missing_cells = subject_mask(torch.from_numpy(plan.missing).float())
+            self.assertEqual(int(missing_cells[0, 0].sum()), border_px // 16)
+
+            for label, mask_arg in (("default", None), ("explicit", plan.missing)):
+                captured = {}
+
+                def fake_render(
+                    size,
+                    prepare,
+                    redraw,
+                    vae,
+                    runtime,
+                    seed,
+                    max_steps,
+                    *,
+                    model=None,
+                    out_box=captured,
+                ):
+                    with patch.object(ViewPlan, "_draft", return_value=None):
+                        draft = prepare(None)
+                    out_box["release"] = draft.release
+                    return "ok"
+
+                with (
+                    self.subTest(border_px=border_px, mode=label),
+                    patch("lsp.control._render", side_effect=fake_render),
+                ):
+                    out = plan.render(
+                        redraw=Redraw(
+                            "outpaint", mask=mask_arg, strength=0.65, steps=16
+                        ),
+                        max_steps=16,
+                    )
+                    self.assertEqual(out, "ok")
+                    release = captured["release"]
+                    self.assertTrue(
+                        torch.equal(_align_release_to_patches(release), release)
+                    )
+                    self.assertEqual(int(((release == 0) & missing_cells).sum()), 0)
+                    self.assertTrue((release[:, :, :expected_cols] == 1.0).all())
+                    self.assertFalse(release[:, :, expected_cols:].any())
+
+        # Fully covered plan with a 16x16 single-cell explicit mask MUST fail closed pre-GPU!
+        full_plan = ViewPlan([View(rgb, cam)], [cam] * 124, min_coverage=1.0)
+        cell_16 = np.zeros((124, 256, 384), dtype=bool)
+        cell_16[:, 0:16, 0:16] = True
+        with (
+            patch(
+                "lsp.control._render",
+                side_effect=AssertionError("must fail before _render"),
+            ),
+            self.assertRaisesRegex(ValueError, "editable cells and reference context"),
+        ):
+            full_plan.render(
+                redraw=Redraw("subpatch", mask=cell_16, strength=0.65, steps=16),
+                max_steps=16,
+            )
+
+        # Nearly-all-missing plan whose 2x2 expansion consumes every column (all release==1)
+        # MUST fail closed pre-GPU!
+        tiny_seen = np.zeros((256, 384), dtype=bool)
+        tiny_seen[:, -16:] = True
+        almost_all_missing = ViewPlan([View(rgb, cam, mask=tiny_seen)], [cam] * 124)
+        with (
+            patch(
+                "lsp.control._render",
+                side_effect=AssertionError("must fail before _render"),
+            ),
+            self.assertRaisesRegex(ValueError, "editable cells and reference context"),
+        ):
+            almost_all_missing.render(
+                redraw=Redraw("all", strength=0.65, steps=16), max_steps=16
+            )

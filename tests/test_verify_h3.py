@@ -434,13 +434,320 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         self.assertIn("-protocol_whitelist", cmp_cmd)
         self.assertIn("-enable_drefs", cmp_cmd)
         self.assertIn("-xerror", cmp_cmd)
-        self.assertIn("-shortest", cmp_cmd)
+        self.assertNotIn("-shortest", cmp_cmd)
+        self.assertIn("-frames:v", cmp_cmd)
+        self.assertEqual(cmp_cmd[cmp_cmd.index("-frames:v") + 1], "24")
         self.assertEqual(cmp_cmd.count("-f"), 2)
         self.assertEqual(cmp_cmd.count("mov"), 2)
         probed = verify_h3._probe_streams(out)
         self.assertTrue(probed["has_audio"])
+        self.assertEqual(probed["video"]["nb_frames"], 24)
         self.assertEqual(probed["video"]["width"], 768)
         self.assertEqual(probed["video"]["height"], 256)
+
+    def test_make_comparison_preserves_exact_124_frames_when_audio_is_slightly_shorter(
+        self,
+    ):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        vid = _smooth_video(124, width=96, height=64)
+        # 124 frames @ 24 fps = 5.166667s (165333.3 samples @ 32 kHz).
+        # Make audio slightly shorter (165000 samples = 5.15625s) so legacy -shortest
+        # would drop frame 124 and emit 123 frames.
+        t = np.arange(165000, dtype=np.float32) / 32000
+        short_aac_pcm = np.stack(
+            [
+                0.2 * np.sin(2.0 * math.pi * 330.0 * t),
+                0.2 * np.cos(2.0 * math.pi * 440.0 * t),
+            ],
+            axis=0,
+        )
+        src = _write_mp4(tmp / "src124.mp4", vid, audio_pcm=short_aac_pcm)
+        edt = _write_mp4(tmp / "edt124.mp4", vid, audio_pcm=short_aac_pcm)
+        out = tmp / "review" / "compare124.mp4"
+        verify_h3._make_comparison(src, edt, out)
+        probed = verify_h3._probe_streams(out)
+        self.assertTrue(probed["has_audio"])
+        self.assertEqual(probed["video"]["nb_frames"], 124)
+        self.assertEqual(probed["video"]["width"], 192)
+        self.assertEqual(probed["video"]["height"], 64)
+
+    def test_make_comparison_handles_pts_offset_audioless_source_audio_long_audio_and_missing_nb_frames(
+        self,
+    ):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        vid = _smooth_video(24, width=96, height=64)
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+        # 1. Non-zero source PTS (-itsoffset 1.0) normalizes cleanly and stacks all 24 frames!
+        src_base = _write_mp4(
+            tmp / "src_base.mp4", vid, audio_pcm=_clean_stereo_audio(24)
+        )
+        src_offset = tmp / "src_offset.mp4"
+        subprocess.run(
+            [
+                exe,
+                "-y",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-itsoffset",
+                "1.0",
+                "-i",
+                str(src_base),
+                "-c",
+                "copy",
+                str(src_offset),
+            ],
+            check=True,
+        )
+        edt_sync = _write_mp4(
+            tmp / "edt_sync.mp4", vid, audio_pcm=_clean_stereo_audio(24)
+        )
+        out_pts = tmp / "cmp_pts.mp4"
+        seen_cmds: list[list[str]] = []
+        real_run = subprocess.run
+
+        def spy_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=spy_run):
+            verify_h3._make_comparison(src_offset, edt_sync, out_pts)
+        flt = seen_cmds[-1][seen_cmds[-1].index("-filter_complex") + 1]
+        self.assertIn("[0:v]setpts=PTS-STARTPTS[v0]", flt)
+        self.assertIn("[1:v]setpts=PTS-STARTPTS[v1]", flt)
+        probed_pts = verify_h3._probe_streams(out_pts)
+        self.assertEqual(probed_pts["video"]["nb_frames"], 24)
+        self.assertEqual(probed_pts["video"]["width"], 192)
+        self.assertTrue(probed_pts["has_audio"])
+
+        # 2. Audio-less (-an) comparison works cleanly.
+        src_silent = _write_mp4(tmp / "src_silent.mp4", vid)
+        edt_silent = _write_mp4(tmp / "edt_silent.mp4", vid)
+        out_silent = tmp / "cmp_silent.mp4"
+        with patch.object(subprocess, "run", side_effect=spy_run):
+            verify_h3._make_comparison(src_silent, edt_silent, out_silent)
+        self.assertIn("-an", seen_cmds[-1])
+        probed_silent = verify_h3._probe_streams(out_silent)
+        self.assertFalse(probed_silent["has_audio"])
+        self.assertEqual(probed_silent["video"]["nb_frames"], 24)
+
+        # 3. Source-only audio (0:a:0) is preserved when edited clip is silent.
+        out_src_audio = tmp / "cmp_src_audio.mp4"
+        with patch.object(subprocess, "run", side_effect=spy_run):
+            verify_h3._make_comparison(src_base, edt_silent, out_src_audio)
+        flt_src = seen_cmds[-1][seen_cmds[-1].index("-filter_complex") + 1]
+        self.assertIn("[0:a:0]asetpts=PTS-STARTPTS", flt_src)
+        probed_src = verify_h3._probe_streams(out_src_audio)
+        self.assertTrue(probed_src["has_audio"])
+        self.assertEqual(probed_src["video"]["nb_frames"], 24)
+
+        # 4. Longer audio (2.5s audio on 1.0s video) is trimmed cleanly to video duration!
+        edt_long_audio = _write_mp4(
+            tmp / "edt_long_audio.mp4", vid, audio_pcm=_clean_stereo_audio(60)
+        )
+        out_trimmed = tmp / "cmp_trimmed.mp4"
+        verify_h3._make_comparison(src_silent, edt_long_audio, out_trimmed)
+        probed_trimmed = verify_h3._probe_streams(out_trimmed)
+        self.assertTrue(probed_trimmed["has_audio"])
+        self.assertEqual(probed_trimmed["video"]["nb_frames"], 24)
+        self.assertLessEqual(probed_trimmed["audio"]["duration"], 1.15)
+
+        # 5. Missing nb_frames on either clip falls back to -shortest (never lets audio outrun video).
+        real_probe = verify_h3._probe_streams
+
+        def drop_nb_frames(path):
+            info = real_probe(path)
+            if Path(path).name == "edt_long_audio.mp4":
+                info = {
+                    **info,
+                    "video": {**info["video"], "nb_frames": None, "fps": float("nan")},
+                }
+            return info
+
+        out_fallback = tmp / "cmp_fallback.mp4"
+        with (
+            patch.object(verify_h3, "_probe_streams", side_effect=drop_nb_frames),
+            patch.object(subprocess, "run", side_effect=spy_run),
+        ):
+            verify_h3._make_comparison(src_silent, edt_long_audio, out_fallback)
+        fb_cmd = seen_cmds[-1]
+        self.assertIn("-shortest", fb_cmd)
+        self.assertNotIn("-frames:v", fb_cmd)
+        self.assertNotIn("atrim=", fb_cmd[fb_cmd.index("-filter_complex") + 1])
+        probed_fb = real_probe(out_fallback)
+        self.assertLessEqual(probed_fb["audio"]["duration"], 1.2)
+
+        # 6. Audio-only / missing video stream raises ValueError cleanly before ffmpeg.
+        with (
+            patch.object(
+                verify_h3,
+                "_probe_streams",
+                return_value={"probed": True, "video": None, "has_audio": True},
+            ),
+            self.assertRaisesRegex(ValueError, "video streams"),
+        ):
+            verify_h3._make_comparison(src_base, edt_sync, tmp / "cmp_bad.mp4")
+
+    def test_check_border_outpaint_rejects_non_uint8_and_camera_check_gates_border_on_steps(
+        self,
+    ):
+        from PIL import Image
+
+        # 1. _check_border_outpaint validates uint8/finite input cleanly.
+        for bad in (
+            np.zeros((32, 64, 3), dtype=np.float32),
+            np.full((32, 64, 3), np.nan, dtype=np.float32),
+            np.full((32, 64, 3), np.inf, dtype=np.float32),
+            np.zeros((32, 64, 4), dtype=np.uint8),
+        ):
+            with self.assertRaises(ValueError):
+                verify_h3._check_border_outpaint(bad, 16)
+
+        # 2. _camera_check records border diagnostics at --steps 0 without failing checks_met,
+        #    while strictly failing checks_met on the same clamped border when --steps > 0!
+        rng = np.random.default_rng(11)
+        h, w = 256, 384
+        coarse = rng.uniform(35.0, 215.0, (h // 8, w // 8, 3)).astype(np.float32)
+        base = np.repeat(np.repeat(coarse, 8, axis=0), 8, axis=1)
+        src_frame = np.clip(base, 20, 235).astype(np.uint8)
+        frames = np.broadcast_to(src_frame[None], (124, h, w, 3)).copy()
+
+        scene = verify_h3.Scene(frames, subjects={}, device="cpu")
+        decoded_imgs = []
+        for i in range(124):
+            dx_px = round(0.08 * (i / 123.0) * w)
+            out_arr = np.empty_like(src_frame)
+            if dx_px > 0:
+                out_arr[:, dx_px:] = src_frame[:, : w - dx_px]
+                # Raw padding_mode="border" horizontal streak!
+                out_arr[:, :dx_px] = src_frame[:, :1]
+            else:
+                out_arr[:] = src_frame
+            decoded_imgs.append(Image.fromarray(out_arr))
+
+        sha = "a" * 64
+
+        def fake_render(**kwargs):
+            steps_used = kwargs["redraw"].steps if "redraw" in kwargs else 0
+            metrics = {
+                "encoder": {"weights_before": sha, "weights_after": sha},
+                "audio_source": "silent",
+                "missing_pixels": 1234,
+            }
+            if steps_used > 0:
+                metrics.update(
+                    weights_before=sha,
+                    weights_after=sha,
+                    events=[{"step": s} for s in range(steps_used)],
+                )
+            return SimpleNamespace(
+                metrics=metrics,
+                save=lambda path: path / "video.mp4",
+            )
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (tmp / "cam0").mkdir()
+        (tmp / "cam16").mkdir()
+        with (
+            patch.object(scene, "render", side_effect=fake_render),
+            patch.object(verify_h3, "read_clip", return_value=(None, decoded_imgs, {})),
+            patch.object(
+                verify_h3,
+                "_probe_streams",
+                return_value={"probed": True, "has_audio": False},
+            ),
+        ):
+            res0 = verify_h3._camera_check(
+                scene,
+                tmp / "cam0",
+                lambda: None,
+                lambda: None,
+                steps=0,
+                prompt="test",
+            )
+            res16 = verify_h3._camera_check(
+                scene,
+                tmp / "cam16",
+                lambda: None,
+                lambda: None,
+                steps=16,
+                prompt="test",
+            )
+
+        # Both record diagnostic metrics on frames with border_width_px >= 8,
+        # and BOTH detect border_ok=False on the clamped streak.
+        rows0 = [r for r in res0["landmark_patches"] if r["border_width_px"] >= 8]
+        rows16 = [r for r in res16["landmark_patches"] if r["border_width_px"] >= 8]
+        self.assertTrue(rows0 and rows16)
+        self.assertTrue(any(not r["border_ok"] for r in rows0))
+        self.assertTrue(any(not r["border_ok"] for r in rows16))
+        # steps=0 passes VAE-only isolation; steps=16 fails acceptance on border streaks!
+        self.assertTrue(res0["checks_met"])
+        self.assertFalse(res16["checks_met"])
+
+    def test_check_border_outpaint_rejects_clamped_streaks_and_passes_textured_borders(
+        self,
+    ):
+        rng = np.random.default_rng(7)
+        h, w = 256, 384
+        # Smoothly textured isotropic 2D image (rich gx and gy).
+        coarse = rng.uniform(40.0, 210.0, (h // 4, w // 4, 3)).astype(np.float32)
+        base = np.repeat(np.repeat(coarse, 4, axis=0), 4, axis=1)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        base += (
+            20.0 * np.sin(2.0 * math.pi * xx / 23.0) * np.cos(2.0 * math.pi * yy / 19.0)
+        )[..., None]
+        textured = np.clip(base, 15, 240).astype(np.uint8)
+
+        # 1. Naturally textured border passes for both dx > 0 and dx < 0 (with & without letterbox).
+        for dx in (48, -48):
+            res_ok = verify_h3._check_border_outpaint(textured, dx)
+            self.assertTrue(res_ok["border_ok"], msg=f"dx={dx}: {res_ok}")
+            self.assertGreaterEqual(res_ok["border_gx_ratio"], 0.35)
+            self.assertLessEqual(
+                res_ok["border_anisotropy"],
+                max(3.5, res_ok["interior_anisotropy"] * 2.5),
+            )
+
+            letterboxed = textured.copy()
+            letterboxed[:36, :] = 0
+            letterboxed[-36:, :] = 0
+            res_lb = verify_h3._check_border_outpaint(letterboxed, dx)
+            self.assertTrue(res_lb["border_ok"], msg=f"letterbox dx={dx}: {res_lb}")
+
+        # 2. padding_mode="border" edge-clamped horizontal streaks MUST fail!
+        for dx in (48, -48):
+            clamped = textured.copy()
+            if dx > 0:
+                clamped[:, :dx] = clamped[:, dx : dx + 1]
+            else:
+                clamped[:, w + dx :] = clamped[:, w + dx - 1 : w + dx]
+            res_bad = verify_h3._check_border_outpaint(clamped, dx)
+            self.assertFalse(res_bad["border_ok"], msg=f"clamped dx={dx}: {res_bad}")
+            self.assertGreater(res_bad["border_anisotropy"], 6.0)
+            self.assertLess(res_bad["border_gx_ratio"], 0.25)
+
+            # Even with black cinema letterbox bars AND slight compression jitter, streaks MUST fail!
+            clamped_lb = clamped.copy()
+            jitter = rng.integers(-1, 2, size=clamped_lb.shape, dtype=np.int16)
+            clamped_lb = np.clip(clamped_lb.astype(np.int16) + jitter, 0, 255).astype(
+                np.uint8
+            )
+            clamped_lb[:36, :] = 0
+            clamped_lb[-36:, :] = 0
+            res_bad_lb = verify_h3._check_border_outpaint(clamped_lb, dx)
+            self.assertFalse(
+                res_bad_lb["border_ok"], msg=f"clamped letterbox dx={dx}: {res_bad_lb}"
+            )
+
+        # 3. Solid flat border inside letterboxed frame MUST fail (letterbox cannot inflate std).
+        flat_lb = textured.copy()
+        flat_lb[:, :48] = 128
+        flat_lb[:36, :] = 0
+        flat_lb[-36:, :] = 0
+        res_flat = verify_h3._check_border_outpaint(flat_lb, 48)
+        self.assertFalse(res_flat["border_ok"], msg=res_flat)
 
     def test_mergify_and_ci_paths_are_aligned_without_deadlock(self):
         mergify_text = (ROOT / ".mergify.yml").read_text(encoding="utf-8")

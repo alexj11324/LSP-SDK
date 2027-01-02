@@ -159,6 +159,29 @@ def frame_end(index):
     return 17 * (index // 5) + 4 * (index % 5)
 
 
+def _expand_to_patches(cells: torch.Tensor) -> torch.Tensor:
+    """Expand boolean THW latent cells outward to full 2x2 H3 spatial patches."""
+    t, h, w = cells.shape
+    if h % 2 or w % 2:
+        raise ValueError("expected even spatial dimensions for H3 2x2 patch grid")
+    return (
+        cells.reshape(t, h // 2, 2, w // 2, 2)
+        .any(dim=(2, 4))
+        .repeat_interleave(2, dim=1)
+        .repeat_interleave(2, dim=2)
+    )
+
+
+def _align_release_to_patches(levels: torch.Tensor) -> torch.Tensor:
+    """Conservatively lock any 2x2 H3 spatial patch touching a locked (0) cell."""
+    t, h, w = levels.shape
+    if h % 2 or w % 2:
+        raise ValueError("expected even spatial dimensions for H3 2x2 patch grid")
+    patch_locked = (levels == 0).reshape(t, h // 2, 2, w // 2, 2).any(dim=(2, 4))
+    cell_locked = patch_locked.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+    return torch.where(cell_locked, torch.zeros_like(levels), levels)
+
+
 def time_at(index, frames, *, clock: Literal["auto", "uniform", "h3_latent"] = "auto"):
     if clock not in ("auto", "uniform", "h3_latent"):
         raise ValueError("clock must be 'auto', 'uniform', or 'h3_latent'")

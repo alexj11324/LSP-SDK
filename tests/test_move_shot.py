@@ -134,6 +134,8 @@ class ObjectShot(unittest.TestCase):
         self.assertFalse(x.any())
 
     def test_release_follows_each_causal_window_and_excludes_subject_and_lock(self):
+        from lsp.ops import _align_release_to_patches
+
         src = torch.zeros(8, 64, 96)
         src[:, 16:21, 15:21] = 1
         dst = src.roll(48, -1)
@@ -142,10 +144,33 @@ class ObjectShot(unittest.TestCase):
         support = motion_support(src, dst, lock)
         release = motion_release(support, dst, lock, 17, 124, 0.5)
         self.assertEqual(release.shape, (37, 4, 6))
+        self.assertTrue(torch.equal(_align_release_to_patches(release), release))
         self.assertEqual(release.nonzero()[:, 0].unique().tolist(), [5, 6, 7])
-        self.assertEqual(release[5, 1, 1], 0.5)
-        self.assertFalse(release[:, 1, 3:5].any())
-        self.assertFalse(release[:, 0, 0].any())
+        # Lock at (0, 0) shares H3 2x2 patch (0:2, 0:2) with (1, 1), so the full patch stays locked.
+        self.assertFalse(release[:, 0:2, 0:2].any())
+        # Target at (1, 3:5) conservatively locks patches (0:2, 2:6).
+        self.assertFalse(release[:, 0:2, 2:6].any())
+        # Unprotected halo patch (2:4, 0:2) expands to a full 2x2 patch at strength 0.5.
+        self.assertTrue((release[5:8, 2:4, 0:2] == 0.5).all())
+
+    def test_motion_release_expands_16px_moved_subject_to_2x2_patches_under_clean(self):
+        from lsp.ops import _align_release_to_patches
+
+        # Single 16x16 cell subject at (2, 0) moves to (2, 4), with lock at (0, 0).
+        src = torch.zeros(8, 64, 96)
+        src[:, 32:48, 0:16] = 1
+        dst = src.roll(64, -1)
+        lock = torch.zeros_like(src)
+        lock[:, 0:16, 0:16] = 1
+        support = motion_support(src, dst, lock)
+        release = motion_release(support, dst, lock, 17, 124, 0.55)
+        self.assertTrue(torch.equal(_align_release_to_patches(release), release))
+        self.assertEqual(release.nonzero()[:, 0].unique().tolist(), [5, 6, 7])
+        # Vacated 16x16 cell (2, 0) expands outward to full 2x2 patch (2:4, 0:2) at 0.55.
+        self.assertTrue((release[5:8, 2:4, 0:2] == 0.55).all())
+        # Protected patch (0:2, 0:2) and destination patch (2:4, 4:6) stay conservatively locked.
+        self.assertFalse(release[:, 0:2, 0:2].any())
+        self.assertFalse(release[:, 2:4, 4:6].any())
 
     def test_specks_do_not_drag_the_background(self):
         track = np.zeros((4, 64, 96), np.float32)

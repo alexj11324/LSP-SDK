@@ -31,6 +31,7 @@ from .contracts import (
 )
 from .object_motion import within_window
 from .offload import ensure_vae_onloaded
+from .ops import _align_release_to_patches, _expand_to_patches
 from .optics import CameraPath
 from .repair import repair_release
 from .runtime import Result, Runtime, _sdk_digest, weights
@@ -336,6 +337,7 @@ class Scene:
             prepared = _Draft(draft, metadata, release, regions)
             if redraw is not None and regions is None:
                 prepared.release, selected = redraw.selection(layers)
+                prepared.release = _align_release_to_patches(prepared.release)
                 if not prepared.release.any():
                     raise ValueError("redraw has no editable latent cells")
                 metadata["redraw"] = {
@@ -360,16 +362,7 @@ class Scene:
             if auto_repair:
                 protected = layers.protected | layers.identity | layers.support
                 if prepared.release is not None:
-                    from .regions import _windows
-
-                    for span, cells in zip(
-                        _windows(len(frames)), prepared.release, strict=True
-                    ):
-                        protected[span] |= (
-                            (cells > 0)
-                            .repeat_interleave(16, 0)
-                            .repeat_interleave(16, 1)
-                        )
+                    protected |= _release_to_pixel_mask(prepared.release, len(frames))
                 prepared.repair = (frames, protected)
             return prepared
 
@@ -585,6 +578,17 @@ def _render(
     return result
 
 
+def _release_to_pixel_mask(release: torch.Tensor, frame_count: int) -> torch.Tensor:
+    """Expand THW latent release > 0 back to pixel (T, H, W) along H3 causal windows."""
+    from .regions import _windows
+
+    _, h, w = release.shape
+    mask = torch.zeros((frame_count, h * 16, w * 16), dtype=torch.bool)
+    for span, cells in zip(_windows(frame_count), release > 0, strict=True):
+        mask[span] = cells.repeat_interleave(16, 0).repeat_interleave(16, 1)
+    return mask
+
+
 class Redraw:
     """Prompt-guided resampling inside an explicit mask or newly revealed areas."""
 
@@ -622,15 +626,24 @@ class Redraw:
 
     def selection(self, layers):
         if self.mask is None:
-            selected = layers.vacated | layers.missing
-            selected = F.max_pool2d(selected.float(), 5, 1, 2).bool()
             locked = layers.protected | layers.identity | layers.occupied
-        else:
-            selected = layers.output_mask(self.mask, layers.support.shape)
-            locked = layers.protected | layers.identity
-        return repair_release(
-            selected, protect=locked, strength=self.strength
-        ), selected & ~locked
+            patch_locked = _expand_to_patches(subject_mask(locked.float()))
+            vacated_px = F.max_pool2d(layers.vacated.float(), 5, 1, 2).bool()
+            vacated_patches = (
+                _expand_to_patches(subject_mask(vacated_px.float())) & ~patch_locked
+            )
+            missing_patches = (
+                _expand_to_patches(subject_mask(layers.missing.float())) & ~patch_locked
+            )
+            release = vacated_patches.float() * float(self.strength)
+            release = torch.where(missing_patches, torch.ones_like(release), release)
+            return release, _release_to_pixel_mask(release, len(layers.frames))
+        selected = layers.output_mask(self.mask, layers.support.shape)
+        locked = layers.protected | layers.identity
+        release = _align_release_to_patches(
+            repair_release(selected, protect=locked, strength=self.strength)
+        )
+        return release, _release_to_pixel_mask(release, len(layers.frames))
 
 
 def _grade_background(bg, color, start):

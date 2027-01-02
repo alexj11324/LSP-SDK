@@ -2,6 +2,7 @@
 
 import gc
 import logging
+import sys
 import threading
 from contextlib import closing, contextmanager, nullcontext
 
@@ -18,9 +19,103 @@ DEPTH_REVISION = "5426e4f0f36572d16453bbda7a8389317b1bef99"
 
 _SAM2_VIDEO_CACHE = threading.local()
 
+_SAM2_POS_EMBED_CLASSES = (
+    (
+        "transformers.models.sam2_video.modeling_sam2_video",
+        "Sam2VideoPositionEmbeddingSine",
+    ),
+    ("transformers.models.sam2.modeling_sam2", "Sam2SinePositionEmbedding"),
+)
+
+
+def _try_clear_cache_attr(obj) -> None:
+    if obj is None or isinstance(obj, type):
+        return
+    try:
+        clear = getattr(obj, "cache_clear", None)
+        if callable(clear):
+            clear()
+    except (TypeError, RuntimeError):
+        _LOGGER.debug(
+            "skipped non-zero-arg or failing cache_clear on %r", obj, exc_info=True
+        )
+
+
+def _clear_callable_cache(fn, *, _seen: set[int] | None = None) -> None:
+    """Clear direct, __wrapped__, or closure-wrapped lru_cache state (e.g. transformers' compile_compatible_method_lru_cache)."""
+    if fn is None or isinstance(fn, type):
+        return
+    seen = set() if _seen is None else _seen
+    cur = fn
+    while cur is not None and not isinstance(cur, type) and id(cur) not in seen:
+        seen.add(id(cur))
+        _try_clear_cache_attr(cur)
+        for cell in getattr(cur, "__closure__", None) or ():
+            try:
+                value = cell.cell_contents
+            except ValueError:
+                continue
+            if value is None or isinstance(value, type):
+                continue
+            _try_clear_cache_attr(value)
+            wrapped_val = getattr(value, "__wrapped__", None)
+            if wrapped_val is not None and id(wrapped_val) not in seen:
+                _clear_callable_cache(wrapped_val, _seen=seen)
+        cur = getattr(cur, "__wrapped__", None)
+
+
+def _clear_class_caches(cls, seen_types: set) -> None:
+    for base in cls.__mro__:
+        if base in seen_types or base in (object, torch.nn.Module):
+            continue
+        seen_types.add(base)
+        for attr in base.__dict__.values():
+            fn = (
+                attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
+            )
+            if isinstance(fn, type) or not callable(fn):
+                continue
+            _clear_callable_cache(fn)
+
+
+def _clear_model_caches(model=None) -> None:
+    """Clear SAM2/vision positional-embedding and submodule caches across sessions."""
+    seen_types: set = set()
+    if model is not None:
+        modules = (
+            model.modules() if callable(getattr(model, "modules", None)) else (model,)
+        )
+        for module in modules:
+            mod_dict = getattr(module, "__dict__", None)
+            cache = mod_dict.get("cache") if isinstance(mod_dict, dict) else None
+            if cache is not None and not isinstance(cache, (torch.nn.Module, type)):
+                try:
+                    if type(cache) is dict:
+                        cache.clear()
+                    else:
+                        clear_all = getattr(cache, "clear_all", None)
+                        if callable(clear_all):
+                            clear_all()
+                except (TypeError, RuntimeError):
+                    _LOGGER.debug(
+                        "skipped clearing module cache attribute on %s",
+                        type(module).__name__,
+                        exc_info=True,
+                    )
+            _clear_class_caches(type(module), seen_types)
+    for mod_name, cls_name in _SAM2_POS_EMBED_CLASSES:
+        mod = sys.modules.get(mod_name)
+        cls = getattr(mod, cls_name, None) if mod is not None else None
+        if isinstance(cls, type):
+            _clear_class_caches(cls, seen_types)
+
 
 def _release_model(model=None):
-    """Move a temporary vision model to CPU, drop references, and empty CUDA cache."""
+    """Clear cached embeddings, move a temporary vision model to CPU, and empty CUDA cache."""
+    try:
+        _clear_model_caches(model)
+    except Exception:
+        _LOGGER.debug("failed to clear temporary vision model caches", exc_info=True)
     if model is not None and callable(getattr(model, "to", None)):
         try:
             model.to("cpu")
@@ -113,6 +208,7 @@ def _track_masks(frames, box, device):
             if slot is not None:
                 slot["processor"] = processor
                 slot["model"] = model
+        _clear_model_caches(model)
         session = processor.init_video_session(
             video=np.ascontiguousarray(frames),
             inference_device=device,
@@ -130,6 +226,13 @@ def _track_masks(frames, box, device):
                 [output.pred_masks], [frames.shape[1:3]], binarize=False
             )[0]
     finally:
+        if session is not None and callable(
+            getattr(session, "reset_inference_session", None)
+        ):
+            try:
+                session.reset_inference_session()
+            except Exception:
+                _LOGGER.debug("failed to reset SAM2 inference session", exc_info=True)
         outputs = None
         session = None
         if owned:
@@ -139,6 +242,10 @@ def _track_masks(frames, box, device):
             _release_model(m)
             del m
         else:
+            try:
+                _clear_model_caches(model)
+            except Exception:
+                _LOGGER.debug("failed to clear shared SAM2 model caches", exc_info=True)
             model = None
             processor = None
 
@@ -157,6 +264,7 @@ def _prompt_masks(frames, boxes, device):
             .to(device)
             .eval()
         )
+        _clear_model_caches(model)
         for frame, box in zip(frames, boxes):
             inputs = processor(
                 images=Image.fromarray(frame),

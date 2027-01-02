@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from .camera import _fill, subject_mask
 from .contracts import H3_MAX_FRAMES
 from .motion import track_centroids
-from .ops import center, checked
+from .ops import _expand_to_patches, center, checked
 from .transport import _translate
 
 
@@ -377,8 +377,10 @@ def motion_release(support, target, protected, start, frame_count, strength):
         full[start : start + len(region)] = region
         return subject_mask(full)
 
-    editable = F.max_pool2d(cells(support).float(), 3, 1, 1).bool()
-    editable &= ~cells(target > 0)
+    locked = cells(target > 0)
     if protected is not None:
-        editable &= ~cells(_support(protected))
+        locked = locked | cells(_support(protected))
+    patch_locked = _expand_to_patches(locked)
+    editable = F.max_pool2d(cells(support).float(), 3, 1, 1).bool()
+    editable = _expand_to_patches(editable) & ~patch_locked
     return editable.float() * strength

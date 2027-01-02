@@ -25,7 +25,7 @@ from huggingface_hub import snapshot_download
 
 from .community import community_only
 from .contracts import Program, h3_video_latents, is_h3, is_valid_h3_frames
-from .ops import checked
+from .ops import _align_release_to_patches, checked
 from .regions import resolve_schedule_grids, validate_schedule
 from .scene import Sample, _CleanAnchor
 
@@ -190,16 +190,6 @@ def _scheduler_flow_shift(pipe) -> float:
         ):
             return float(candidate)
     return 12.0
-
-
-def _align_release_to_patches(levels: torch.Tensor) -> torch.Tensor:
-    """Conservatively lock any 2x2 H3 spatial patch touching a locked (0) cell."""
-    t, h, w = levels.shape
-    if h % 2 or w % 2:
-        raise ValueError("expected even spatial dimensions for H3 2x2 patch grid")
-    patch_locked = (levels == 0).reshape(t, h // 2, 2, w // 2, 2).any(dim=(2, 4))
-    cell_locked = patch_locked.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
-    return torch.where(cell_locked, torch.zeros_like(levels), levels)
 
 
 def _park_for_dit(pipe, module, args) -> None:

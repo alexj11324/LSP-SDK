@@ -126,6 +126,150 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(release[0, 7, 0])
         self.assertTrue(release[0, 7, 18])
 
+    def test_redraw_selection_expands_missing_and_vacated_to_2x2_patches_without_relocking(
+        self,
+    ):
+        from lsp.camera import subject_mask
+        from lsp.ops import _align_release_to_patches
+
+        # 124-frame pan dx=0.08*t at 384x256 creates 1..31px missing borders:
+        # frames 1..62 only touch odd column x=0 (16px wide), which previously got
+        # silently re-locked to 0 by _align_release_to_patches!
+        frames = np.full((124, 256, 384, 3), 100, dtype=np.uint8)
+        scene = lsp.analyze(frames, subjects={}, device="cpu")
+        pan = scene.camera.pan(dx=0.08 * scene.camera.time)
+        layers = scene.compile(self.stem, camera=pan)
+        dummy = torch.zeros(1, 2, 124, 256, 384)
+        layers.taps[0](dummy, 0)
+
+        missing_cells = subject_mask(layers.missing.float())
+        # Frames 1..16 (causal slices 1..4) have ONLY column 0 missing (column 1 is False).
+        self.assertTrue(missing_cells[1:5, :, 0].all())
+        self.assertFalse(missing_cells[1:5, :, 1].any())
+
+        # Even with strength=0.65, unsupported missing borders MUST release at 1.0 on full 2x2 patches!
+        release, selected = Redraw("clean outpaint", strength=0.65, steps=16).selection(
+            layers
+        )
+        aligned = _align_release_to_patches(release)
+        self.assertTrue(torch.equal(aligned, release))
+        self.assertEqual(int(((aligned == 0) & missing_cells).sum()), 0)
+        self.assertTrue((release[1:5, :, 0:2] == 1.0).all())
+        self.assertFalse(release[0].any())
+        self.assertFalse(release[:, :, 2:].any())
+        # Selected pixel mask must match release > 0 expanded along H3 causal windows 1:1.
+        from lsp.regions import _windows
+
+        expected_selected = torch.zeros_like(selected)
+        for span, cells in zip(_windows(len(layers.frames)), release > 0, strict=True):
+            expected_selected[span] = cells.repeat_interleave(16, 0).repeat_interleave(
+                16, 1
+            )
+        self.assertTrue(torch.equal(selected, expected_selected))
+
+        # Protected/identity/occupied patches STILL veto overlapping missing/vacated cells,
+        # while unprotected vacated cells expand outward to full 2x2 patches at self.strength!
+        scene2 = self.scene()
+        scene2.find("near").lock_identity()
+        scene2.find("far").remove()
+        # dx=-0.125 (-48px -> 3 odd cells: columns 21, 22, 23) + locked subject near x=0..2.
+        pan2 = scene2.camera.pan(dx=-0.125)
+        layers2 = scene2.compile(self.stem, camera=pan2)
+        layers2.taps[0](self.values, 0)
+        missing2 = subject_mask(layers2.missing.float())
+        # Column 21 is odd and column 20 is not missing.
+        self.assertTrue(missing2[:, :, 21].all())
+        self.assertFalse(missing2[:, :, 20].any())
+        rel2, sel2 = Redraw("repair", strength=0.65, steps=4).selection(layers2)
+        self.assertTrue(torch.equal(_align_release_to_patches(rel2), rel2))
+        self.assertEqual(int(((rel2 == 0) & missing2).sum()), 0)
+        # Missing columns 21..23 expand outward to 20..23 at release=1.0.
+        self.assertTrue((rel2[:, :, 20:24] == 1.0).all())
+        # Vacated cell (7, 18) expands outward to full 2x2 patch (6..7, 18..19) at strength=0.65.
+        self.assertTrue((rel2[:, 6:8, 18:20] == 0.65).all())
+        # Locked identity cell (7, 0) conservatively locks full 2x2 patch (6..7, 0..1).
+        self.assertFalse(rel2[:, 6:8, 0:2].any())
+        self.assertFalse(sel2[:, 96:128, 0:32].any())
+        self.assertTrue(sel2[:, :, 320:384].all())
+
+        # Protect mask sharing a 2x2 patch with BOTH missing and vacated cells MUST veto
+        # the full 2x2 patch in BOTH release and selected!
+        scene3 = self.scene()
+        scene3.find("far").remove()
+        pan3 = scene3.camera.pan(dx=-0.125)
+        # In source coordinates, pan dx=-0.125 shifts pixels left by 48px:
+        # - source x=368..384 lands at output x=320..336 -> cell (0, 20), sharing patch (0:2, 20:22) with missing col 21!
+        # - source x=352..368, y=96..112 lands at output x=304..320, y=96..112 -> cell (6, 19), sharing patch (6:8, 18:20) with vacated cell (7, 18)!
+        protect3 = np.zeros(self.frames.shape[:3], dtype=bool)
+        protect3[:, 0:16, 368:384] = True
+        protect3[:, 96:112, 352:368] = True
+        layers3 = scene3.compile(self.stem, camera=pan3, protect=protect3)
+        layers3.taps[0](self.values, 0)
+        self.assertTrue(layers3.protected[:, 0:16, 320:336].any())
+        self.assertTrue(layers3.protected[:, 96:112, 304:320].any())
+        rel3, sel3 = Redraw("repair", strength=0.65, steps=4).selection(layers3)
+        self.assertTrue(torch.equal(_align_release_to_patches(rel3), rel3))
+        # Shared patch (0:2, 20:22) with missing col 21 is conservatively vetoed!
+        self.assertFalse(rel3[:, 0:2, 20:22].any())
+        self.assertFalse(sel3[:, 0:32, 320:352].any())
+        # Non-overlapping missing patch (0:2, 22:24) and rows (2:16, 20:24) remain at 1.0!
+        self.assertTrue((rel3[:, 0:2, 22:24] == 1.0).all())
+        self.assertTrue((rel3[:, 2:16, 20:24] == 1.0).all())
+        # Shared patch (6:8, 18:20) with vacated cell (7, 18) is conservatively vetoed!
+        self.assertFalse(rel3[:, 6:8, 18:20].any())
+        self.assertFalse(sel3[:, 96:128, 288:320].any())
+
+        # Explicit 16x16 single-cell mask collapses to 0 under H3 2x2 clean patch alignment
+        # and fails closed pre-GPU, while a 32x32 aligned mask passes at exact strength!
+        explicit_16 = torch.zeros(self.frames.shape[:3], dtype=torch.bool)
+        explicit_16[:, 0:16, 0:16] = True
+        rel_16, sel_16 = Redraw(
+            "explicit16", mask=explicit_16, strength=0.5, steps=4
+        ).selection(layers2)
+        self.assertFalse(rel_16.any())
+        self.assertFalse(sel_16.any())
+
+        explicit_32 = torch.zeros(self.frames.shape[:3], dtype=torch.bool)
+        explicit_32[:, 0:32, 0:32] = True
+        rel_32, sel_32 = Redraw(
+            "explicit32", mask=explicit_32, strength=0.5, steps=4
+        ).selection(layers2)
+        self.assertTrue(torch.equal(_align_release_to_patches(rel_32), rel_32))
+        self.assertTrue((rel_32[:, 0:2, 0:2] == 0.5).all())
+        self.assertFalse(rel_32[:, :, 2:].any())
+        self.assertFalse(rel_32[:, 2:, :].any())
+        self.assertTrue(sel_32[:, 0:32, 0:32].all())
+        self.assertFalse(sel_32[:, :, 32:].any())
+
+        # Verify Scene.render fails closed BEFORE shot._guided on a 16x16 single-cell explicit mask!
+        from lsp import MODELS, Runtime
+        from lsp.scene import Sample
+
+        h3 = MODELS["minimax-h3"]
+        clip124 = np.zeros((124, 256, 384, 3), dtype=np.uint8)
+        sub_mask = np.zeros((124, 256, 384), dtype=bool)
+        sub_mask[:, 0:16, 0:16] = True
+        vae = torch.nn.Module()
+        vae.encoder = torch.nn.Module()
+        vae.encoder.conv_in = torch.nn.Conv3d(3, 1, 3)
+        sample = Sample(h3, torch.zeros(h3.grid_shape((384, 256))))
+        rt = Runtime.local(h3.id, h3.revision)
+        scene_sub = lsp.analyze(clip124, subjects={}, device="cpu")
+        with (
+            patch("lsp.control.encode", return_value=sample),
+            patch(
+                "lsp.shot._guided",
+                side_effect=AssertionError("must fail before GPU guided denoising"),
+            ),
+            self.assertRaisesRegex(ValueError, "no editable latent cells"),
+        ):
+            scene_sub.render(
+                vae=vae,
+                runtime=rt,
+                redraw=Redraw("subpatch", mask=sub_mask, strength=0.5, steps=2),
+                max_steps=2,
+            )
+
     def test_paste_can_occupy_the_previous_location_of_a_panned_protector(self):
         scene = self.scene()
         protect = np.zeros(self.frames.shape[:3], bool)
@@ -451,7 +595,9 @@ class ControlTests(unittest.TestCase):
         scene_with_audio.find("tracked").move([(0, 0.1, 0.1), (1, 0.5, 0.1)])
         scene_silent = lsp.analyze(frames, subjects={"tracked": matte}, device="cpu")
         scene_silent.find("tracked").move([(0, 0.1, 0.1), (1, 0.5, 0.1)])
-        redraw = Redraw("relight", mask=matte > 0, steps=2)
+        redraw_mask = np.zeros(frames.shape[:3], dtype=bool)
+        redraw_mask[:, 0:32, 0:32] = True
+        redraw = Redraw("relight", mask=redraw_mask, steps=2)
         rt_audio = Runtime.local(model.id, model.revision, audio=True)
         rt_muted = Runtime.local(model.id, model.revision, audio=False)
 

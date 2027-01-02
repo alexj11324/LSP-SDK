@@ -279,17 +279,34 @@ class _FakeH3Transformer(torch.nn.Module):
         timestep: torch.Tensor,
         timestep_indices: torch.Tensor,
     ) -> torch.Tensor:
-        # Smooth velocity toward a structured spatial target (rich dynamic range, zero strobe).
+        # Smooth velocity toward a structured 2D isotropic spatial target across all
+        # 96 packed features (24 channels x 2x2 latent sub-cells) so synthesized borders
+        # have realistic horizontal and vertical gradients (matching real H3 DiT patches).
         idx = video_indices.to(hidden_states.dtype)
         # Spatial row/col inside each 8x12 patch grid (96 patches/frame) + gentle temporal drift.
         t_idx = torch.floor(idx / 96.0)
         rem = idx - t_idx * 96.0
         py = torch.floor(rem / 12.0)
         px = rem - py * 12.0
+        ch = torch.arange(
+            hidden_states.shape[-1],
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        # Packed feature layout: (c=24, sub_y=2, sub_x=2) with c=(rgb=3, dt=2, dy=2, dx=2).
+        sub_x = ch % 2
+        sub_y = torch.floor(ch / 2.0) % 2
+        c_idx = torch.floor(ch / 4.0)
+        fine_x = c_idx % 2
+        fine_y = torch.floor(c_idx / 2.0) % 2
+        gx = px[:, None] * 4.0 + sub_x[None, :] * 2.0 + fine_x[None, :]
+        gy = py[:, None] * 4.0 + sub_y[None, :] * 2.0 + fine_y[None, :]
+        phase = t_idx[:, None] * 0.06
         tex = (
-            0.9 * torch.sin(py * 0.8 + t_idx * 0.08)
-            + 0.7 * torch.cos(px * 0.65 - t_idx * 0.05)
-        )[None, :, None]
+            0.35 * torch.sin(gx * 0.95 + gy * 0.55 + phase)
+            + 0.35 * torch.cos(gy * 0.90 - gx * 0.60 + phase * 0.7)
+            + 0.25 * torch.sin(gx * 1.85 - gy * 1.35)
+        )[None, :, :]
         return (hidden_states - tex) * self.velocity_scale
 
 
@@ -421,8 +438,17 @@ class EndToEndPipelineTests(unittest.TestCase):
         self.assertTrue(cmp_mp4.is_file())
         cmp_streams = probe_streams(cmp_mp4)
         self.assertTrue(cmp_streams["has_audio"])
+        self.assertEqual(cmp_streams["video"]["nb_frames"], 124)
         self.assertEqual(cmp_streams["video"]["width"], 768)
         self.assertEqual(cmp_streams["video"]["height"], 256)
+        border_rows = [
+            row for row in cam_check["landmark_patches"] if row["border_width_px"] >= 8
+        ]
+        self.assertTrue(border_rows)
+        for row in border_rows:
+            self.assertTrue(row["border_ok"], msg=row)
+            self.assertIn("border_anisotropy", row)
+            self.assertIn("border_gx_ratio", row)
 
         app_check = json.loads((out_dir / "appearance" / "check.json").read_text())
         self.assertGreater(app_check["inside_luma_delta"], 5.0)
