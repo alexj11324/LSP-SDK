@@ -21,6 +21,9 @@ from lsp.offload import (
     VRAM_HEADROOM_ENV,
     VRAM_HEADROOM_ENV_GENERIC,
     OffloadSpec,
+    _apply_transformer_offload,
+    _install_phase_coordinator,
+    _move_module_to_device,
     _ResidentBlockStager,
     _resolve_block_list,
     attach_hybrid_offload,
@@ -243,10 +246,28 @@ class OffloadSpecTests(unittest.TestCase):
             OffloadSpec(phases=())
         with self.assertRaises(TypeError):
             OffloadSpec(phases="dit")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            OffloadSpec(phases={"dit": 1})  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            OffloadSpec(phases=b"dit")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            OffloadSpec(phases=bytearray(b"dit"))  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             OffloadSpec(phases=("dit", "dit"))
         with self.assertRaises(ValueError):
             OffloadSpec(phases=("dit", ""))
+        # Reject phase-to-attribute aliasing (implicit fallback or explicit mapping).
+        with self.assertRaisesRegex(ValueError, "alias"):
+            OffloadSpec(phases=("dit", "video_vae", "vae"))
+        with self.assertRaisesRegex(ValueError, "alias"):
+            OffloadSpec(
+                phases=("dit", "video_vae", "audio_vae"),
+                component_attrs={
+                    "dit": "transformer",
+                    "video_vae": "vae",
+                    "audio_vae": "vae",
+                },
+            )
         with self.assertRaises(ValueError):
             OffloadSpec(component_attrs=(("dit", "a"), ("dit", "b")))
         with self.assertRaises(ValueError):
@@ -795,11 +816,12 @@ class GenericWanBF16OffloadTests(unittest.TestCase):
         self.assertEqual(block_b.proj1.weight.data_ptr(), orig_b_ptr)
         self.assertEqual(_digest(block_a, block_b), before_digest)
 
-        # Simulate OOM mid-way through block_b (after block_b.proj1 moved, before block_b.proj2).
+        # Simulate OOM mid-way through block_b (after block_a succeeded and block_b.proj1 moved).
         real_to = torch.Tensor.to
         meta_moves = {"count": 0}
+        empty_cache_calls: list[torch.device] = []
 
-        def fail_on_fourth_meta_move(tensor, *args, **kwargs):
+        def fail_on_fifth_meta_move(tensor, *args, **kwargs):
             target = args[0] if args else kwargs.get("device")
             if target is not None and torch.device(target).type == "meta":
                 meta_moves["count"] += 1
@@ -810,22 +832,27 @@ class GenericWanBF16OffloadTests(unittest.TestCase):
             return real_to(tensor, *args, **kwargs)
 
         with (
-            patch.object(torch.Tensor, "to", fail_on_fourth_meta_move),
+            patch.object(torch.Tensor, "to", fail_on_fifth_meta_move),
+            patch(
+                "lsp.offload._empty_cuda_cache",
+                side_effect=lambda dev: empty_cache_calls.append(dev),
+            ),
             self.assertRaisesRegex(RuntimeError, "simulated OOM"),
         ):
             stager.onload()
 
-        # block_b MUST be atomically rolled back to CPU (all params & buffers intact!).
-        self.assertEqual(block_b.proj1.weight.device.type, "cpu")
-        self.assertEqual(block_b.proj2.weight.device.type, "cpu")
-        self.assertEqual(block_b.scale_shift.device.type, "cpu")
-        self.assertEqual(block_b.proj1.weight.data_ptr(), orig_b_ptr)
+        # Full multi-block rollback: BOTH block_a AND block_b MUST be back on CPU
+        # with exact original pointers and _empty_cuda_cache called!
+        self.assertEqual(len(empty_cache_calls), 1)
+        for blk, orig_ptr in ((block_a, orig_a_ptr), (block_b, orig_b_ptr)):
+            self.assertEqual(blk.proj1.weight.device.type, "cpu")
+            self.assertEqual(blk.proj2.weight.device.type, "cpu")
+            self.assertEqual(blk.scale_shift.device.type, "cpu")
+            self.assertEqual(blk.proj1.weight.data_ptr(), orig_ptr)
         self.assertTrue(torch.equal(block_b.scale_shift, orig_b_buf))
-
-        # Offloading cleans up block_a as well and preserves exact weights.
-        self.assertTrue(stager.offload(backward=True))
-        self.assertEqual(block_a.proj1.weight.device.type, "cpu")
-        self.assertEqual(block_a.proj1.weight.data_ptr(), orig_a_ptr)
+        self.assertFalse(stager.is_on_device())
+        # Zero stranded blocks remain on onload_device.
+        self.assertFalse(stager.offload(backward=True))
         self.assertEqual(_digest(block_a, block_b), before_digest)
 
     def test_custom_n_phase_and_two_phase_without_text_encoder(self):
@@ -1108,8 +1135,844 @@ class GenericWanBF16OffloadTests(unittest.TestCase):
         self.assertEqual(_count_diffusers_hooks(tr), 0)
         self.assertEqual(_count_all_forward_hooks(vae), 0)
 
-    def test_vram_backward_extra_constant_still_drives_stager_creation(self):
-        self.assertGreater(DEFAULT_VAE_BACKWARD_EXTRA_GIB, 0.0)
+        # Now test full_gpu mode WITH stager on Wan-style BF16 transformer!
+        tr_full = _SyntheticWanTransformer(num_blocks=4, dim=32)
+        vae_full = _TrackedSyntheticVAE(dim=16, initial_device="cuda:0")
+        pipe_full = SimpleNamespace(transformer=tr_full, vae=vae_full)
+        full_block_on_gpu = {id(b): False for b in tr_full.blocks}
+
+        def fake_move_full(mod, dev, *, recurse=True):
+            target = torch.device(dev)
+            if id(mod) in full_block_on_gpu:
+                full_block_on_gpu[id(mod)] = target.type == "cuda"
+            return mod
+
+        def fake_onload_full(stager_self, targets):
+            moved = False
+            for blk in targets:
+                if not full_block_on_gpu[id(blk)]:
+                    full_block_on_gpu[id(blk)] = True
+                    moved = True
+            return moved
+
+        def fake_offload_full(stager_self, *, backward=False):
+            targets = (
+                stager_self.blocks
+                if backward
+                else stager_self.blocks[stager_self.forward_offset :]
+            )
+            moved = False
+            for blk in targets:
+                if full_block_on_gpu[id(blk)]:
+                    full_block_on_gpu[id(blk)] = False
+                    moved = True
+            return moved
+
+        # Total fits full transformer + vae, but NOT + 8 GiB backward extra -> full_gpu + stager!
+        full_total = module_bytes(tr_full) + module_bytes(vae_full) + _GIB
+        with (
+            patch("lsp.offload._device_total_bytes", return_value=full_total),
+            patch("lsp.offload._move_module_to_device", side_effect=fake_move_full),
+            patch(
+                "lsp.offload._ResidentBlockStager._onload_blocks",
+                fake_onload_full,
+            ),
+            patch("lsp.offload._ResidentBlockStager.offload", fake_offload_full),
+            patch("lsp.offload._empty_cuda_cache"),
+        ):
+            attach_hybrid_offload(pipe_full, tr_full, device="cuda:0", reserve_bytes=0)
+            self.assertEqual(pipe_full._lsp_offload_plan["mode"], "full_gpu")
+            self.assertEqual(pipe_full._lsp_offload_plan["resident_blocks"], 4)
+            self.assertEqual(pipe_full._lsp_offload_plan["offloaded_blocks"], 0)
+            self.assertIsNotNone(pipe_full._lsp_stager)
+            self.assertEqual(len(pipe_full._lsp_stager.blocks), 4)
+            self.assertEqual(_count_diffusers_hooks(tr_full), 0)
+
+            # All 4 blocks start resident; video_vae(backward=True) yields all 4; dit restores all 4.
+            self.assertEqual(sum(full_block_on_gpu.values()), 4)
+            ensure_vae_onloaded(vae_full, backward=True)
+            self.assertEqual(sum(full_block_on_gpu.values()), 0)
+            pipe_full._lsp_enter_phase("dit")
+            self.assertEqual(sum(full_block_on_gpu.values()), 4)
+            detach_offload(pipe_full)
+            self.assertEqual(_count_all_forward_hooks(tr_full), 0)
+            self.assertEqual(_count_all_forward_hooks(vae_full), 0)
+
+    def test_vram_backward_extra_constant_drives_stager_creation(self):
+        # Verify DEFAULT_VAE_BACKWARD_EXTRA_GIB is the exact threshold controlling stager creation
+        # when forward coexistence fits (resident + vae <= budget).
+        tr = _SyntheticWanTransformer(num_blocks=4, dim=16)
+        total_tr = module_bytes(tr)
+        vae_bytes = 1024
+        backward_extra = round(DEFAULT_VAE_BACKWARD_EXTRA_GIB * _GIB)
+
+        # Case 1: budget = total_tr + vae_bytes + backward_extra - 1 -> stager created for backward yield,
+        # with forward_blocks empty (forward fits!) and backward_only_blocks == all 4 blocks.
+        tight_budget = total_tr + vae_bytes + backward_extra - 1
+        plan_tight = plan_resident_blocks(tr, total_bytes=tight_budget, reserve_bytes=0)
+        self.assertEqual(plan_tight["mode"], "full_gpu")
+        with (
+            patch(
+                "lsp.offload._move_module_to_device", side_effect=lambda m, *a, **kw: m
+            ),
+            patch(
+                "lsp.offload._ResidentBlockStager._onload_blocks", return_value=False
+            ),
+        ):
+            stager_tight = _apply_transformer_offload(
+                tr,
+                plan_tight,
+                onload_device=torch.device("cuda:0"),
+                vae_bytes=vae_bytes,
+            )
+        self.assertIsNotNone(stager_tight)
+        self.assertEqual(len(stager_tight.forward_blocks), 0)
+        self.assertEqual(len(stager_tight.backward_only_blocks), 4)
+        self.assertEqual(len(stager_tight.blocks), 4)
+
+        # Case 2: budget = total_tr + vae_bytes + backward_extra -> plenty of headroom -> no stager needed.
+        plenty_budget = total_tr + vae_bytes + backward_extra
+        plan_plenty = plan_resident_blocks(
+            tr, total_bytes=plenty_budget, reserve_bytes=0
+        )
+        with patch(
+            "lsp.offload._move_module_to_device", side_effect=lambda m, *a, **kw: m
+        ):
+            stager_plenty = _apply_transformer_offload(
+                tr,
+                plan_plenty,
+                onload_device=torch.device("cuda:0"),
+                vae_bytes=vae_bytes,
+            )
+        self.assertIsNone(stager_plenty)
+
+
+class RoundOneHardeningRegressionTests(unittest.TestCase):
+    def _make_fake_backend(self):
+        class _FakeStream:
+            def synchronize(self):
+                pass
+
+        class _FakeBackend:
+            def __init__(self, _dev):
+                pass
+
+            def Stream(self):
+                return _FakeStream()
+
+            def current_stream(self):
+                return _FakeStream()
+
+        return _FakeBackend
+
+    def _make_tiny_wan_vae(self):
+        from diffusers import AutoencoderKLWan
+
+        return (
+            AutoencoderKLWan(
+                base_dim=4,
+                z_dim=4,
+                dim_mult=[1, 1, 1, 1],
+                num_res_blocks=1,
+                attn_scales=[],
+                temperal_downsample=[False, True, True],
+            )
+            .float()
+            .eval()
+            .requires_grad_(False)
+        )
+
+    def test_cuda_stream_block_offload_reattach_detach_switch_and_preserve_custom_hook(
+        self,
+    ):
+        from diffusers.hooks.group_offloading import (
+            _GROUP_OFFLOADING,
+            _LAYER_EXECUTION_TRACKER,
+            _LAZY_PREFETCH_GROUP_OFFLOADING,
+        )
+        from diffusers.hooks.hooks import HookRegistry, ModelHook
+
+        fake_backend = self._make_fake_backend()
+        tr = _SyntheticWanTransformer(num_blocks=4, dim=16)
+        vae = _TrackedSyntheticVAE(dim=8, initial_device="cuda:0")
+        pipe = SimpleNamespace(transformer=tr, vae=vae)
+        x = torch.randn(2, 16, dtype=torch.bfloat16)
+        with torch.no_grad():
+            ref = tr(x)
+
+        spec = OffloadSpec(phases=("dit", "video_vae"))
+
+        # Register a non-offload Diffusers hook on tr that MUST survive detach_offload!
+        custom_calls: list[int] = []
+
+        class _CustomHook(ModelHook):
+            def pre_forward(self, module, *args, **kwargs):
+                custom_calls.append(1)
+                return args, kwargs
+
+        custom_reg = HookRegistry.check_if_exists_or_initialize(tr)
+        custom_reg.register_hook(_CustomHook(), "custom_non_offload")
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.empty_cache"),
+            patch("lsp.offload._device_total_bytes", return_value=0),
+            patch("lsp.offload._empty_cuda_cache"),
+            patch("diffusers.utils.torch_utils.TorchDeviceBackend", fake_backend),
+            patch("diffusers.hooks.group_offloading.TorchDeviceBackend", fake_backend),
+        ):
+            # 1. Attach CUDA use_stream=True block_offload -> installs all 3 Diffusers hook names!
+            attach_hybrid_offload(pipe, tr, spec=spec, device="cuda:0")
+            self.assertEqual(pipe._lsp_offload_plan["mode"], "block_offload")
+            self.assertIsNotNone(
+                tr._diffusers_hook.get_hook(_LAZY_PREFETCH_GROUP_OFFLOADING)
+            )
+            self.assertIsNotNone(
+                tr.blocks[0]._diffusers_hook.get_hook(_LAYER_EXECUTION_TRACKER)
+            )
+            self.assertIsNotNone(
+                tr.blocks[0]._diffusers_hook.get_hook(_GROUP_OFFLOADING)
+            )
+
+            # 2. Idempotent re-attach MUST NOT crash with "Hook already exists"!
+            attach_hybrid_offload(pipe, tr, spec=spec, device="cuda:0")
+            self.assertIsNotNone(
+                tr._diffusers_hook.get_hook(_LAZY_PREFETCH_GROUP_OFFLOADING)
+            )
+
+            # 3. Detach removes all 3 offload hook names, invalidates child registry cache,
+            #    preserves custom_non_offload, and tr(x) succeeds cleanly!
+            with patch.object(
+                tr._diffusers_hook,
+                "invalidate_child_registries_cache",
+                wraps=tr._diffusers_hook.invalidate_child_registries_cache,
+            ) as inv_spy:
+                detach_offload(pipe)
+            self.assertGreaterEqual(inv_spy.call_count, 1)
+
+            for hook_name in (
+                _GROUP_OFFLOADING,
+                _LAYER_EXECUTION_TRACKER,
+                _LAZY_PREFETCH_GROUP_OFFLOADING,
+            ):
+                for sub in tr.modules():
+                    reg = getattr(sub, "_diffusers_hook", None)
+                    if reg is not None:
+                        self.assertIsNone(reg.get_hook(hook_name))
+            # Custom non-offload hook survives and fires on forward!
+            self.assertIsNotNone(tr._diffusers_hook.get_hook("custom_non_offload"))
+            custom_calls.clear()
+            with torch.no_grad():
+                out = tr(x)
+            self.assertTrue(torch.equal(out, ref))
+            self.assertEqual(custom_calls, [1])
+
+            # 4. Re-attach block_offload then switch directly from block_offload -> hybrid!
+            attach_hybrid_offload(pipe, tr, spec=spec, device="cuda:0")
+            b0 = module_bytes(tr.blocks[0])
+            non_block = module_bytes(tr) - 4 * b0
+            hybrid_total = non_block + 2 * b0
+            with (
+                patch("lsp.offload._device_total_bytes", return_value=hybrid_total),
+                patch(
+                    "lsp.offload._move_module_to_device",
+                    side_effect=lambda m, *a, **kw: m,
+                ),
+                patch(
+                    "lsp.offload._ResidentBlockStager._onload_blocks",
+                    return_value=False,
+                ),
+                patch("lsp.offload._ResidentBlockStager.offload", return_value=False),
+            ):
+                attach_hybrid_offload(
+                    pipe, tr, spec=spec, device="cuda:0", reserve_bytes=0
+                )
+            self.assertEqual(pipe._lsp_offload_plan["mode"], "hybrid")
+            self.assertIsNone(
+                tr._diffusers_hook.get_hook(_LAZY_PREFETCH_GROUP_OFFLOADING)
+            )
+            self.assertIsNone(tr._diffusers_hook.get_hook(_GROUP_OFFLOADING))
+            self.assertIsNone(
+                getattr(tr.blocks[0], "_diffusers_hook", None)
+            )  # resident block has 0 hooks
+            self.assertIsNotNone(
+                tr.blocks[2]._diffusers_hook.get_hook(_GROUP_OFFLOADING)
+            )
+            self.assertIsNone(
+                tr.blocks[2]._diffusers_hook.get_hook(_LAYER_EXECUTION_TRACKER)
+            )
+            detach_offload(pipe)
+            self.assertIsNotNone(tr._diffusers_hook.get_hook("custom_non_offload"))
+
+    def test_onload_module_mid_transfer_oom_rolls_back_and_retries_cleanly(self):
+        class _TwoParamVAE(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w0 = torch.nn.Parameter(torch.ones(4, 4), requires_grad=False)
+                self.w1 = torch.nn.Parameter(
+                    torch.full((4, 4), 2.0), requires_grad=False
+                )
+                self.fail_next_cuda = True
+                self.logical_devices = [torch.device("cpu"), torch.device("cpu")]
+
+            @property
+            def device(self):
+                # Mirrors Diffusers' ModelMixin.device (returns first parameter's device!).
+                return self.logical_devices[0]
+
+            def to(self, *args, **kwargs):
+                target = kwargs.get("device")
+                if target is None and args and isinstance(args[0], (str, torch.device)):
+                    target = args[0]
+                if target is not None:
+                    dev = torch.device(target)
+                    if dev.type == "cuda":
+                        dev = torch.device("cuda:0")
+                        # Move param 0 to cuda, then simulate OOM on param 1!
+                        self.logical_devices[0] = dev
+                        if self.fail_next_cuda:
+                            self.fail_next_cuda = False
+                            raise RuntimeError("simulated VAE CUDA OOM on w1")
+                        self.logical_devices[1] = dev
+                    else:
+                        self.logical_devices = [dev, dev]
+                return self
+
+        vae = _TwoParamVAE()
+        tr = _SyntheticWanTransformer(num_blocks=2, dim=16)
+        pipe = SimpleNamespace(transformer=tr, vae=vae)
+        empty_caches: list[torch.device] = []
+
+        with patch(
+            "lsp.offload._empty_cuda_cache",
+            side_effect=lambda dev: empty_caches.append(dev),
+        ):
+            _install_phase_coordinator(
+                pipe,
+                tr,
+                spec=OffloadSpec(phases=("dit", "video_vae")),
+                device="cuda:0",
+            )
+            with self.assertRaisesRegex(RuntimeError, "simulated VAE CUDA OOM"):
+                ensure_vae_onloaded(vae, backward=True)
+
+            # Mid-transfer OOM MUST have rolled vae back completely to CPU and emptied cache!
+            self.assertEqual(vae.logical_devices, [torch.device("cpu")] * 2)
+            self.assertEqual(vae.device, torch.device("cpu"))
+            self.assertEqual(len(empty_caches), 1)
+
+            # Subsequent retry MUST reload BOTH parameters to cuda:0 (not silently no-op!).
+            ensure_vae_onloaded(vae, backward=True)
+            self.assertEqual(vae.logical_devices, [torch.device("cuda:0")] * 2)
+            self.assertEqual(vae.device, torch.device("cuda:0"))
+            detach_offload(pipe)
+
+    def test_inference_mode_device_transfers_preserve_autograd_on_autoencoder_kl_wan(
+        self,
+    ):
+        vae = self._make_tiny_wan_vae()
+        state = {"device": torch.device("cuda:0")}
+        orig_cls = type(vae)
+
+        class _ReallocatingTrackedWanVAE(orig_cls):
+            @property
+            def device(self):
+                return state["device"]
+
+            def to(self, *args, **kwargs):
+                target = kwargs.get("device")
+                if target is None and args and isinstance(args[0], (str, torch.device)):
+                    target = args[0]
+                if target is not None:
+                    dev = torch.device(target)
+                    if dev.type == "cuda" and dev.index is None:
+                        dev = torch.device("cuda:0")
+                    state["device"] = dev
+                    # Reallocate parameter storage (exact tensor allocation behavior of CPU<->CUDA .to)
+                    # so any missing inference_mode(False) guard immediately taints parameters!
+                    for param in self.parameters():
+                        param.data = param.data.clone()
+                return self
+
+        vae.__class__ = _ReallocatingTrackedWanVAE
+        tr = _SyntheticWanTransformer(num_blocks=2, dim=16)
+        pipe = SimpleNamespace(transformer=tr, vae=vae)
+
+        block = _BF16WanBlock(dim=8).eval().requires_grad_(False)
+        self.assertFalse(any(p.is_inference() for p in block.parameters()))
+
+        with patch("lsp.offload._empty_cuda_cache"):
+            _install_phase_coordinator(
+                pipe,
+                tr,
+                spec=OffloadSpec(phases=("dit", "video_vae")),
+                device="cuda:0",
+            )
+            # Execute phase transitions INSIDE torch.inference_mode(True) (matching runtime.py!).
+            with torch.inference_mode(True):
+                pipe._lsp_enter_phase("dit")
+                self.assertEqual(vae.device, torch.device("cpu"))
+                ensure_vae_onloaded(vae, backward=False)
+                self.assertEqual(vae.device, torch.device("cuda:0"))
+
+                # Also verify _move_module_to_device and _ResidentBlockStager under inference_mode(True).
+                stager = _ResidentBlockStager(
+                    [block], onload_device="meta", offload_device="cpu"
+                )
+                stager.onload()
+                self.assertFalse(any(p.is_inference() for p in block.parameters()))
+                self.assertFalse(any(b.is_inference() for b in block.buffers()))
+                stager.offload(backward=True)
+                self.assertFalse(any(p.is_inference() for p in block.parameters()))
+                self.assertFalse(any(b.is_inference() for b in block.buffers()))
+                with torch.inference_mode(False):
+                    moved_block = _BF16WanBlock(dim=8).eval().requires_grad_(False)
+                _move_module_to_device(moved_block, "meta")
+                self.assertFalse(
+                    any(p.is_inference() for p in moved_block.parameters())
+                )
+                self.assertFalse(any(b.is_inference() for b in moved_block.buffers()))
+
+        # Zero parameters on AutoencoderKLWan may be tainted as inference tensors!
+        self.assertFalse(any(p.is_inference() for p in vae.parameters()))
+
+        # Real autograd backward through AutoencoderKLWan.decode MUST succeed!
+        z = torch.zeros(1, 4, 2, 4, 4, requires_grad=True)
+        out = vae.decode(z, return_dict=False)[0]
+        (grad,) = torch.autograd.grad(out.sum(), z)
+        self.assertEqual(tuple(grad.shape), tuple(z.shape))
+        self.assertTrue(torch.isfinite(grad).all().item())
+        detach_offload(pipe)
+
+    def test_attach_freezes_all_parkable_modules(self):
+        tr = _SyntheticWanTransformer(num_blocks=2, dim=16).train().requires_grad_(True)
+        te = _SyntheticTextEncoder(dim=16).train().requires_grad_(True)
+        vae = (
+            _TrackedSyntheticVAE(dim=8, initial_device="cpu")
+            .train()
+            .requires_grad_(True)
+        )
+        clip = (
+            _TrackedComponent("image_encoder", dim=8, initial_device="cpu")
+            .train()
+            .requires_grad_(True)
+        )
+        pipe = SimpleNamespace(transformer=tr, text_encoder=te, vae=vae, clip=clip)
+        spec = OffloadSpec(
+            phases=("text_encoder", "dit", "video_vae", "image_encoder"),
+            component_attrs={
+                "text_encoder": "text_encoder",
+                "dit": "transformer",
+                "video_vae": "vae",
+                "image_encoder": "clip",
+            },
+        )
+        attach_hybrid_offload(pipe, tr, text_encoder=te, spec=spec, device="cpu")
+        for mod in (tr, te, vae, clip):
+            self.assertFalse(mod.training)
+            self.assertFalse(any(p.requires_grad for p in mod.parameters()))
+        detach_offload(pipe)
+
+    def test_parkable_pre_hook_relocates_kwargs_multi_args_and_nested_containers(self):
+        observed: list[dict] = []
+
+        class _KwargImageEncoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.ones(2, 2), requires_grad=False)
+                self._logical = torch.device("cpu")
+
+            @property
+            def device(self):
+                return self._logical
+
+            def to(self, *args, **kwargs):
+                target = kwargs.get("device") or (
+                    args[0]
+                    if args and isinstance(args[0], (str, torch.device))
+                    else None
+                )
+                if target is not None:
+                    self._logical = torch.device(target)
+                return self
+
+            def forward(self, tag=None, second=None, *, pixel_values=None, extra=None):
+                observed.append(
+                    {
+                        "tag": tag,
+                        "second_dev": (
+                            second.device.type
+                            if isinstance(second, torch.Tensor)
+                            else None
+                        ),
+                        "pixel_dev": (
+                            pixel_values.device.type
+                            if isinstance(pixel_values, torch.Tensor)
+                            else None
+                        ),
+                        "nested_list_dev": extra["nested"][0].device.type,
+                        "nested_tuple_dev": extra["nested"][1][0].device.type,
+                        "nested_str": extra["nested"][1][1],
+                    }
+                )
+                return pixel_values
+
+        clip = _KwargImageEncoder()
+        tr = _SyntheticWanTransformer(num_blocks=2, dim=16)
+        pipe = SimpleNamespace(transformer=tr, clip=clip)
+        spec = OffloadSpec(
+            phases=("dit", "image_encoder"),
+            component_attrs={"dit": "transformer", "image_encoder": "clip"},
+        )
+
+        # Simulate onloaded clip living on "meta" while caller passes CPU tensors in args/kwargs/containers!
+        with (
+            patch("lsp.offload._empty_cuda_cache"),
+            patch("lsp.offload._module_device", return_value=torch.device("meta")),
+        ):
+            _install_phase_coordinator(pipe, tr, spec=spec, device="cuda:0")
+            out = clip(
+                "keep-me",
+                torch.zeros(2, 2),
+                pixel_values=torch.ones(2, 2),
+                extra={"nested": [torch.zeros(1), (torch.ones(1), "label")]},
+            )
+            self.assertEqual(clip.device.type, "cuda")
+            self.assertEqual(out.device.type, "meta")
+            self.assertEqual(
+                observed,
+                [
+                    {
+                        "tag": "keep-me",
+                        "second_dev": "meta",
+                        "pixel_dev": "meta",
+                        "nested_list_dev": "meta",
+                        "nested_tuple_dev": "meta",
+                        "nested_str": "label",
+                    }
+                ],
+            )
+            detach_offload(pipe)
+
+    def test_phase_module_aliasing_fails_closed_without_clobbering_existing_coordinator(
+        self,
+    ):
+        tr = _SyntheticWanTransformer(num_blocks=2, dim=16)
+        shared = _TrackedSyntheticVAE(dim=8, initial_device="cuda:0")
+        other_vae = _TrackedSyntheticVAE(dim=8, initial_device="cuda:0")
+        pipe = SimpleNamespace(transformer=tr, vae=other_vae, clip=shared)
+
+        # First install a valid 2-phase coordinator.
+        valid_spec = OffloadSpec(phases=("dit", "video_vae"))
+        _install_phase_coordinator(pipe, tr, spec=valid_spec, device="cuda:0")
+        orig_enter = pipe._lsp_enter_phase
+
+        # Now point pipe.vae and pipe.clip to the SAME nn.Module instance!
+        pipe.vae = shared
+        aliased_spec = OffloadSpec(
+            phases=("dit", "video_vae", "image_encoder"),
+            component_attrs={
+                "dit": "transformer",
+                "video_vae": "vae",
+                "image_encoder": "clip",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "alias the same module"):
+            _install_phase_coordinator(pipe, tr, spec=aliased_spec, device="cuda:0")
+        # Existing coordinator was NOT wiped by the rejected call!
+        self.assertIs(pipe._lsp_enter_phase, orig_enter)
+
+        with self.assertRaisesRegex(ValueError, "alias the same module"):
+            attach_hybrid_offload(pipe, tr, spec=aliased_spec, device="cpu")
+        self.assertIs(pipe._lsp_enter_phase, orig_enter)
+        detach_offload(pipe)
+
+    def test_uncoordinated_text_encoder_reattach_orphan_cleanup_and_mid_attach_rollback(
+        self,
+    ):
+        from diffusers.hooks.group_offloading import _is_group_offload_enabled
+
+        # 1. Passing text_encoder when "text_encoder" is absent from spec.phases fails closed.
+        tr1 = _SyntheticWanTransformer(num_blocks=2, dim=16)
+        umt5 = _SyntheticTextEncoder(dim=16)
+        vae = _TrackedSyntheticVAE(dim=8, initial_device="cuda:0")
+        pipe = SimpleNamespace(transformer=tr1, text_encoder=umt5, vae=vae)
+        spec2 = OffloadSpec(phases=("dit", "video_vae"))
+        with self.assertRaisesRegex(ValueError, "text_encoder"):
+            attach_hybrid_offload(
+                pipe, tr1, text_encoder=umt5, spec=spec2, device="cpu"
+            )
+
+        # 2. Re-attach replacing tr1 -> tr2 and dropping umt5 cleans ALL hooks on tr1 and umt5!
+        spec3 = OffloadSpec(phases=("text_encoder", "dit", "video_vae"))
+        with (
+            patch("lsp.offload._device_total_bytes", return_value=0),
+            patch("lsp.offload._empty_cuda_cache"),
+        ):
+            attach_hybrid_offload(
+                pipe, tr1, text_encoder=umt5, spec=spec3, device="cuda:0"
+            )
+            self.assertGreater(_count_all_forward_hooks(tr1), 0)
+            self.assertTrue(_is_group_offload_enabled(tr1))
+            self.assertTrue(_is_group_offload_enabled(umt5))
+
+            # Re-attach with reused umt5 on same device STILL calls _offload_module_groups([umt5]).
+            offloaded_roots: list[int] = []
+            real_offload_groups = __import__(
+                "lsp.offload", fromlist=["_offload_module_groups"]
+            )._offload_module_groups
+
+            def spy_offload_groups(mods):
+                offloaded_roots.extend(id(m) for m in mods)
+                return real_offload_groups(mods)
+
+            with patch(
+                "lsp.offload._offload_module_groups", side_effect=spy_offload_groups
+            ):
+                attach_hybrid_offload(
+                    pipe, tr1, text_encoder=umt5, spec=spec3, device="cuda:0"
+                )
+            self.assertIn(id(umt5), offloaded_roots)
+            self.assertTrue(_is_group_offload_enabled(umt5))
+
+            # Now replace tr1 with tr2 AND drop umt5 (2-phase spec).
+            tr2 = _SyntheticWanTransformer(num_blocks=2, dim=16)
+            attach_hybrid_offload(pipe, tr2, spec=spec2, device="cuda:0")
+            self.assertIs(pipe.transformer, tr2)
+            # Old tr1 and dropped umt5 have ZERO dangling hooks or metadata!
+            self.assertEqual(_count_all_forward_hooks(tr1), 0)
+            self.assertEqual(_count_diffusers_hooks(tr1), 0)
+            self.assertFalse(hasattr(tr1, "_lsp_offload_plan"))
+            self.assertEqual(_count_all_forward_hooks(umt5), 0)
+            self.assertEqual(_count_diffusers_hooks(umt5), 0)
+            self.assertFalse(_is_group_offload_enabled(umt5))
+            detach_offload(pipe)
+
+        # 3. Mid-attach failure rolls back newly installed hooks, stager, plans, and empties cache!
+        tr3 = _SyntheticWanTransformer(num_blocks=4, dim=16)
+        te3 = _SyntheticTextEncoder(dim=16)
+        vae3 = _TrackedSyntheticVAE(dim=8, initial_device="cuda:0")
+        pipe3 = SimpleNamespace(transformer=tr3, text_encoder=te3, vae=vae3)
+        b0 = module_bytes(tr3.blocks[0])
+        non_block = module_bytes(tr3) - 4 * b0
+        empty_caches: list[torch.device] = []
+        with (
+            patch("lsp.offload._device_total_bytes", return_value=non_block + 2 * b0),
+            patch(
+                "lsp.offload._move_module_to_device", side_effect=lambda m, *a, **kw: m
+            ),
+            patch(
+                "lsp.offload._ResidentBlockStager._onload_blocks", return_value=False
+            ),
+            patch("lsp.offload._ResidentBlockStager.offload", return_value=False),
+            patch(
+                "lsp.offload._empty_cuda_cache",
+                side_effect=lambda dev: empty_caches.append(dev),
+            ),
+            patch(
+                "diffusers.hooks.apply_group_offloading",
+                side_effect=RuntimeError("simulated mid-attach text_encoder failure"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "simulated mid-attach"),
+        ):
+            attach_hybrid_offload(
+                pipe3,
+                tr3,
+                text_encoder=te3,
+                spec=spec3,
+                device="cuda:0",
+                reserve_bytes=0,
+            )
+        self.assertGreaterEqual(len(empty_caches), 1)
+        self.assertEqual(_count_all_forward_hooks(tr3), 0)
+        self.assertEqual(_count_diffusers_hooks(tr3), 0)
+        self.assertEqual(_count_all_forward_hooks(te3), 0)
+        self.assertEqual(_count_diffusers_hooks(te3), 0)
+        self.assertEqual(_count_all_forward_hooks(vae3), 0)
+        self.assertFalse(hasattr(pipe3, "_lsp_enter_phase"))
+        self.assertFalse(hasattr(pipe3, "_lsp_stager"))
+        self.assertFalse(hasattr(pipe3, "_lsp_offload_handles"))
+        self.assertFalse(hasattr(pipe3, "_lsp_offload_plan"))
+        self.assertFalse(hasattr(pipe3, "_lsp_offload_spec"))
+        self.assertFalse(hasattr(tr3, "_lsp_offload_plan"))
+        self.assertFalse(hasattr(vae3, "_lsp_ensure_onloaded"))
+
+    def test_weights_sha256_invariance_on_real_wan_and_wrapper_subclass_stager_rollback(
+        self,
+    ):
+        from diffusers import WanTransformer3DModel
+
+        from lsp.runtime import weights
+
+        self.enterContext(torch.random.fork_rng(devices=[]))
+        torch.manual_seed(123)
+
+        # 1. Real WanTransformer3DModel + AutoencoderKLWan weights() SHA-256 invariance
+        #    across attach, forward, dit <-> video_vae(backward=True) cycles, offload_stranded, detach.
+        wan_tr = (
+            WanTransformer3DModel(
+                patch_size=(1, 2, 2),
+                num_attention_heads=2,
+                attention_head_dim=16,
+                in_channels=4,
+                out_channels=4,
+                text_dim=16,
+                freq_dim=16,
+                ffn_dim=32,
+                num_layers=4,
+                cross_attn_norm=True,
+                qk_norm="rms_norm_across_heads",
+            )
+            .bfloat16()
+            .eval()
+            .requires_grad_(False)
+        )
+        wan_vae = self._make_tiny_wan_vae()
+        pipe = SimpleNamespace(
+            transformer=wan_tr,
+            vae=wan_vae,
+            components={"transformer": wan_tr, "vae": wan_vae},
+        )
+        initial_digest = weights(pipe)
+
+        b0 = module_bytes(wan_tr.blocks[0])
+        non_block = module_bytes(wan_tr) - sum(module_bytes(b) for b in wan_tr.blocks)
+        fake_total = non_block + 2 * b0 + 1
+
+        hidden = torch.randn(1, 4, 1, 4, 4, dtype=torch.bfloat16)
+        timestep = torch.tensor([500.0])
+        encoder_hidden = torch.randn(1, 3, 16, dtype=torch.bfloat16)
+
+        with patch("lsp.offload._device_total_bytes", return_value=fake_total):
+            attach_hybrid_offload(pipe, wan_tr, device="cpu", reserve_bytes=0)
+        self.assertEqual(weights(pipe), initial_digest)
+
+        with torch.no_grad():
+            wan_tr(
+                hidden_states=hidden,
+                timestep=timestep,
+                encoder_hidden_states=encoder_hidden,
+                return_dict=False,
+            )
+        self.assertEqual(weights(pipe), initial_digest)
+
+        # Simulate GPU stager onload/offload cycle on Wan blocks and verify exact digest preservation.
+        stager = _ResidentBlockStager(
+            list(wan_tr.blocks[:2]), onload_device="meta", offload_device="cpu"
+        )
+        stager.onload()
+        stager.offload(backward=True)
+        self.assertEqual(weights(pipe), initial_digest)
+
+        offload_stranded(pipe)
+        self.assertEqual(weights(pipe), initial_digest)
+        detach_offload(pipe)
+        self.assertEqual(weights(pipe), initial_digest)
+
+        # 2. _ResidentBlockStager zero-copy yield & full multi-block rollback on Int8Tensor-style wrapper!
+        class _MiniInt8Wrapper(torch.Tensor):
+            @staticmethod
+            def __new__(cls, qdata, scale):
+                return torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    qdata.shape,
+                    dtype=scale.dtype,
+                    device=qdata.device,
+                    requires_grad=False,
+                )
+
+            def __init__(self, qdata, scale):
+                self.qdata = qdata
+                self.scale = scale
+
+            def __tensor_flatten__(self):
+                return ["qdata", "scale"], {}
+
+            @classmethod
+            def __tensor_unflatten__(cls, inner, ctx, outer_size, outer_stride):
+                return cls(inner["qdata"], inner["scale"])
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types_, args=(), kwargs=None):
+                kwargs = kwargs or {}
+                if func is torch.ops.aten.detach.default:
+                    return cls(args[0].qdata.detach(), args[0].scale.detach())
+                if func is torch.ops.aten._to_copy.default:
+                    dev = kwargs.get("device", args[0].device)
+                    return cls(
+                        args[0].qdata.to(device=dev), args[0].scale.to(device=dev)
+                    )
+                raise NotImplementedError(func)
+
+        class _QuantBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(
+                    _MiniInt8Wrapper(
+                        torch.randint(-127, 127, (8, 8), dtype=torch.int8),
+                        torch.ones((8, 1), dtype=torch.bfloat16),
+                    ),
+                    requires_grad=False,
+                )
+
+        qb0, qb1 = _QuantBlock(), _QuantBlock()
+        q0_ptr, s0_ptr = qb0.w.qdata.data_ptr(), qb0.w.scale.data_ptr()
+        q1_ptr, s1_ptr = qb1.w.qdata.data_ptr(), qb1.w.scale.data_ptr()
+        before_q_digest = _digest(qb0, qb1)
+
+        q_stager = _ResidentBlockStager(
+            [qb0, qb1], onload_device="meta", offload_device="cpu"
+        )
+        self.assertTrue(q_stager.onload())
+        self.assertEqual(qb0.w.qdata.device.type, "meta")
+        self.assertEqual(qb1.w.scale.device.type, "meta")
+        self.assertTrue(q_stager.offload(backward=True))
+        self.assertEqual(qb0.w.qdata.data_ptr(), q0_ptr)
+        self.assertEqual(qb0.w.scale.data_ptr(), s0_ptr)
+        self.assertEqual(qb1.w.qdata.data_ptr(), q1_ptr)
+        self.assertEqual(qb1.w.scale.data_ptr(), s1_ptr)
+        self.assertEqual(_digest(qb0, qb1), before_q_digest)
+
+        # Fail on qb1.w.scale move (move #4 to meta) -> BOTH qb0 and qb1 roll back zero-copy!
+        real_to = torch.Tensor.to
+        moves = {"n": 0}
+
+        def fail_on_fourth(tensor, *args, **kwargs):
+            target = args[0] if args else kwargs.get("device")
+            if target is not None and torch.device(target).type == "meta":
+                moves["n"] += 1
+                if moves["n"] == 4:
+                    raise RuntimeError("simulated INT8 OOM on qb1.scale")
+            return real_to(tensor, *args, **kwargs)
+
+        with (
+            patch.object(torch.Tensor, "to", fail_on_fourth),
+            self.assertRaisesRegex(RuntimeError, "simulated INT8 OOM"),
+        ):
+            q_stager.onload()
+
+        self.assertEqual(qb0.w.qdata.device.type, "cpu")
+        self.assertEqual(qb0.w.scale.device.type, "cpu")
+        self.assertEqual(qb1.w.qdata.device.type, "cpu")
+        self.assertEqual(qb1.w.scale.device.type, "cpu")
+        self.assertEqual(qb0.w.qdata.data_ptr(), q0_ptr)
+        self.assertEqual(qb1.w.qdata.data_ptr(), q1_ptr)
+        self.assertEqual(_digest(qb0, qb1), before_q_digest)
+
+    def test_detach_offload_moves_remaining_accelerator_tensors_to_cpu(self):
+        tr = _SyntheticWanTransformer(num_blocks=2, dim=16)
+        pipe = SimpleNamespace(transformer=tr, _lsp_managed_modules=(tr,))
+        moved: list[tuple[int, torch.device]] = []
+
+        with (
+            patch("lsp.offload._has_accelerator_tensors", return_value=True),
+            patch(
+                "lsp.offload._move_module_to_device",
+                side_effect=lambda mod, dev, **kw: moved.append((id(mod), dev)) or mod,
+            ),
+        ):
+            detach_offload(pipe)
+        self.assertEqual(moved, [(id(tr), torch.device("cpu"))])
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from lsp.offload import (
     DEFAULT_VAE_BACKWARD_EXTRA_GIB,
     DEFAULT_VRAM_HEADROOM_GIB,
     VRAM_HEADROOM_ENV,
+    VRAM_HEADROOM_ENV_GENERIC,
     _apply_transformer_offload,
     _park_vae_during_dit,
     attach_h3_int8,
@@ -422,6 +423,7 @@ class VRAMResidencyPlannerTests(unittest.TestCase):
     def test_env_headroom_override_and_invalid_value_rejection(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop(VRAM_HEADROOM_ENV, None)
+            os.environ.pop(VRAM_HEADROOM_ENV_GENERIC, None)
             self.assertEqual(
                 resolve_vram_reserve_bytes(),
                 round(DEFAULT_VRAM_HEADROOM_GIB * _GIB),

@@ -42,7 +42,6 @@ _DEFAULT_PARKABLE_SUBMODULES: tuple[str, ...] = (
 )
 _GIB = 1024**3
 _CPU = torch.device("cpu")
-_VALID_PHASES = frozenset(H3_PHASES)
 
 
 @dataclass(frozen=True)
@@ -63,7 +62,9 @@ class OffloadSpec:
                 )
             object.__setattr__(self, "block_attr", self.block_attr.strip())
 
-        if isinstance(self.phases, str) or not isinstance(self.phases, Iterable):
+        if isinstance(self.phases, (str, bytes, bytearray, Mapping)) or not isinstance(
+            self.phases, Iterable
+        ):
             raise TypeError(
                 f"phases must be an iterable of non-empty strings, got {self.phases!r}"
             )
@@ -86,7 +87,9 @@ class OffloadSpec:
         raw_attrs = self.component_attrs
         if isinstance(raw_attrs, Mapping):
             pairs = list(raw_attrs.items())
-        elif isinstance(raw_attrs, str) or not isinstance(raw_attrs, Iterable):
+        elif isinstance(raw_attrs, (str, bytes, bytearray)) or not isinstance(
+            raw_attrs, Iterable
+        ):
             raise TypeError(
                 "component_attrs must be a mapping or iterable of (phase, attr) pairs"
             )
@@ -118,6 +121,16 @@ class OffloadSpec:
             seen_keys.add(clean_key)
             normalized_attrs.append((clean_key, clean_attr))
         object.__setattr__(self, "component_attrs", tuple(normalized_attrs))
+
+        seen_resolved: dict[str, str] = {}
+        for phase in self.phases:
+            resolved = self.attr_for_phase(phase)
+            if resolved in seen_resolved:
+                raise ValueError(
+                    f"phases {seen_resolved[resolved]!r} and {phase!r} alias the same "
+                    f"component attribute {resolved!r}"
+                )
+            seen_resolved[resolved] = phase
 
         if type(self.require_quantized) is not bool:
             raise TypeError(
@@ -485,10 +498,33 @@ def _swap_param(param, replacement):
     torch.utils.swap_tensors(param, replacement)
 
 
+def _tensor_needs_offload(tensor, offload_device: torch.device) -> bool:
+    if hasattr(tensor, "__tensor_flatten__"):
+        names, _ = tensor.__tensor_flatten__()
+        return any(
+            _tensor_needs_offload(getattr(tensor, n), offload_device) for n in names
+        )
+    return tensor.device.type != "meta" and not _same_device(
+        tensor.device, offload_device
+    )
+
+
+def _has_accelerator_tensors(
+    module: torch.nn.Module, offload_device: torch.device = _CPU
+) -> bool:
+    for param in module.parameters():
+        if _tensor_needs_offload(param, offload_device):
+            return True
+    for buf in module.buffers():
+        if _tensor_needs_offload(buf, offload_device):
+            return True
+    return False
+
+
 def _move_module_to_device(module: torch.nn.Module, device, *, recurse=True):
     """Move parameters and buffers to device, handling torchao wrapper subclasses safely."""
     target = torch.device(device)
-    with torch.no_grad():
+    with torch.inference_mode(False), torch.no_grad():
 
         def move_one(mod):
             for param in mod._parameters.values():
@@ -501,7 +537,7 @@ def _move_module_to_device(module: torch.nn.Module, device, *, recurse=True):
                     )
                     _swap_param(param, moved)
                 elif not _same_device(param.device, target):
-                    param.data = param.data.to(target)
+                    _swap_param(param, param.detach().to(target))
             for key, buf in list(mod._buffers.items()):
                 if buf is None:
                     continue
@@ -545,19 +581,23 @@ class _ResidentBlockStager:
         self.offload_device = torch.device(offload_device)
         self._cpu_params = {}
         self._cpu_buffers = {}
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             for block in self.blocks:
                 for param in block.parameters():
                     self._cpu_params[param] = (
-                        _apply_wrapper_tensor(param, lambda t: t.data.cpu())
+                        _apply_wrapper_tensor(
+                            param, lambda t: t.data.to(self.offload_device)
+                        )
                         if hasattr(param, "__tensor_flatten__")
-                        else param.data.cpu()
+                        else param.data.to(self.offload_device)
                     )
                 for buf in block.buffers():
                     self._cpu_buffers[buf] = (
-                        _apply_wrapper_tensor(buf, lambda t: t.data.cpu())
+                        _apply_wrapper_tensor(
+                            buf, lambda t: t.data.to(self.offload_device)
+                        )
                         if hasattr(buf, "__tensor_flatten__")
-                        else buf.data.cpu()
+                        else buf.data.to(self.offload_device)
                     )
 
     @property
@@ -569,30 +609,32 @@ class _ResidentBlockStager:
         return self.blocks[: self.forward_offset]
 
     def _restore_block_to_offload(self, block) -> None:
-        for param in block.parameters():
-            if _tensor_on_device(param, self.offload_device):
-                continue
-            src = self._cpu_params[param]
-            if hasattr(param, "__tensor_flatten__"):
-                # Rebuild outer wrapper so swap_tensors drops GPU inner tensors
-                # instead of moving them into self._cpu_params.
-                fresh = _apply_wrapper_tensor(src, lambda t: t)
-                _swap_param(param, fresh)
-            else:
-                _swap_param(param, src.detach())
-        for buf in block.buffers():
-            if _tensor_on_device(buf, self.offload_device):
-                continue
-            src = self._cpu_buffers[buf]
-            if hasattr(buf, "__tensor_flatten__"):
-                fresh = _apply_wrapper_tensor(src, lambda t: t)
-                torch.utils.swap_tensors(buf, fresh)
-            else:
-                torch.utils.swap_tensors(buf, src.detach())
+        with torch.inference_mode(False), torch.no_grad():
+            for param in block.parameters():
+                if _tensor_on_device(param, self.offload_device):
+                    continue
+                src = self._cpu_params[param]
+                if hasattr(param, "__tensor_flatten__"):
+                    # Rebuild outer wrapper so swap_tensors drops GPU inner tensors
+                    # instead of moving them into self._cpu_params.
+                    fresh = _apply_wrapper_tensor(src, lambda t: t)
+                    _swap_param(param, fresh)
+                else:
+                    _swap_param(param, src.detach())
+            for buf in block.buffers():
+                if _tensor_on_device(buf, self.offload_device):
+                    continue
+                src = self._cpu_buffers[buf]
+                if hasattr(buf, "__tensor_flatten__"):
+                    fresh = _apply_wrapper_tensor(src, lambda t: t)
+                    torch.utils.swap_tensors(buf, fresh)
+                else:
+                    torch.utils.swap_tensors(buf, src.detach())
 
     def _onload_blocks(self, targets) -> bool:
         moved_any = False
-        with torch.no_grad():
+        moved_blocks = []
+        with torch.inference_mode(False), torch.no_grad():
             for block in targets:
                 if _block_all_on_device(block, self.onload_device):
                     continue
@@ -621,8 +663,14 @@ class _ResidentBlockStager:
                         else:
                             torch.utils.swap_tensors(buf, src.to(self.onload_device))
                 except BaseException:
-                    self._restore_block_to_offload(block)
+                    try:
+                        self._restore_block_to_offload(block)
+                        for prev in reversed(moved_blocks):
+                            self._restore_block_to_offload(prev)
+                    finally:
+                        _empty_cuda_cache(self.onload_device)
                     raise
+                moved_blocks.append(block)
         return moved_any
 
     def is_on_device(self) -> bool:
@@ -640,7 +688,7 @@ class _ResidentBlockStager:
             return False
         targets = self.blocks if backward else self.blocks[self.forward_offset :]
         moved_any = False
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             for block in targets:
                 if _block_all_on_device(block, self.offload_device):
                     continue
@@ -682,27 +730,35 @@ def _apply_transformer_offload(
     mode = plan["mode"]
     if mode == "block_offload":
         use_stream = onload_device.type == "cuda" and torch.cuda.is_available()
-        if callable(getattr(transformer, "enable_group_offload", None)):
-            transformer.enable_group_offload(
-                offload_type="block_level",
-                num_blocks_per_group=1,
-                use_stream=use_stream,
-                onload_device=onload_device,
-                offload_device=offload_device,
-                low_cpu_mem_usage=True,
-            )
-        else:
-            from diffusers.hooks import apply_group_offloading
+        try:
+            if callable(getattr(transformer, "enable_group_offload", None)):
+                transformer.enable_group_offload(
+                    offload_type="block_level",
+                    num_blocks_per_group=1,
+                    use_stream=use_stream,
+                    onload_device=onload_device,
+                    offload_device=offload_device,
+                    low_cpu_mem_usage=True,
+                )
+            else:
+                from diffusers.hooks import apply_group_offloading
 
-            apply_group_offloading(
-                transformer,
-                offload_type="block_level",
-                num_blocks_per_group=1,
-                use_stream=use_stream,
-                onload_device=onload_device,
-                offload_device=offload_device,
-                low_cpu_mem_usage=True,
-            )
+                apply_group_offloading(
+                    transformer,
+                    offload_type="block_level",
+                    num_blocks_per_group=1,
+                    use_stream=use_stream,
+                    onload_device=onload_device,
+                    offload_device=offload_device,
+                    low_cpu_mem_usage=True,
+                )
+        except BaseException:
+            try:
+                _offload_module_groups([transformer])
+                _remove_group_offload_hooks(transformer)
+            finally:
+                _empty_cuda_cache(onload_device)
+            raise
         return None
 
     block_list, block_sizes, non_block_bytes = _measure_transformer_blocks(
@@ -741,108 +797,126 @@ def _apply_transformer_offload(
             )
             stager.offload(backward=False)
 
-    if mode == "full_gpu":
-        if stager is None:
-            _move_module_to_device(transformer, onload_device)
-        else:
-            for child in transformer.children():
-                if child is blocks:
-                    continue
-                _move_module_to_device(child, onload_device)
-            _move_module_to_device(transformer, onload_device, recurse=False)
-            for block in block_list[:backward_safe_prefix]:
-                _move_module_to_device(block, onload_device)
+    try:
+        if mode == "full_gpu":
+            if stager is None:
+                _move_module_to_device(transformer, onload_device)
+            else:
+                for child in transformer.children():
+                    if child is blocks:
+                        continue
+                    _move_module_to_device(child, onload_device)
+                _move_module_to_device(transformer, onload_device, recurse=False)
+                for block in block_list[:backward_safe_prefix]:
+                    _move_module_to_device(block, onload_device)
+                stager._onload_blocks(stager.backward_only_blocks)
+            return stager
+
+        # Hybrid mode: keep non-block modules and blocks[:resident_blocks] resident,
+        # and apply Diffusers 0.44 block-level group offloading only to blocks[resident_blocks:].
+        from diffusers.hooks.group_offloading import (
+            _GROUP_OFFLOADING,
+            GroupOffloadingConfig,
+            GroupOffloadingHook,
+            GroupOffloadingType,
+            ModuleGroup,
+            _raise_error_if_accelerate_model_or_sequential_hook_present,
+        )
+        from diffusers.hooks.hooks import HookRegistry
+        from diffusers.utils.torch_utils import TorchDeviceBackend
+
+        _raise_error_if_accelerate_model_or_sequential_hook_present(transformer)
+
+        for child in transformer.children():
+            if child is blocks:
+                continue
+            _move_module_to_device(child, onload_device)
+        _move_module_to_device(transformer, onload_device, recurse=False)
+        for block in block_list[:backward_safe_prefix]:
+            _move_module_to_device(block, onload_device)
+        if stager is not None:
             stager._onload_blocks(stager.backward_only_blocks)
-        return stager
 
-    # Hybrid mode: keep non-block modules and blocks[:resident_blocks] resident,
-    # and apply Diffusers 0.44 block-level group offloading only to blocks[resident_blocks:].
-    from diffusers.hooks.group_offloading import (
-        _GROUP_OFFLOADING,
-        GroupOffloadingConfig,
-        GroupOffloadingHook,
-        GroupOffloadingType,
-        ModuleGroup,
-        _raise_error_if_accelerate_model_or_sequential_hook_present,
-    )
-    from diffusers.hooks.hooks import HookRegistry
-    from diffusers.utils.torch_utils import TorchDeviceBackend
-
-    _raise_error_if_accelerate_model_or_sequential_hook_present(transformer)
-
-    for child in transformer.children():
-        if child is blocks:
-            continue
-        _move_module_to_device(child, onload_device)
-    _move_module_to_device(transformer, onload_device, recurse=False)
-    for block in block_list[:backward_safe_prefix]:
-        _move_module_to_device(block, onload_device)
-    if stager is not None:
-        stager._onload_blocks(stager.backward_only_blocks)
-
-    use_stream = onload_device.type == "cuda" and torch.cuda.is_available()
-    stream = TorchDeviceBackend(onload_device).Stream() if use_stream else None
-    config = GroupOffloadingConfig(
-        onload_device=onload_device,
-        offload_device=offload_device,
-        offload_type=GroupOffloadingType.BLOCK_LEVEL,
-        num_blocks_per_group=1,
-        non_blocking=use_stream,
-        stream=stream,
-        record_stream=False,
-        low_cpu_mem_usage=True,
-        exclude_kwargs=getattr(transformer, "_skip_keys", None),
-    )
-
-    offloaded_hooks = []
-    for idx in range(resident_blocks, total_blocks):
-        block = block_list[idx]
-        registry = HookRegistry.check_if_exists_or_initialize(block)
-        existing = registry.get_hook(_GROUP_OFFLOADING)
-        if existing is not None:
-            offloaded_hooks.append(existing)
-            continue
-        group = ModuleGroup(
-            modules=[block],
-            offload_device=offload_device,
+        use_stream = onload_device.type == "cuda" and torch.cuda.is_available()
+        stream = TorchDeviceBackend(onload_device).Stream() if use_stream else None
+        config = GroupOffloadingConfig(
             onload_device=onload_device,
-            offload_leader=block,
-            onload_leader=block,
+            offload_device=offload_device,
+            offload_type=GroupOffloadingType.BLOCK_LEVEL,
+            num_blocks_per_group=1,
             non_blocking=use_stream,
             stream=stream,
             record_stream=False,
             low_cpu_mem_usage=True,
-            onload_self=True,
-            group_id=f"{resolved_attr}_{idx}_{idx}",
+            exclude_kwargs=getattr(transformer, "_skip_keys", None),
         )
-        hook = GroupOffloadingHook(group, config=config)
-        registry.register_hook(hook, _GROUP_OFFLOADING)
-        offloaded_hooks.append(hook)
 
-    for old_handle in getattr(transformer, "_lsp_offload_handles", ()):
-        old_handle.remove()
-    prefetch_handles = []
-    if stream is not None and offloaded_hooks and resident_blocks > 0:
-        for i in range(len(offloaded_hooks) - 1):
-            offloaded_hooks[i].next_group = offloaded_hooks[i + 1].group
-            offloaded_hooks[i + 1].group.onload_self = False
-        first_group = offloaded_hooks[0].group
-        first_group.onload_self = False
-
-        def _prefetch_first_offloaded(_module, _args):
-            first_group.onload_()
-
-        prefetch_handles.append(
-            block_list[resident_blocks - 1].register_forward_pre_hook(
-                _prefetch_first_offloaded
+        offloaded_hooks = []
+        for idx in range(resident_blocks, total_blocks):
+            block = block_list[idx]
+            registry = HookRegistry.check_if_exists_or_initialize(block)
+            existing = registry.get_hook(_GROUP_OFFLOADING)
+            if existing is not None:
+                offloaded_hooks.append(existing)
+                continue
+            group = ModuleGroup(
+                modules=[block],
+                offload_device=offload_device,
+                onload_device=onload_device,
+                offload_leader=block,
+                onload_leader=block,
+                non_blocking=use_stream,
+                stream=stream,
+                record_stream=False,
+                low_cpu_mem_usage=True,
+                onload_self=True,
+                group_id=f"{resolved_attr}_{idx}_{idx}",
             )
-        )
-    transformer._lsp_offload_handles = tuple(prefetch_handles)
+            hook = GroupOffloadingHook(group, config=config)
+            registry.register_hook(hook, _GROUP_OFFLOADING)
+            offloaded_hooks.append(hook)
 
-    if hasattr(transformer, "_diffusers_hook"):
-        transformer._diffusers_hook.invalidate_child_registries_cache()
+        for old_handle in getattr(transformer, "_lsp_offload_handles", ()):
+            old_handle.remove()
+        prefetch_handles = []
+        if stream is not None and offloaded_hooks and resident_blocks > 0:
+            for i in range(len(offloaded_hooks) - 1):
+                offloaded_hooks[i].next_group = offloaded_hooks[i + 1].group
+                offloaded_hooks[i + 1].group.onload_self = False
+            first_group = offloaded_hooks[0].group
+            first_group.onload_self = False
 
-    return stager
+            def _prefetch_first_offloaded(_module, _args):
+                first_group.onload_()
+
+            prefetch_handles.append(
+                block_list[resident_blocks - 1].register_forward_pre_hook(
+                    _prefetch_first_offloaded
+                )
+            )
+        transformer._lsp_offload_handles = tuple(prefetch_handles)
+
+        if hasattr(transformer, "_diffusers_hook"):
+            transformer._diffusers_hook.invalidate_child_registries_cache()
+
+        return stager
+    except BaseException:
+        try:
+            if stager is not None:
+                stager.offload(backward=True)
+            _offload_module_groups([transformer])
+            for handle in getattr(transformer, "_lsp_offload_handles", ()):
+                handle.remove()
+            if hasattr(transformer, "_lsp_offload_handles"):
+                delattr(transformer, "_lsp_offload_handles")
+            _remove_group_offload_hooks(transformer)
+            if not _same_device(
+                onload_device, offload_device
+            ) and _has_accelerator_tensors(transformer, offload_device):
+                _move_module_to_device(transformer, offload_device)
+        finally:
+            _empty_cuda_cache(onload_device)
+        raise
 
 
 def _collect_managed_modules(pipe) -> list[torch.nn.Module]:
@@ -880,41 +954,58 @@ def _collect_managed_modules(pipe) -> list[torch.nn.Module]:
 def _offload_module_groups(modules: Iterable[torch.nn.Module]) -> None:
     """Synchronize streams and offload any stranded Diffusers ModuleGroups."""
     seen_groups: set[int] = set()
-    for root in modules:
-        if not isinstance(root, torch.nn.Module):
-            continue
-        for mod in root.modules():
-            registry = getattr(mod, "_diffusers_hook", None)
-            hooks = getattr(registry, "hooks", None)
-            if not isinstance(hooks, dict):
+    with torch.inference_mode(False), torch.no_grad():
+        for root in modules:
+            if not isinstance(root, torch.nn.Module):
                 continue
-            for hook in hooks.values():
-                group = getattr(hook, "group", None)
-                if group is None or id(group) in seen_groups:
+            for mod in root.modules():
+                registry = getattr(mod, "_diffusers_hook", None)
+                hooks = getattr(registry, "hooks", None)
+                if not isinstance(hooks, dict):
                     continue
-                seen_groups.add(id(group))
-                stream = getattr(group, "stream", None)
-                if stream is not None and hasattr(stream, "synchronize"):
-                    stream.synchronize()
-                if callable(getattr(group, "offload_", None)):
-                    group.offload_()
+                for hook in hooks.values():
+                    group = getattr(hook, "group", None)
+                    if group is None or id(group) in seen_groups:
+                        continue
+                    seen_groups.add(id(group))
+                    stream = getattr(group, "stream", None)
+                    if stream is not None and hasattr(stream, "synchronize"):
+                        stream.synchronize()
+                    if callable(getattr(group, "offload_", None)):
+                        group.offload_()
 
 
 def _remove_group_offload_hooks(mod: torch.nn.Module) -> None:
     """Remove all Diffusers group-offloading hooks from mod and its submodules."""
     try:
-        from diffusers.hooks.group_offloading import _GROUP_OFFLOADING
+        from diffusers.hooks.group_offloading import (
+            _GROUP_OFFLOADING,
+            _LAYER_EXECUTION_TRACKER,
+            _LAZY_PREFETCH_GROUP_OFFLOADING,
+        )
     except ImportError:
         return
+    hook_names = (
+        _GROUP_OFFLOADING,
+        _LAYER_EXECUTION_TRACKER,
+        _LAZY_PREFETCH_GROUP_OFFLOADING,
+    )
+    surviving = []
     for sub in mod.modules():
         registry = getattr(sub, "_diffusers_hook", None)
         if registry is None or not hasattr(registry, "remove_hook"):
             continue
-        registry.remove_hook(_GROUP_OFFLOADING, recurse=False)
+        for name in hook_names:
+            registry.remove_hook(name, recurse=False)
         hooks = getattr(registry, "hooks", None)
         hook_order = getattr(registry, "_hook_order", None)
         if not hooks and not hook_order and hasattr(sub, "_diffusers_hook"):
             delattr(sub, "_diffusers_hook")
+        else:
+            surviving.append(registry)
+    for registry in surviving:
+        if hasattr(registry, "invalidate_child_registries_cache"):
+            registry.invalidate_child_registries_cache()
 
 
 def _detach_phase_coordinator(pipe) -> None:
@@ -976,6 +1067,7 @@ def detach_offload(pipe) -> None:
             stager.blocks.clear()
         delattr(pipe, "_lsp_stager")
 
+    moved_accelerator = False
     for mod in managed:
         for handle in getattr(mod, "_lsp_offload_handles", ()):
             handle.remove()
@@ -986,6 +1078,12 @@ def detach_offload(pipe) -> None:
         if hasattr(mod, "_lsp_ensure_onloaded"):
             delattr(mod, "_lsp_ensure_onloaded")
         _remove_group_offload_hooks(mod)
+        if _has_accelerator_tensors(mod, _CPU):
+            _move_module_to_device(mod, _CPU)
+            moved_accelerator = True
+
+    if moved_accelerator and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     for attr in ("_lsp_offload_spec", "_lsp_managed_modules", "_lsp_offload_plan"):
         if hasattr(pipe, attr):
@@ -1008,6 +1106,76 @@ def detach_h3_offload(pipe) -> None:
     detach_offload(pipe)
 
 
+def _relocate_tensors(value, target: torch.device):
+    """Recursively relocate mismatched torch.Tensors inside containers to target."""
+    if isinstance(value, torch.Tensor):
+        if not _same_device(value.device, target):
+            return value.to(target), True
+        return value, False
+    if isinstance(value, tuple):
+        moved = False
+        items = []
+        for item in value:
+            new_item, item_moved = _relocate_tensors(item, target)
+            if item_moved:
+                moved = True
+            items.append(new_item)
+        if not moved:
+            return value, False
+        if hasattr(value, "_fields"):
+            return type(value)(*items), True
+        return tuple(items), True
+    if isinstance(value, list):
+        moved = False
+        items = []
+        for item in value:
+            new_item, item_moved = _relocate_tensors(item, target)
+            if item_moved:
+                moved = True
+            items.append(new_item)
+        return (items, True) if moved else (value, False)
+    if isinstance(value, dict):
+        moved = False
+        new_dict = {}
+        for k, v in value.items():
+            new_v, v_moved = _relocate_tensors(v, target)
+            if v_moved:
+                moved = True
+            new_dict[k] = new_v
+        return (new_dict, True) if moved else (value, False)
+    return value, False
+
+
+def _resolve_phase_modules(
+    pipe,
+    transformer,
+    *,
+    spec: OffloadSpec,
+    text_encoder=None,
+) -> dict[str, torch.nn.Module | None]:
+    """Resolve phase names to nn.Modules and fail closed if two phases alias the same module."""
+    phase_modules: dict[str, torch.nn.Module | None] = {}
+    seen_mods: dict[int, str] = {}
+    for phase in spec.phases:
+        if phase == "dit" and isinstance(transformer, torch.nn.Module):
+            mod = transformer
+        elif phase == "text_encoder" and isinstance(text_encoder, torch.nn.Module):
+            mod = text_encoder
+        else:
+            raw = getattr(pipe, spec.attr_for_phase(phase), None)
+            mod = raw if isinstance(raw, torch.nn.Module) else None
+        if mod is not None:
+            mid = id(mod)
+            if mid in seen_mods:
+                raise ValueError(
+                    f"phases {seen_mods[mid]!r} and {phase!r} alias the same module "
+                    f"({type(mod).__name__})"
+                )
+            seen_mods[mid] = phase
+        phase_modules[phase] = mod
+    return phase_modules
+
+
 def _install_phase_coordinator(
     pipe,
     transformer,
@@ -1024,26 +1192,21 @@ def _install_phase_coordinator(
     ``("text_encoder", "dit", "video_vae")``, or 4-phase A/V for H3) under a reentrant
     ``RLock``, with ``<1ms`` zero-copy resident-block yield on non-DiT phases.
     """
-    _detach_phase_coordinator(pipe)
-
     active_spec = spec if spec is not None else OffloadSpec()
     if not isinstance(active_spec, OffloadSpec):
         raise TypeError(
             f"spec must be an OffloadSpec or None, got {type(active_spec).__name__}"
         )
 
-    valid_phases = frozenset(active_spec.phases)
-    phase_modules: dict[str, torch.nn.Module | None] = {}
-    for phase in active_spec.phases:
-        if phase == "dit" and isinstance(transformer, torch.nn.Module):
-            mod = transformer
-        elif phase == "text_encoder" and isinstance(text_encoder, torch.nn.Module):
-            mod = text_encoder
-        else:
-            raw = getattr(pipe, active_spec.attr_for_phase(phase), None)
-            mod = raw if isinstance(raw, torch.nn.Module) else None
-        phase_modules[phase] = mod
+    phase_modules = _resolve_phase_modules(
+        pipe,
+        transformer,
+        spec=active_spec,
+        text_encoder=text_encoder,
+    )
+    _detach_phase_coordinator(pipe)
 
+    valid_phases = frozenset(active_spec.phases)
     parkable_phase_order = tuple(
         phase
         for phase in active_spec.phases
@@ -1069,7 +1232,8 @@ def _install_phase_coordinator(
             return False
         current = _vae_device(mod)
         if current is not None and not _same_device(current, offload):
-            mod.to(offload)
+            with torch.inference_mode(False), torch.no_grad():
+                mod.to(offload)
             return True
         return False
 
@@ -1078,7 +1242,16 @@ def _install_phase_coordinator(
             return False
         current = _vae_device(mod)
         if current is None or not _same_device(current, onload):
-            mod.to(onload)
+            try:
+                with torch.inference_mode(False), torch.no_grad():
+                    mod.to(onload)
+            except BaseException:
+                try:
+                    with torch.inference_mode(False), torch.no_grad():
+                        mod.to(offload)
+                finally:
+                    _empty_cuda_cache(onload)
+                raise
             return True
         return False
 
@@ -1109,7 +1282,11 @@ def _install_phase_coordinator(
                 if freed:
                     _empty_cuda_cache(onload)
                 if stager is not None:
-                    stager.onload()
+                    try:
+                        stager.onload()
+                    except BaseException:
+                        _empty_cuda_cache(onload)
+                        raise
                 return phase_modules.get("dit")
             if phase == "text_encoder":
                 _park_all_locked()
@@ -1149,16 +1326,15 @@ def _install_phase_coordinator(
         return _ensure
 
     def _make_parkable_pre_hook(phase_name: str):
-        def _onload_component(module, args):
+        def _onload_component(module, args, kwargs):
             enter_phase(phase_name, backward=torch.is_grad_enabled())
             actual = _module_device(module)
-            if (
-                actual is not None
-                and args
-                and isinstance(args[0], torch.Tensor)
-                and not _same_device(args[0].device, actual)
-            ):
-                return (args[0].to(actual), *args[1:])
+            if actual is None:
+                return None
+            new_args, args_moved = _relocate_tensors(args, actual)
+            new_kwargs, kwargs_moved = _relocate_tensors(kwargs, actual)
+            if args_moved or kwargs_moved:
+                return new_args, new_kwargs
             return None
 
         return _onload_component
@@ -1201,7 +1377,11 @@ def _install_phase_coordinator(
             if id(target) in hooked:
                 continue
             hooked.add(id(target))
-            handles.append(target.register_forward_pre_hook(pre_hook, prepend=True))
+            handles.append(
+                target.register_forward_pre_hook(
+                    pre_hook, prepend=True, with_kwargs=True
+                )
+            )
 
     pipe._lsp_offload_handles = tuple(handles)
     return pipe._lsp_offload_handles
@@ -1264,12 +1444,17 @@ def attach_hybrid_offload(
 
     dit_attr = active_spec.attr_for_phase("dit")
     te_attr = active_spec.attr_for_phase("text_encoder")
-    if text_encoder is None and "text_encoder" in active_spec.phases:
+    if text_encoder is not None:
+        if not isinstance(text_encoder, torch.nn.Module):
+            raise TypeError("text_encoder must be a torch.nn.Module or None")
+        if "text_encoder" not in active_spec.phases:
+            raise ValueError(
+                "text_encoder was provided but 'text_encoder' is not in OffloadSpec.phases"
+            )
+    elif "text_encoder" in active_spec.phases:
         candidate_te = getattr(pipe, te_attr, None)
         if isinstance(candidate_te, torch.nn.Module):
             text_encoder = candidate_te
-    elif text_encoder is not None and not isinstance(text_encoder, torch.nn.Module):
-        raise TypeError("text_encoder must be a torch.nn.Module or None")
 
     if reserve_bytes is not None:
         if (
@@ -1294,6 +1479,14 @@ def attach_hybrid_offload(
             if not any(isinstance(p, Int8Tensor) for p in module.parameters()):
                 raise RuntimeError(f"INT8 weights missing from {type(module).__name__}")
 
+    # Validate phase-to-module uniqueness before mutating pipe or detaching prior hooks.
+    resolved_phase_modules = _resolve_phase_modules(
+        pipe,
+        transformer,
+        spec=active_spec,
+        text_encoder=text_encoder,
+    )
+
     onload_device = _normalize_device(device)
     offload_device = _CPU
     total_bytes = _device_total_bytes(onload_device)
@@ -1304,8 +1497,21 @@ def attach_hybrid_offload(
         block_attr=active_spec.block_attr,
     )
 
-    # All validation and planning succeeded; now cleanly detach any prior offload state
-    # on pipe/transformer so repeated attach_hybrid_offload calls are strictly idempotent.
+    parkable_modules = [
+        mod
+        for phase in active_spec.phases
+        if phase not in ("dit", "text_encoder")
+        and isinstance((mod := resolved_phase_modules.get(phase)), torch.nn.Module)
+    ]
+    new_active_ids = {
+        id(mod)
+        for mod in (transformer, text_encoder, *parkable_modules)
+        if isinstance(mod, torch.nn.Module)
+    }
+
+    # All validation and planning succeeded; snapshot previously managed modules and
+    # cleanly detach prior offload state so re-attach leaves zero orphaned hooks.
+    old_managed = _collect_managed_modules(pipe)
     _detach_phase_coordinator(pipe)
     old_stager = getattr(pipe, "_lsp_stager", None)
     if old_stager is not None:
@@ -1319,38 +1525,54 @@ def attach_hybrid_offload(
             old_stager.blocks.clear()
         delattr(pipe, "_lsp_stager")
 
-    _offload_module_groups([transformer])
-    for old_handle in getattr(transformer, "_lsp_offload_handles", ()):
-        old_handle.remove()
-    if hasattr(transformer, "_lsp_offload_handles"):
-        delattr(transformer, "_lsp_offload_handles")
-    _remove_group_offload_hooks(transformer)
+    reuse_text_encoder_hooks = (
+        text_encoder is not None
+        and _is_group_offload_enabled(text_encoder)
+        and _same_device(_get_group_onload_device(text_encoder), onload_device)
+    )
+
+    cleanup_seen: set[int] = set()
+    for mod in (*old_managed, transformer):
+        if not isinstance(mod, torch.nn.Module) or id(mod) in cleanup_seen:
+            continue
+        cleanup_seen.add(id(mod))
+        if reuse_text_encoder_hooks and mod is text_encoder:
+            _offload_module_groups([mod])
+            for old_handle in getattr(mod, "_lsp_offload_handles", ()):
+                old_handle.remove()
+            for attr in (
+                "_lsp_offload_handles",
+                "_lsp_offload_plan",
+                "_lsp_ensure_onloaded",
+            ):
+                if hasattr(mod, attr):
+                    delattr(mod, attr)
+            continue
+        _offload_module_groups([mod])
+        for old_handle in getattr(mod, "_lsp_offload_handles", ()):
+            old_handle.remove()
+        for attr in (
+            "_lsp_offload_handles",
+            "_lsp_offload_plan",
+            "_lsp_ensure_onloaded",
+        ):
+            if hasattr(mod, attr):
+                delattr(mod, attr)
+        _remove_group_offload_hooks(mod)
+        if id(mod) not in new_active_ids and _has_accelerator_tensors(
+            mod, offload_device
+        ):
+            _move_module_to_device(mod, offload_device)
+
+    for attr in ("_lsp_offload_spec", "_lsp_managed_modules", "_lsp_offload_plan"):
+        if hasattr(pipe, attr):
+            delattr(pipe, attr)
 
     transformer.eval().requires_grad_(False)
     if text_encoder is not None:
         text_encoder.eval().requires_grad_(False)
-
-    if callable(getattr(pipe, "update_components", None)):
-        updates = {dit_attr: transformer}
-        if text_encoder is not None:
-            updates[te_attr] = text_encoder
-        pipe.update_components(**updates)
-    else:
-        if getattr(pipe, dit_attr, None) is not transformer:
-            setattr(pipe, dit_attr, transformer)
-        if (
-            text_encoder is not None
-            and getattr(pipe, te_attr, None) is not text_encoder
-        ):
-            setattr(pipe, te_attr, text_encoder)
-
-    parkable_modules = []
-    for phase in active_spec.phases:
-        if phase in ("dit", "text_encoder"):
-            continue
-        mod = getattr(pipe, active_spec.attr_for_phase(phase), None)
-        if isinstance(mod, torch.nn.Module):
-            parkable_modules.append(mod)
+    for mod in parkable_modules:
+        mod.eval().requires_grad_(False)
 
     vae_bytes = (
         max((module_bytes(mod) for mod in parkable_modules), default=0)
@@ -1358,41 +1580,105 @@ def attach_hybrid_offload(
         else 0
     )
 
-    stager = _apply_transformer_offload(
-        transformer,
-        plan,
-        onload_device=onload_device,
-        offload_device=offload_device,
-        vae_bytes=vae_bytes,
-        block_attr=plan["block_attr"],
-    )
-    _install_phase_coordinator(
-        pipe,
-        transformer,
-        spec=active_spec,
-        device=onload_device,
-        offload_device=offload_device,
-        stager=stager,
-        text_encoder=text_encoder,
-    )
+    stager = None
+    installed_te_offload = False
+    try:
+        stager = _apply_transformer_offload(
+            transformer,
+            plan,
+            onload_device=onload_device,
+            offload_device=offload_device,
+            vae_bytes=vae_bytes,
+            block_attr=plan["block_attr"],
+        )
 
-    # Pin only the active group. Pinning both complete stacks duplicates host storage.
-    if text_encoder is not None:
-        already_offloaded = _is_group_offload_enabled(text_encoder)
-        if not (
-            already_offloaded
-            and _same_device(_get_group_onload_device(text_encoder), onload_device)
-        ):
-            if already_offloaded:
+        if callable(getattr(pipe, "update_components", None)):
+            updates = {dit_attr: transformer}
+            if text_encoder is not None:
+                updates[te_attr] = text_encoder
+            pipe.update_components(**updates)
+        else:
+            if getattr(pipe, dit_attr, None) is not transformer:
+                setattr(pipe, dit_attr, transformer)
+            if (
+                text_encoder is not None
+                and getattr(pipe, te_attr, None) is not text_encoder
+            ):
+                setattr(pipe, te_attr, text_encoder)
+
+        _install_phase_coordinator(
+            pipe,
+            transformer,
+            spec=active_spec,
+            device=onload_device,
+            offload_device=offload_device,
+            stager=stager,
+            text_encoder=text_encoder,
+        )
+
+        # Pin only the active group. Pinning both complete stacks duplicates host storage.
+        if text_encoder is not None:
+            already_offloaded = _is_group_offload_enabled(text_encoder)
+            if already_offloaded and _same_device(
+                _get_group_onload_device(text_encoder), onload_device
+            ):
+                _offload_module_groups([text_encoder])
+            else:
+                if already_offloaded:
+                    _offload_module_groups([text_encoder])
+                    _remove_group_offload_hooks(text_encoder)
+                installed_te_offload = True
+                apply_group_offloading(
+                    text_encoder,
+                    offload_type="leaf_level",
+                    onload_device=onload_device,
+                    offload_device=offload_device,
+                    low_cpu_mem_usage=True,
+                )
+    except BaseException:
+        try:
+            _detach_phase_coordinator(pipe)
+            active_stager = getattr(pipe, "_lsp_stager", None) or stager
+            if active_stager is not None:
+                if callable(getattr(active_stager, "offload", None)):
+                    active_stager.offload(backward=True)
+                if hasattr(active_stager, "_cpu_params"):
+                    active_stager._cpu_params.clear()
+                if hasattr(active_stager, "_cpu_buffers"):
+                    active_stager._cpu_buffers.clear()
+                if hasattr(active_stager, "blocks"):
+                    active_stager.blocks.clear()
+            if hasattr(pipe, "_lsp_stager"):
+                delattr(pipe, "_lsp_stager")
+
+            _offload_module_groups([transformer])
+            for handle in getattr(transformer, "_lsp_offload_handles", ()):
+                handle.remove()
+            for attr in ("_lsp_offload_handles", "_lsp_offload_plan"):
+                if hasattr(transformer, attr):
+                    delattr(transformer, attr)
+            _remove_group_offload_hooks(transformer)
+            if _has_accelerator_tensors(transformer, offload_device):
+                _move_module_to_device(transformer, offload_device)
+
+            if installed_te_offload and text_encoder is not None:
                 _offload_module_groups([text_encoder])
                 _remove_group_offload_hooks(text_encoder)
-            apply_group_offloading(
-                text_encoder,
-                offload_type="leaf_level",
-                onload_device=onload_device,
-                offload_device=offload_device,
-                low_cpu_mem_usage=True,
-            )
+
+            for mod in parkable_modules:
+                if hasattr(mod, "_lsp_ensure_onloaded"):
+                    delattr(mod, "_lsp_ensure_onloaded")
+
+            for attr in (
+                "_lsp_offload_spec",
+                "_lsp_managed_modules",
+                "_lsp_offload_plan",
+            ):
+                if hasattr(pipe, attr):
+                    delattr(pipe, attr)
+        finally:
+            _empty_cuda_cache(onload_device)
+        raise
 
     managed_mods: list[torch.nn.Module] = []
     seen_ids: set[int] = set()
