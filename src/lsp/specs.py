@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from fractions import Fraction
@@ -17,6 +17,9 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args, runtime_checkable
 
 from .contracts import (
+    _H3_PINNED_MODEL,
+    _QWEN_PINNED_MODEL,
+    _WAN_PINNED_MODEL,
     H3_AUDIO_HOP_SAMPLES,
     H3_AUDIO_LATENT_RATE,
     H3_AUDIO_SAMPLE_RATE,
@@ -37,6 +40,12 @@ if TYPE_CHECKING:
 
 _KEY_RE = re.compile(r"^[a-z][a-z0-9._-]{0,63}$")
 _VALID_PIXEL_NORMS = frozenset({"minus_one_to_one", "imagenet", "custom"})
+_PRESET_PIXEL_NORMS: dict[
+    str, tuple[tuple[float, float, float], tuple[float, float, float]]
+] = {
+    "minus_one_to_one": ((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+    "imagenet": ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+}
 _VALID_VAE_STATS = frozenset({"config_mean_std", "config_scaling_shift", "none"})
 _VALID_VELOCITY_DIRECTIONS = frozenset({"data", "noise"})
 
@@ -121,7 +130,12 @@ class AudioCodecSpec:
         elif type(fps) is int:
             count = round(Fraction(video_frames * self.latent_rate, fps))
         else:
-            count = round(video_frames * self.latent_rate / float(fps))
+            ratio = video_frames * self.latent_rate / float(fps)
+            if not math.isfinite(ratio):
+                raise ValueError(
+                    f"audio latent count overflow for video_frames={video_frames}, fps={fps!r}"
+                )
+            count = round(ratio)
         if not _is_pos_int(count):
             raise ValueError(f"invalid audio latent frame count: {count!r}")
         return count
@@ -144,19 +158,31 @@ class PixelNormSpec:
             raise ValueError(
                 f"PixelNormSpec.kind must be one of {sorted(_VALID_PIXEL_NORMS)}, got {self.kind!r}"
             )
-        if self.kind == "minus_one_to_one":
-            mean = (0.5, 0.5, 0.5) if self.mean is None else self.mean
-            std = (0.5, 0.5, 0.5) if self.std is None else self.std
-        elif self.kind == "imagenet":
-            mean = (0.485, 0.456, 0.406) if self.mean is None else self.mean
-            std = (0.229, 0.224, 0.225) if self.std is None else self.std
+        preset = _PRESET_PIXEL_NORMS.get(self.kind)
+        if preset is not None:
+            expected_mean, expected_std = preset
+            mean = (
+                expected_mean
+                if self.mean is None
+                else _norm_triple(self.mean, label="mean")
+            )
+            std = (
+                expected_std
+                if self.std is None
+                else _norm_triple(self.std, label="std", positive=True)
+            )
+            if mean != expected_mean or std != expected_std:
+                raise ValueError(
+                    f"PixelNormSpec(kind={self.kind!r}) requires mean={expected_mean}, "
+                    f"std={expected_std}; use kind='custom' for custom statistics"
+                )
         else:
             if self.mean is None or self.std is None:
                 raise ValueError("custom PixelNormSpec requires both mean and std")
-            mean = self.mean
-            std = self.std
-        object.__setattr__(self, "mean", _norm_triple(mean, label="mean"))
-        object.__setattr__(self, "std", _norm_triple(std, label="std", positive=True))
+            mean = _norm_triple(self.mean, label="mean")
+            std = _norm_triple(self.std, label="std", positive=True)
+        object.__setattr__(self, "mean", mean)
+        object.__setattr__(self, "std", std)
 
 
 MINUS_ONE_TO_ONE_PIXEL_NORM = PixelNormSpec(
@@ -224,6 +250,15 @@ class CodecSpec:
             or not all(_is_pos_int(p) for p in self.patch_size)
         ):
             raise ValueError("CodecSpec.patch_size must be a 3-tuple of positive ints")
+        _, ph, pw = self.patch_size
+        if (
+            ph % self.pixel_unshuffle_factor != 0
+            or pw % self.pixel_unshuffle_factor != 0
+        ):
+            raise ValueError(
+                f"CodecSpec.patch_size spatial dims {(ph, pw)} must be divisible by "
+                f"pixel_unshuffle_factor={self.pixel_unshuffle_factor}"
+            )
         if not (self.min_frames <= self.default_frames <= self.max_frames):
             raise ValueError(
                 "CodecSpec requires min_frames <= default_frames <= max_frames"
@@ -258,6 +293,14 @@ class CodecSpec:
             if w % stride != 0 or h % stride != 0:
                 raise ValueError(
                     f"resolution {res!r} is not divisible by grid spatial stride {stride}"
+                )
+            if (w // self.spatial_compression) % pw != 0 or (
+                h // self.spatial_compression
+            ) % ph != 0:
+                raise ValueError(
+                    f"resolution {res!r} latent grid "
+                    f"({w // self.spatial_compression}, {h // self.spatial_compression}) "
+                    f"is not divisible by patch_size spatial dims ({pw}, {ph})"
                 )
             if res in seen_res:
                 raise ValueError(f"duplicate supported resolution {res!r}")
@@ -303,6 +346,14 @@ class CodecSpec:
             raise ValueError(
                 f"CodecSpec.default_frames={self.default_frames} failed frame validation"
             )
+        t_lat = self.video_latents(self.default_frames)
+        windows = self.latent_windows(self.default_frames)
+        if len(windows) != t_lat:
+            raise ValueError(
+                f"CodecSpec {self.name!r} temporal mismatch for "
+                f"default_frames={self.default_frames}: "
+                f"video_latents={t_lat} != len(latent_windows)={len(windows)}"
+            )
 
     @property
     def grid_channels(self) -> int:
@@ -313,6 +364,16 @@ class CodecSpec:
     def grid_spatial_stride(self) -> int:
         """Effective pixel-to-grid spatial downsample stride."""
         return self.spatial_compression * self.pixel_unshuffle_factor
+
+    @property
+    def grid_patch_size(self) -> tuple[int, int, int]:
+        """Transformer patch size in LSP's packed 5D BCTHW grid coordinates."""
+        pt, ph, pw = self.patch_size
+        return (
+            pt,
+            ph // self.pixel_unshuffle_factor,
+            pw // self.pixel_unshuffle_factor,
+        )
 
     def is_valid_frames(self, frames: int) -> bool:
         """Return True iff ``frames`` is a valid frame count for this codec."""
@@ -384,7 +445,13 @@ class CodecSpec:
                 f"{self.name} duration must be a positive finite number of seconds, "
                 f"got {seconds!r}"
             )
-        target = round(seconds * self.fps)
+        raw_frames = seconds * self.fps
+        if not math.isfinite(raw_frames):
+            raise ValueError(
+                f"{self.name} duration {seconds!r}s overflows frame count at "
+                f"{self.fps} fps"
+            )
+        target = round(raw_frames)
         if target < self.min_frames or target > self.max_frames:
             raise ValueError(
                 f"{self.name} duration {seconds!r}s ({target} frames at {self.fps} fps) "
@@ -442,7 +509,8 @@ class CodecSpec:
     def size_from_grid(self, grid_shape: Sequence[int]) -> tuple[int, int]:
         """Return pixel ``(width, height)`` corresponding to a 5D BCTHW ``grid_shape``."""
         if (
-            not isinstance(grid_shape, (tuple, list))
+            isinstance(grid_shape, (str, bytes, bytearray, Mapping))
+            or not isinstance(grid_shape, Sequence)
             or len(grid_shape) != 5
             or not all(_is_pos_int(d) for d in grid_shape)
         ):
@@ -628,12 +696,14 @@ class ModelRegistration:
     adapter_factory: Callable[..., Any]
     denoiser: DenoiserHookAdapter | None = None
     attention: AttentionAdapter | None = None
+    denoiser_factory: Callable[[], DenoiserHookAdapter] | None = None
+    attention_factory: Callable[[], AttentionAdapter] | None = None
     capabilities_fn: Callable[..., dict[str, Any]] | None = None
     offload_block_attr: str | None = None
     offload_phases: tuple[str, ...] = ("text_encoder", "dit", "video_vae")
     generator_name: str = ""
     distilled: bool = False
-    min_acceptance_steps: int = 16
+    min_acceptance_steps: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, str) or not _KEY_RE.fullmatch(self.key):
@@ -642,18 +712,30 @@ class ModelRegistration:
             )
         if not isinstance(self.model, Model):
             raise TypeError("ModelRegistration.model must be a Model instance")
+        validated_model = Model.model_validate(self.model.model_dump())
         for attr in ("id", "revision", "adapter", "layout", "scheduler"):
-            val = getattr(self.model, attr)
+            val = getattr(validated_model, attr)
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"Model.{attr} must be a non-empty string")
+        object.__setattr__(self, "model", validated_model)
         if not isinstance(self.codec, CodecSpec):
             raise TypeError("ModelRegistration.codec must be a CodecSpec")
-        if not self.codec.is_valid_frames(self.model.frames):
+        if validated_model.frames != self.codec.default_frames:
             raise ValueError(
-                f"model.frames={self.model.frames} is not valid for codec {self.codec.name!r}"
+                f"model.frames={validated_model.frames} must equal "
+                f"codec.default_frames={self.codec.default_frames} "
+                f"for codec {self.codec.name!r}"
+            )
+        if not self.codec.is_valid_frames(validated_model.frames):
+            raise ValueError(
+                f"model.frames={validated_model.frames} is not valid for codec {self.codec.name!r}"
             )
         if not callable(self.adapter_factory):
             raise TypeError("ModelRegistration.adapter_factory must be callable")
+        if self.denoiser is not None and self.denoiser_factory is not None:
+            raise ValueError("specify either denoiser or denoiser_factory, not both")
+        if self.attention is not None and self.attention_factory is not None:
+            raise ValueError("specify either attention or attention_factory, not both")
         if self.denoiser is not None and not isinstance(
             self.denoiser, DenoiserHookAdapter
         ):
@@ -665,6 +747,14 @@ class ModelRegistration:
         ):
             raise TypeError(
                 "ModelRegistration.attention must implement AttentionAdapter"
+            )
+        if self.denoiser_factory is not None and not callable(self.denoiser_factory):
+            raise TypeError(
+                "ModelRegistration.denoiser_factory must be callable or None"
+            )
+        if self.attention_factory is not None and not callable(self.attention_factory):
+            raise TypeError(
+                "ModelRegistration.attention_factory must be callable or None"
             )
         if self.capabilities_fn is not None and not callable(self.capabilities_fn):
             raise TypeError(
@@ -690,7 +780,11 @@ class ModelRegistration:
             raise TypeError("ModelRegistration.generator_name must be a string")
         if type(self.distilled) is not bool:
             raise TypeError("ModelRegistration.distilled must be a boolean")
-        if not _is_nonneg_int(self.min_acceptance_steps):
+        if self.min_acceptance_steps is None:
+            object.__setattr__(
+                self, "min_acceptance_steps", 0 if self.distilled else 16
+            )
+        elif not _is_nonneg_int(self.min_acceptance_steps):
             raise ValueError(
                 "ModelRegistration.min_acceptance_steps must be a nonnegative integer"
             )
@@ -804,11 +898,15 @@ WAN_CODEC = CodecSpec(
 
 _LOCK = RLock()
 _REGISTRATIONS: dict[str, ModelRegistration] = {}
+_DENOISER_CACHE: dict[str, tuple[ModelRegistration, DenoiserHookAdapter]] = {}
+_ATTENTION_CACHE: dict[str, tuple[ModelRegistration, AttentionAdapter]] = {}
 _BUILTIN_KEYS: frozenset[str] = frozenset({"minimax-h3", "qwen-image", "wan"})
 
 
 def _matches_registration(model: object, reg: ModelRegistration) -> bool:
     if not isinstance(model, Model):
+        return False
+    if type(model.frames) is not int:
         return False
     base = reg.model
     if (
@@ -822,17 +920,73 @@ def _matches_registration(model: object, reg: ModelRegistration) -> bool:
     ):
         return False
     if not reg.codec.variable_duration:
-        return model.frames == base.frames
+        return model.frames == base.frames and reg.codec.is_valid_frames(model.frames)
     return reg.codec.is_valid_frames(model.frames)
 
 
-def register_model(registration: ModelRegistration, *, replace: bool = False) -> None:
+def _resolve_denoiser(reg: ModelRegistration) -> DenoiserHookAdapter | None:
+    if reg.denoiser is not None:
+        return reg.denoiser
+    factory = reg.denoiser_factory
+    if factory is None:
+        return None
+    with _LOCK:
+        cached = _DENOISER_CACHE.get(reg.key)
+        if cached is not None and cached[0] is reg:
+            return cached[1]
+    instance = factory()
+    if not isinstance(instance, DenoiserHookAdapter):
+        raise TypeError(
+            f"denoiser_factory for {reg.key!r} must return a DenoiserHookAdapter"
+        )
+    with _LOCK:
+        if _REGISTRATIONS.get(reg.key) is reg:
+            existing = _DENOISER_CACHE.get(reg.key)
+            if existing is not None and existing[0] is reg:
+                return existing[1]
+            _DENOISER_CACHE[reg.key] = (reg, instance)
+    return instance
+
+
+def _resolve_attention(reg: ModelRegistration) -> AttentionAdapter | None:
+    if reg.attention is not None:
+        return reg.attention
+    factory = reg.attention_factory
+    if factory is None:
+        return None
+    with _LOCK:
+        cached = _ATTENTION_CACHE.get(reg.key)
+        if cached is not None and cached[0] is reg:
+            return cached[1]
+    instance = factory()
+    if not isinstance(instance, AttentionAdapter):
+        raise TypeError(
+            f"attention_factory for {reg.key!r} must return an AttentionAdapter"
+        )
+    with _LOCK:
+        if _REGISTRATIONS.get(reg.key) is reg:
+            existing = _ATTENTION_CACHE.get(reg.key)
+            if existing is not None and existing[0] is reg:
+                return existing[1]
+            _ATTENTION_CACHE[reg.key] = (reg, instance)
+    return instance
+
+
+def register_model(
+    registration: ModelRegistration, *, replace: bool = False, force: bool = False
+) -> None:
     """Register a model plugin dynamically and synchronize ``contracts.MODELS``."""
     if not isinstance(registration, ModelRegistration):
         raise TypeError("expected a ModelRegistration")
     if type(replace) is not bool:
         raise TypeError("replace must be a boolean")
+    if type(force) is not bool:
+        raise TypeError("force must be a boolean")
     with _LOCK:
+        if registration.key in _BUILTIN_KEYS and not force:
+            raise ValueError(
+                f"cannot modify built-in model {registration.key!r} without force=True"
+            )
         if registration.key in _REGISTRATIONS and not replace:
             raise ValueError(f"model {registration.key!r} is already registered")
         identity = (registration.model.id, registration.model.revision)
@@ -849,6 +1003,8 @@ def register_model(registration: ModelRegistration, *, replace: bool = False) ->
                     f"model {identity!r} is already registered under key {existing_key!r}"
                 )
         _REGISTRATIONS[registration.key] = registration
+        _DENOISER_CACHE.pop(registration.key, None)
+        _ATTENTION_CACHE.pop(registration.key, None)
         MODELS[registration.key] = registration.model
 
 
@@ -866,6 +1022,8 @@ def unregister_model(key: str, *, force: bool = False) -> None:
         if key not in _REGISTRATIONS:
             raise ValueError(f"unknown model {key!r}")
         del _REGISTRATIONS[key]
+        _DENOISER_CACHE.pop(key, None)
+        _ATTENTION_CACHE.pop(key, None)
         MODELS.pop(key, None)
 
 
@@ -885,6 +1043,18 @@ def get_registration(model_or_key: str | Model) -> ModelRegistration:
     raise TypeError("expected a model key string or Model instance")
 
 
+def find_registration(model_id: str, revision: str) -> ModelRegistration | None:
+    """Atomically look up a registered model by pinned ``(model_id, revision)``."""
+    if not isinstance(model_id, str) or not isinstance(revision, str):
+        raise TypeError("model_id and revision must be strings")
+    target = (model_id, revision)
+    with _LOCK:
+        for reg in _REGISTRATIONS.values():
+            if (reg.model.id, reg.model.revision) == target:
+                return reg
+    return None
+
+
 def get_model(key: str) -> Model:
     """Return the pinned default ``Model`` contract for ``key``."""
     if not isinstance(key, str):
@@ -899,7 +1069,7 @@ def get_codec(model_or_key: str | Model) -> CodecSpec:
 
 def get_denoiser_adapter(model_or_key: str | Model) -> DenoiserHookAdapter | None:
     """Return the ``DenoiserHookAdapter`` (if configured) for a registered model."""
-    return get_registration(model_or_key).denoiser
+    return _resolve_denoiser(get_registration(model_or_key))
 
 
 def get_attention_adapter(pipe_or_model: Any) -> AttentionAdapter | None:
@@ -907,21 +1077,19 @@ def get_attention_adapter(pipe_or_model: Any) -> AttentionAdapter | None:
     if pipe_or_model is None:
         raise TypeError("expected a pipeline, model key, or Model instance")
     if isinstance(pipe_or_model, (str, Model)):
-        return get_registration(pipe_or_model).attention
+        return _resolve_attention(get_registration(pipe_or_model))
+    tagged = getattr(pipe_or_model, "_lsp_model", None)
+    if tagged is not None:
+        return _resolve_attention(get_registration(tagged))
     with _LOCK:
-        for reg in _REGISTRATIONS.values():
-            adapter = reg.attention
-            if adapter is None:
-                continue
-            matcher = getattr(adapter, "matches_pipe", None)
-            if callable(matcher) and matcher(pipe_or_model):
-                return adapter
-        tagged = getattr(pipe_or_model, "_lsp_model", None)
-        if isinstance(tagged, (str, Model)) and (
-            (isinstance(tagged, str) and tagged in _REGISTRATIONS)
-            or (isinstance(tagged, Model) and is_registered_model(tagged))
-        ):
-            return get_registration(tagged).attention
+        registrations = tuple(_REGISTRATIONS.values())
+    for reg in registrations:
+        adapter = _resolve_attention(reg)
+        if adapter is None:
+            continue
+        matcher = getattr(adapter, "matches_pipe", None)
+        if callable(matcher) and matcher(pipe_or_model):
+            return adapter
     return None
 
 
@@ -965,7 +1133,7 @@ def _register_builtins() -> None:
     register_model(
         ModelRegistration(
             key="minimax-h3",
-            model=MODELS["minimax-h3"],
+            model=_H3_PINNED_MODEL,
             codec=H3_CODEC,
             adapter_factory=_default_diffusers_adapter_factory,
             capabilities_fn=_h3_capabilities,
@@ -974,12 +1142,14 @@ def _register_builtins() -> None:
             generator_name="MiniMax H3",
             distilled=False,
             min_acceptance_steps=16,
-        )
+        ),
+        replace=True,
+        force=True,
     )
     register_model(
         ModelRegistration(
             key="qwen-image",
-            model=MODELS["qwen-image"],
+            model=_QWEN_PINNED_MODEL,
             codec=QWEN_IMAGE_CODEC,
             adapter_factory=_default_diffusers_adapter_factory,
             offload_block_attr="transformer_blocks",
@@ -987,12 +1157,14 @@ def _register_builtins() -> None:
             generator_name="Qwen-Image",
             distilled=False,
             min_acceptance_steps=0,
-        )
+        ),
+        replace=True,
+        force=True,
     )
     register_model(
         ModelRegistration(
             key="wan",
-            model=MODELS["wan"],
+            model=_WAN_PINNED_MODEL,
             codec=WAN_CODEC,
             adapter_factory=_default_diffusers_adapter_factory,
             offload_block_attr="blocks",
@@ -1000,7 +1172,9 @@ def _register_builtins() -> None:
             generator_name="Wan2.1",
             distilled=False,
             min_acceptance_steps=0,
-        )
+        ),
+        replace=True,
+        force=True,
     )
 
 
@@ -1022,6 +1196,7 @@ __all__ = [
     "PixelNormSpec",
     "PreparedStep",
     "StepClock",
+    "find_registration",
     "get_adapter_factory",
     "get_attention_adapter",
     "get_codec",

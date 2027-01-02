@@ -26,7 +26,9 @@ from .runtime import Runtime, _sdk_digest
 from .specs import get_codec, get_registration, is_registered_model
 
 
-def _same_model_family(left: Model, right: Model) -> bool:
+def _same_model_family(left: object, right: object) -> bool:
+    if not isinstance(left, Model) or not isinstance(right, Model):
+        return False
     if left == right:
         return True
     try:

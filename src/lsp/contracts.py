@@ -128,32 +128,36 @@ class Model(Contract):
         return get_codec(self).grid_shape(self.frames, size)
 
 
+_H3_PINNED_MODEL = Model(
+    id="MiniMaxAI/MiniMax-H3",
+    revision="12253298adb81e36757eabebb81d2ba1c0cc70cc",
+    adapter="minimax-h3@0.1.0",
+    layout="BCTHW",
+    frames=124,
+    scheduler="MiniMaxH3Scheduler",
+    license="minimax-h3-community-license-agreement",
+)
+_QWEN_PINNED_MODEL = Model(
+    id="Qwen/Qwen-Image",
+    revision="75e0b4be04f60ec59a75f475837eced720f823b6",
+    adapter="qwen-image@0.1.0",
+    layout="B(H/16 W/16)C",
+    frames=1,
+    scheduler="FlowMatchEulerDiscreteScheduler",
+)
+_WAN_PINNED_MODEL = Model(
+    id="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+    revision="0fad780a534b6463e45facd96134c9f345acfa5b",
+    adapter="wan@0.1.0",
+    layout="BCTHW",
+    frames=17,
+    scheduler="UniPCMultistepScheduler",
+)
+
 MODELS = {
-    "minimax-h3": Model(
-        id="MiniMaxAI/MiniMax-H3",
-        revision="12253298adb81e36757eabebb81d2ba1c0cc70cc",
-        adapter="minimax-h3@0.1.0",
-        layout="BCTHW",
-        frames=124,
-        scheduler="MiniMaxH3Scheduler",
-        license="minimax-h3-community-license-agreement",
-    ),
-    "qwen-image": Model(
-        id="Qwen/Qwen-Image",
-        revision="75e0b4be04f60ec59a75f475837eced720f823b6",
-        adapter="qwen-image@0.1.0",
-        layout="B(H/16 W/16)C",
-        frames=1,
-        scheduler="FlowMatchEulerDiscreteScheduler",
-    ),
-    "wan": Model(
-        id="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
-        revision="0fad780a534b6463e45facd96134c9f345acfa5b",
-        adapter="wan@0.1.0",
-        layout="BCTHW",
-        frames=17,
-        scheduler="UniPCMultistepScheduler",
-    ),
+    "minimax-h3": _H3_PINNED_MODEL,
+    "qwen-image": _QWEN_PINNED_MODEL,
+    "wan": _WAN_PINNED_MODEL,
 }
 
 
@@ -161,10 +165,8 @@ def is_h3(model: object) -> bool:
     """Return True iff ``model`` matches the pinned MiniMax-H3 contract with valid duration."""
     if not isinstance(model, Model):
         return False
-    base = MODELS.get("minimax-h3")
-    if base is None:
-        return False
-    return (
+    base = _H3_PINNED_MODEL
+    if not (
         model.id == base.id
         and model.revision == base.revision
         and model.adapter == base.adapter
@@ -173,7 +175,11 @@ def is_h3(model: object) -> bool:
         and model.license == base.license
         and model.hook == base.hook
         and is_valid_h3_frames(model.frames)
-    )
+    ):
+        return False
+    from .specs import is_registered_model
+
+    return is_registered_model(model)
 
 
 def h3_model(
@@ -183,10 +189,11 @@ def h3_model(
     exact: bool = False,
 ) -> Model:
     """Return a pinned MiniMax-H3 ``Model`` contract for the requested duration."""
-    base = MODELS.get("minimax-h3")
-    if base is None:
+    from .specs import is_registered_model
+
+    if not is_registered_model(_H3_PINNED_MODEL):
         raise ValueError("unknown model 'minimax-h3'")
-    return base.model_copy(
+    return _H3_PINNED_MODEL.model_copy(
         update={"frames": h3_frames(seconds, frames=frames, exact=exact)}
     )
 
@@ -577,7 +584,7 @@ class Request(Contract):
         codec = get_codec(self.capability.model)
         if self.inputs.size not in codec.supported_resolutions:
             raise ValueError("unsupported model resolution")
-        patch_h, patch_w = codec.patch_size[1], codec.patch_size[2]
+        patch_h, patch_w = codec.grid_patch_size[1], codec.grid_patch_size[2]
         for selection in self.capability.selections:
             _, _, right, bottom = selection.mask_xyxy
             if right > width // patch_w or bottom > height // patch_h:

@@ -178,9 +178,13 @@ def main():
     plan.add_argument("--references", type=int, default=0)
     plan.add_argument("--no-audio", action="store_true")
     plan.add_argument("--int8-offload", action="store_true")
-    plan.add_argument("--frames", type=int, help="MiniMax H3 frame count (124..345)")
     plan.add_argument(
-        "--seconds", type=float, help="MiniMax H3 duration in seconds (5..15)"
+        "--frames", type=int, help="frame count for variable-duration models"
+    )
+    plan.add_argument(
+        "--seconds",
+        type=float,
+        help="duration in seconds for variable-duration models",
     )
     observe = commands.add_parser("observe")
     observe.add_argument("path", type=Path)
@@ -211,12 +215,12 @@ def main():
         _options(sub, name)
         if name in ("run", "submit"):
             sub.add_argument(
-                "--frames", type=int, help="MiniMax H3 frame count (124..345)"
+                "--frames", type=int, help="frame count for variable-duration models"
             )
             sub.add_argument(
                 "--seconds",
                 type=float,
-                help="MiniMax H3 duration in seconds (5..15)",
+                help="duration in seconds for variable-duration models",
             )
     args = parser.parse_args()
     cmd = args.command

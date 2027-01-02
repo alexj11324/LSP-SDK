@@ -5,7 +5,7 @@ from typing import get_args
 
 from .community import community_only, community_source
 from .contracts import Model, Program, Request, ShotProgram, is_h3
-from .specs import get_codec, get_registration
+from .specs import get_registration
 
 
 def capabilities(model, *, backend="local"):
@@ -72,16 +72,8 @@ def preflight(
     reg = get_registration(cap.model)
     codec = reg.codec
     h3 = is_h3(cap.model)
-    has_audio = codec.audio is not None
-    if audio is not None:
-        if type(audio) is not bool:
-            raise TypeError("expected boolean input flags")
-        if not has_audio:
-            raise ValueError(
-                "audio control is only supported on audio-capable models (e.g. MiniMax H3)"
-            )
-    else:
-        audio = has_audio
+    if audio is not None and type(audio) is not bool:
+        raise TypeError("expected boolean input flags")
     if not all(
         type(v) is bool
         for v in (
@@ -89,7 +81,6 @@ def preflight(
             first_frame,
             last_frame,
             hook,
-            audio,
             audio_hook,
             clean_anchor,
             capture,
@@ -100,10 +91,18 @@ def preflight(
     if any(type(v) is not int or v < 0 for v in (pictures, references)):
         raise ValueError("expected nonnegative integer reference counts")
     support = capabilities(cap.model, backend=backend)
+    has_audio = bool(support["audio"])
+    if audio is not None:
+        if not has_audio:
+            raise ValueError(
+                "audio control is only supported on audio-capable models (e.g. MiniMax H3)"
+            )
+    else:
+        audio = has_audio
     shot = isinstance(cap.program, ShotProgram)
     if int8_offload and not support["int8_offload"]:
         raise ValueError("INT8 offload requires local MiniMax H3")
-    if audio and not support["audio"]:
+    if audio and not has_audio:
         raise ValueError(
             "audio control is only supported on audio-capable models (e.g. MiniMax H3)"
         )
@@ -114,8 +113,14 @@ def preflight(
         for name, present in (("first_frame", first_frame), ("last_frame", last_frame))
         if present
     ]
-    if timed and not support["keyframes"]:
-        raise ValueError("keyframes require MiniMax H3")
+    unsupported_keyframes = [name for name in timed if name not in support["keyframes"]]
+    if unsupported_keyframes:
+        if not support["keyframes"]:
+            raise ValueError("keyframes require MiniMax H3")
+        raise ValueError(
+            f"unsupported keyframe(s) {', '.join(unsupported_keyframes)} "
+            f"for {codec.name} (supported: {', '.join(support['keyframes'])})"
+        )
     if references > support["native_reference_images"]:
         raise ValueError("unsupported number of native Ref2VA references")
     if pictures and not support["semantic_pictures"]:
@@ -160,10 +165,12 @@ def preflight(
             workflow = "vae"
         else:
             workflow = "fl2va" if timed else "t2va"
-    elif timed:
-        workflow = "fl2va" if has_audio else "fl2v"
+    elif references:
+        workflow = "ref2va" if has_audio else "ref2v"
     elif not cap.steps:
         workflow = "vae"
+    elif timed:
+        workflow = "fl2va" if has_audio else "fl2v"
     effective_int8 = bool(
         (int8_offload or (h3 and backend == "local" and community_only()))
         and workflow != "vae"
@@ -181,11 +188,7 @@ def preflight(
                 f"{codec.name} resolution '{request.inputs.resolution}' is not native "
                 f"'{native_res}' acceptance resolution"
             )
-    if (
-        not reg.distilled
-        and reg.min_acceptance_steps > 0
-        and 0 < cap.steps < reg.min_acceptance_steps
-    ):
+    if reg.min_acceptance_steps > 0 and 0 < cap.steps < reg.min_acceptance_steps:
         if h3:
             terminal_sigma = 12.0 / (cap.steps + 11.0)
             quality_warnings.append(
@@ -195,8 +198,9 @@ def preflight(
                 f"use steps >= {reg.min_acceptance_steps} for visual acceptance"
             )
         else:
+            prefix = "distilled" if reg.distilled else "un-distilled"
             quality_warnings.append(
-                f"un-distilled {codec.name} steps={cap.steps} "
+                f"{prefix} {codec.name} steps={cap.steps} "
                 f"(< {reg.min_acceptance_steps}); "
                 f"use steps >= {reg.min_acceptance_steps} for visual acceptance"
             )
@@ -250,6 +254,8 @@ def adapter_plan(
 ):
     model = getattr(adapter, "model", None)
     if model is not None and model != request.capability.model:
+        if not isinstance(model, Model):
+            raise ValueError("adapter mismatch")
         try:
             adapter_reg = get_registration(model)
             req_reg = get_registration(request.capability.model)
@@ -279,8 +285,10 @@ def adapter_plan(
             )
     keys = getattr(adapter, "keyframes", {})
     adapter_audio = getattr(adapter, "audio", None)
-    req_codec = get_codec(request.capability.model)
-    if req_codec.audio is None and adapter_audio is False:
+    if (
+        not capabilities(request.capability.model, backend="local")["audio"]
+        and adapter_audio is False
+    ):
         adapter_audio = None
     return preflight(
         request,
