@@ -9,18 +9,17 @@ from typing import Literal
 import torch
 from diffusers import MiniMaxH3ModularPipeline, MiniMaxH3Scheduler
 from diffusers.modular_pipelines.minimax_h3.encoders import MiniMaxH3TextEncoderStep
-from diffusers.modular_pipelines.minimax_h3.modular_pipeline import (
-    audio_latent_num_frames,
-)
 from diffusers.modular_pipelines.modular_pipeline import PipelineState
 from pydantic import Field
 from safetensors.torch import load, save
 
+from .adapters.h3 import generate
 from .audio import read_regular_bytes, write_private_exclusive
 from .contracts import Contract, Program, Request, is_h3
-from .h3 import generate
 from .ops import checked
 from .runtime import DiffusersAdapter, _sdk_digest
+from .specs import get_codec
+from .support import capabilities
 
 
 class _Event(Contract):
@@ -53,7 +52,14 @@ def _validate(state, tensors):
         raise ValueError("incomplete H3 checkpoint events")
     if tensors.keys() != {"latents", "audio_latents", "prompt_embeds", "edit_rng"}:
         raise ValueError("incomplete H3 checkpoint")
-    audio_shape = (2, 32, audio_latent_num_frames(request.capability.model.frames))
+    codec = get_codec(request.capability.model)
+    if codec.audio is None:
+        raise ValueError("checkpoint requires an audio-capable model")
+    audio_shape = (
+        codec.audio.channels,
+        codec.audio.latent_channels,
+        codec.audio.audio_latents(request.capability.model.frames, codec.fps),
+    )
     for key, shape in (
         ("latents", request.latent_shape),
         ("audio_latents", audio_shape),
@@ -306,8 +312,10 @@ def _execute(runtime, checkpoint, capture):
         if runtime._tainted:
             raise RuntimeError("model parameters changed; create a fresh runtime")
         plan = runtime.plan(request, capture=capture)
+        caps = capabilities(cap.model, backend="local")
         if (
             not isinstance(runtime.adapter, DiffusersAdapter)
+            or "t2va-text-only" not in caps["resume_workflows"]
             or not is_h3(cap.model)
             or not isinstance(cap.program, Program)
             or cap.selections

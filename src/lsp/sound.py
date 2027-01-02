@@ -20,20 +20,42 @@ import torch.nn.functional as F
 from .contracts import (
     MODELS,
     Model,
-    h3_audio_latents,
-    h3_audio_samples,
-    h3_model,
-    is_h3,
-    is_valid_h3_frames,
 )
+from .offload import ensure_audio_vae_onloaded
 from .ops import checked
+from .specs import (
+    H3_AUDIO_CODEC,
+    H3_CODEC,
+    AudioCodecSpec,
+    CodecSpec,
+    find_registration,
+    get_codec,
+    model_with_frames,
+)
 
-H3_AUDIO_CHANNELS = 2
-H3_AUDIO_LATENT_CHANNELS = 32
-H3_AUDIO_LATENT_FRAMES = 207
-H3_AUDIO_LATENT_RATE = 40
-H3_AUDIO_SAMPLE_RATE = 32000
-H3_AUDIO_HOP_SAMPLES = H3_AUDIO_SAMPLE_RATE // H3_AUDIO_LATENT_RATE
+H3_AUDIO_CHANNELS = H3_AUDIO_CODEC.channels
+H3_AUDIO_LATENT_CHANNELS = H3_AUDIO_CODEC.latent_channels
+H3_AUDIO_LATENT_FRAMES = H3_AUDIO_CODEC.audio_latents(
+    H3_CODEC.default_frames, H3_CODEC.fps
+)
+H3_AUDIO_LATENT_RATE = H3_AUDIO_CODEC.latent_rate
+H3_AUDIO_SAMPLE_RATE = H3_AUDIO_CODEC.sample_rate
+H3_AUDIO_HOP_SAMPLES = H3_AUDIO_CODEC.hop_samples
+
+
+def _require_audio_codec(model: Model) -> tuple[CodecSpec, AudioCodecSpec]:
+    try:
+        codec = get_codec(model)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "audio operations require a registered audio-capable model (e.g. MiniMax H3)"
+        ) from exc
+    if codec.audio is None:
+        raise ValueError(
+            f"{codec.name} does not support native audio latents "
+            "(requires an audio-capable model such as MiniMax H3)"
+        )
+    return codec, codec.audio
 
 
 def _require_int(value, name: str, *, minimum: int | None = None) -> int:
@@ -170,18 +192,23 @@ def frame_span_to_slots(
     return start, stop
 
 
-def _as_audio_grid(source: AudioSample | torch.Tensor) -> torch.Tensor:
+def _as_audio_grid(
+    source: AudioSample | torch.Tensor,
+    *,
+    channels: int = H3_AUDIO_CHANNELS,
+    latent_channels: int = H3_AUDIO_LATENT_CHANNELS,
+) -> torch.Tensor:
     tensor = source.grid if isinstance(source, AudioSample) else source
     if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
         raise TypeError("expected an AudioSample or floating-point latent tensor")
     if (
         tensor.ndim != 3
-        or tensor.shape[0] != H3_AUDIO_CHANNELS
-        or tensor.shape[1] != H3_AUDIO_LATENT_CHANNELS
+        or tensor.shape[0] != channels
+        or tensor.shape[1] != latent_channels
         or tensor.shape[2] < 1
     ):
         raise ValueError(
-            "expected stereo audio latents of shape (2, 32, T) with T >= 1"
+            f"expected audio latents of shape ({channels}, {latent_channels}, T) with T >= 1"
         )
     cpu = tensor.detach().to(device="cpu", dtype=torch.float32, copy=True).contiguous()
     if not torch.isfinite(cpu).all():
@@ -201,7 +228,11 @@ def _module_device_dtype(module: torch.nn.Module) -> tuple[torch.device, torch.d
 
 
 def _validate_audio_vae(
-    audio_vae, *, require_encode: bool = False, require_decode: bool = False
+    audio_vae,
+    *,
+    require_encode: bool = False,
+    require_decode: bool = False,
+    audio_spec: AudioCodecSpec = H3_AUDIO_CODEC,
 ) -> tuple[torch.device, torch.dtype, torch.Tensor, torch.Tensor]:
     if not isinstance(audio_vae, torch.nn.Module):
         raise TypeError("audio_vae must be a torch.nn.Module")
@@ -216,24 +247,24 @@ def _validate_audio_vae(
         hasattr(config, attr) for attr in ("latents_mean", "latents_std")
     ):
         raise ValueError("audio VAE config must provide latents_mean and latents_std")
+    expected_ch = audio_spec.latent_channels
+    expected_sr = audio_spec.sample_rate
     latent_channels = getattr(config, "latent_channels", None)
-    if latent_channels is not None and latent_channels != H3_AUDIO_LATENT_CHANNELS:
+    if latent_channels is not None and latent_channels != expected_ch:
         raise ValueError(
-            f"expected {H3_AUDIO_LATENT_CHANNELS} audio latent channels, got {latent_channels}"
+            f"expected {expected_ch} audio latent channels, got {latent_channels}"
         )
     sampling_rate = getattr(config, "sampling_rate", None)
-    if sampling_rate is not None and sampling_rate != H3_AUDIO_SAMPLE_RATE:
-        raise ValueError(
-            f"expected {H3_AUDIO_SAMPLE_RATE} Hz audio VAE, got {sampling_rate}"
-        )
+    if sampling_rate is not None and sampling_rate != expected_sr:
+        raise ValueError(f"expected {expected_sr} Hz audio VAE, got {sampling_rate}")
     device, dtype = _module_device_dtype(audio_vae)
     if dtype not in (torch.float32, torch.bfloat16, torch.float16):
         raise ValueError("unsupported audio VAE dtype")
     mean = torch.as_tensor(config.latents_mean, device=device, dtype=torch.float32)
     std = torch.as_tensor(config.latents_std, device=device, dtype=torch.float32)
     if (
-        mean.shape != (H3_AUDIO_LATENT_CHANNELS,)
-        or std.shape != (H3_AUDIO_LATENT_CHANNELS,)
+        mean.shape != (expected_ch,)
+        or std.shape != (expected_ch,)
         or not torch.isfinite(mean).all()
         or not torch.isfinite(std).all()
         or not (std > 0).all()
@@ -242,8 +273,8 @@ def _validate_audio_vae(
     return (
         device,
         dtype,
-        mean.view(1, H3_AUDIO_LATENT_CHANNELS, 1),
-        std.view(1, H3_AUDIO_LATENT_CHANNELS, 1),
+        mean.view(1, expected_ch, 1),
+        std.view(1, expected_ch, 1),
     )
 
 
@@ -257,7 +288,12 @@ def _accepts_kwarg(fn: Callable, name: str) -> bool:
     )
 
 
-def _encode_posterior_mode(audio_vae, x: torch.Tensor) -> torch.Tensor:
+def _encode_posterior_mode(
+    audio_vae,
+    x: torch.Tensor,
+    *,
+    audio_spec: AudioCodecSpec = H3_AUDIO_CODEC,
+) -> torch.Tensor:
     encoded = (
         audio_vae.encode(x, return_dict=False)
         if _accepts_kwarg(audio_vae.encode, "return_dict")
@@ -274,7 +310,7 @@ def _encode_posterior_mode(audio_vae, x: torch.Tensor) -> torch.Tensor:
         not isinstance(raw, torch.Tensor)
         or not raw.is_floating_point()
         or raw.ndim != 3
-        or raw.shape[:2] != (H3_AUDIO_CHANNELS, H3_AUDIO_LATENT_CHANNELS)
+        or raw.shape[:2] != (audio_spec.channels, audio_spec.latent_channels)
         or raw.shape[2] < 1
         or not torch.isfinite(raw).all()
     ):
@@ -438,27 +474,32 @@ def audio_release(
 
 @dataclass(frozen=True)
 class AudioSample:
-    """Normalized CPU float32 stereo audio latents ``[2, 32, T]`` for MiniMax-H3."""
+    """Normalized CPU float32 audio latents ``[C_audio, C_lat, T]`` for an audio-capable model."""
 
     grid: torch.Tensor
     model: Model = MODELS["minimax-h3"]
-    sample_rate: int = H3_AUDIO_SAMPLE_RATE
-    latent_rate: int = H3_AUDIO_LATENT_RATE
+    sample_rate: int | None = None
+    latent_rate: int | None = None
 
     def __post_init__(self):
-        if not is_h3(self.model):
-            raise ValueError("AudioSample requires MiniMax H3")
-        if (
-            type(self.sample_rate) is not int
-            or self.sample_rate != H3_AUDIO_SAMPLE_RATE
-        ):
-            raise ValueError(f"expected sample_rate={H3_AUDIO_SAMPLE_RATE}")
-        if (
-            type(self.latent_rate) is not int
-            or self.latent_rate != H3_AUDIO_LATENT_RATE
-        ):
-            raise ValueError(f"expected latent_rate={H3_AUDIO_LATENT_RATE}")
-        object.__setattr__(self, "grid", _as_audio_grid(self.grid))
+        _, audio_spec = _require_audio_codec(self.model)
+        sr = audio_spec.sample_rate if self.sample_rate is None else self.sample_rate
+        lr = audio_spec.latent_rate if self.latent_rate is None else self.latent_rate
+        if type(sr) is not int or sr != audio_spec.sample_rate:
+            raise ValueError(f"expected sample_rate={audio_spec.sample_rate}")
+        if type(lr) is not int or lr != audio_spec.latent_rate:
+            raise ValueError(f"expected latent_rate={audio_spec.latent_rate}")
+        object.__setattr__(self, "sample_rate", sr)
+        object.__setattr__(self, "latent_rate", lr)
+        object.__setattr__(
+            self,
+            "grid",
+            _as_audio_grid(
+                self.grid,
+                channels=audio_spec.channels,
+                latent_channels=audio_spec.latent_channels,
+            ),
+        )
 
     @property
     def frames(self) -> int:
@@ -482,10 +523,11 @@ class AudioSample:
 
     @property
     def num_samples(self) -> int:
-        return self.frames * (self.sample_rate // self.latent_rate)
+        _, audio_spec = _require_audio_codec(self.model)
+        return self.frames * audio_spec.hop_samples
 
-    def save(self, path, *, fps: int = 24) -> str:
-        """Persist stereo audio latents via ``lsp.audio.save_audio_latents``."""
+    def save(self, path, *, fps: int | None = None) -> str:
+        """Persist audio latents via ``lsp.audio.save_audio_latents``."""
         from . import audio as audio_mod
 
         saver = getattr(audio_mod, "save_audio_latents", None)
@@ -493,14 +535,15 @@ class AudioSample:
             raise NotImplementedError(
                 "lsp.audio.save_audio_latents is not available in this build"
             )
-        save_model = (
-            self.model if self.frames == h3_audio_latents(self.model.frames) else None
-        )
+        codec, audio_spec = _require_audio_codec(self.model)
+        resolved_fps = codec.fps if fps is None else fps
+        expected_slots = audio_spec.audio_latents(self.model.frames, codec.fps)
+        save_model = self.model if self.frames == expected_slots else None
         return saver(
             self.grid,
             path,
             model=save_model,
-            fps=fps,
+            fps=resolved_fps,
             sample_rate=self.sample_rate,
             latent_rate=self.latent_rate,
         )
@@ -513,7 +556,7 @@ class AudioSample:
         expected_digest: str | None = None,
         model: Model | None = None,
     ) -> AudioSample:
-        """Load persisted stereo audio latents via ``lsp.audio.load_audio_latents``."""
+        """Load persisted audio latents via ``lsp.audio.load_audio_latents``."""
         from . import audio as audio_mod
 
         loader = getattr(audio_mod, "load_audio_latents", None)
@@ -526,17 +569,33 @@ class AudioSample:
             expected_model = model
         else:
             expected_model = MODELS["minimax-h3"]
-            if isinstance(meta, dict) and meta.get("frames"):
-                try:
-                    meta_frames = int(meta["frames"])
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("invalid audio latents frames metadata") from exc
-                if is_valid_h3_frames(meta_frames):
-                    expected_model = h3_model(frames=meta_frames)
-        if not is_h3(expected_model):
-            raise ValueError("AudioSample requires MiniMax H3")
-        sample_rate = H3_AUDIO_SAMPLE_RATE
-        latent_rate = H3_AUDIO_LATENT_RATE
+            if isinstance(meta, dict):
+                meta_id = meta.get("model")
+                meta_rev = meta.get("revision")
+                reg = (
+                    find_registration(meta_id, meta_rev)
+                    if isinstance(meta_id, str)
+                    and isinstance(meta_rev, str)
+                    and meta_rev
+                    else None
+                )
+                if reg is not None:
+                    expected_model = reg.model
+                if meta.get("frames"):
+                    try:
+                        meta_frames = int(meta["frames"])
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(
+                            "invalid audio latents frames metadata"
+                        ) from exc
+                    base_codec = get_codec(expected_model)
+                    if base_codec.is_valid_frames(meta_frames):
+                        expected_model = model_with_frames(
+                            expected_model, frames=meta_frames, exact=True
+                        )
+        _, audio_spec = _require_audio_codec(expected_model)
+        sample_rate = audio_spec.sample_rate
+        latent_rate = audio_spec.latent_rate
         if isinstance(meta, dict):
             meta_model = meta.get("model")
             if isinstance(meta_model, Model):
@@ -580,8 +639,9 @@ class AudioSample:
         Unselected windows stay locked and condition prefixes stay untouched.
         """
         levels = torch.as_tensor(release)
+        channels = self.shape[0]
         if (
-            levels.shape != (H3_AUDIO_CHANNELS, self.frames)
+            levels.shape != (channels, self.frames)
             or not levels.is_floating_point()
             or not torch.isfinite(levels).all()
             or (levels < 0).any()
@@ -590,7 +650,7 @@ class AudioSample:
             or not 0 <= seed < 2**63
         ):
             raise ValueError(
-                f"expected a [2, {self.frames}] float release map in [0, 1] and a valid seed"
+                f"expected a [{channels}, {self.frames}] float release map in [0, 1] and a valid seed"
             )
         threshold_cpu = levels.detach().to(device="cpu", dtype=torch.float32, copy=True)
         noise_cpu = torch.randn(
@@ -624,7 +684,7 @@ class AudioSample:
 
     def lock(self, *, seed: int) -> Callable:
         """All-zero release hook for lock-sound, edit-video/motion runs."""
-        zeros = torch.zeros((H3_AUDIO_CHANNELS, self.frames), dtype=torch.float32)
+        zeros = torch.zeros((self.shape[0], self.frames), dtype=torch.float32)
         return self.guide(zeros, seed=seed)
 
 
@@ -638,56 +698,48 @@ def lock_video(sample, *, seed: int, clean: bool = True) -> Callable:
     return sample.guide(zeros, seed=seed, clean=clean)
 
 
-def _ensure_audio_vae_onloaded(audio_vae, *, backward: bool = False) -> None:
-    ensure = getattr(audio_vae, "_lsp_ensure_onloaded", None)
-    if callable(ensure):
-        if backward:
-            try:
-                ensure(backward=True)
-            except TypeError:
-                ensure()
-        else:
-            ensure()
+_ensure_audio_vae_onloaded = ensure_audio_vae_onloaded
 
 
 def encode_audio(
     audio_vae,
     waveform: torch.Tensor,
     *,
-    sample_rate: int = H3_AUDIO_SAMPLE_RATE,
+    sample_rate: int | None = None,
     model: Model = MODELS["minimax-h3"],
     align_to_slots: bool = True,
 ) -> AudioSample:
-    """Encode a 32 kHz mono/stereo float32 waveform through a frozen Audio-VAE.
+    """Encode a mono/stereo float32 waveform through a frozen Audio-VAE.
 
     When ``align_to_slots=True`` (default), aligns the waveform length cleanly to
-    exact 800-sample H3 slots (snapping full-clip waveforms within 800 samples of
-    ``h3_audio_samples(model.frames)`` to that exact count via trim or smooth edge-fade).
+    exact audio-hop slots (snapping full-clip waveforms within one hop of
+    ``audio_spec.audio_samples(model.frames, codec.fps)`` via trim or smooth edge-fade).
     """
-    if not is_h3(model):
-        raise ValueError("encode_audio requires MiniMax H3")
-    if type(sample_rate) is not int or sample_rate != H3_AUDIO_SAMPLE_RATE:
-        raise ValueError(f"encode_audio requires sample_rate={H3_AUDIO_SAMPLE_RATE}")
+    codec, audio_spec = _require_audio_codec(model)
+    resolved_sr = audio_spec.sample_rate if sample_rate is None else sample_rate
+    if type(resolved_sr) is not int or resolved_sr != audio_spec.sample_rate:
+        raise ValueError(f"encode_audio requires sample_rate={audio_spec.sample_rate}")
     if type(align_to_slots) is not bool:
         raise TypeError("align_to_slots must be a boolean")
     _ensure_audio_vae_onloaded(audio_vae, backward=False)
-    device, _dtype, mean, std = _validate_audio_vae(audio_vae, require_encode=True)
+    device, _dtype, mean, std = _validate_audio_vae(
+        audio_vae, require_encode=True, audio_spec=audio_spec
+    )
     stereo = _prepare_waveform(waveform)
+    hop = audio_spec.hop_samples
     target_slots: int | None = None
     if align_to_slots:
-        expected_h3 = h3_audio_samples(model.frames)
+        expected_samples = audio_spec.audio_samples(model.frames, codec.fps)
         n_samples = int(stereo.shape[1])
-        if abs(n_samples - expected_h3) <= H3_AUDIO_HOP_SAMPLES:
-            target_samples = expected_h3
+        if abs(n_samples - expected_samples) <= hop:
+            target_samples = expected_samples
         else:
-            target_samples = (
-                max(1, round(n_samples / H3_AUDIO_HOP_SAMPLES)) * H3_AUDIO_HOP_SAMPLES
-            )
+            target_samples = max(1, round(n_samples / hop)) * hop
         stereo = _align_waveform_samples(stereo, target_samples)
-        target_slots = target_samples // H3_AUDIO_HOP_SAMPLES
+        target_slots = target_samples // hop
     batch = stereo.to(device=device, dtype=torch.float32)[:, None, :]
     with torch.no_grad():
-        raw = _encode_posterior_mode(audio_vae, batch)
+        raw = _encode_posterior_mode(audio_vae, batch, audio_spec=audio_spec)
         if target_slots is not None and raw.shape[2] != target_slots:
             raise ValueError(
                 f"audio VAE encode produced {raw.shape[2]} slots, expected {target_slots}"
@@ -696,21 +748,24 @@ def encode_audio(
     return AudioSample(
         normalized,
         model=model,
-        sample_rate=sample_rate,
-        latent_rate=H3_AUDIO_LATENT_RATE,
+        sample_rate=resolved_sr,
+        latent_rate=audio_spec.latent_rate,
     )
 
 
 def decode_audio(audio_vae, sample: AudioSample) -> tuple[torch.Tensor, int]:
-    """Decode normalized stereo audio latents directly through a frozen Audio-VAE."""
+    """Decode normalized audio latents directly through a frozen Audio-VAE."""
     if not isinstance(sample, AudioSample):
         raise TypeError("decode_audio requires an AudioSample")
+    _, audio_spec = _require_audio_codec(sample.model)
     _ensure_audio_vae_onloaded(audio_vae, backward=False)
-    device, _dtype, mean, std = _validate_audio_vae(audio_vae, require_decode=True)
+    device, _dtype, mean, std = _validate_audio_vae(
+        audio_vae, require_decode=True, audio_spec=audio_spec
+    )
     expected_shape = (
-        H3_AUDIO_CHANNELS,
+        audio_spec.channels,
         1,
-        sample.frames * H3_AUDIO_HOP_SAMPLES,
+        sample.frames * audio_spec.hop_samples,
     )
     with torch.no_grad():
         latents = sample.grid.to(device=device, dtype=torch.float32) * std + mean
@@ -736,8 +791,13 @@ def decode_audio(audio_vae, sample: AudioSample) -> tuple[torch.Tensor, int]:
 def select_window(
     sample: AudioSample | torch.Tensor, start: int, stop: int
 ) -> torch.Tensor:
-    """Slice ``[2, 32, stop - start]`` normalized audio latents."""
-    grid = _as_audio_grid(sample)
+    """Slice ``[C_audio, C_lat, stop - start]`` normalized audio latents."""
+    if isinstance(sample, AudioSample):
+        grid = _as_audio_grid(
+            sample, channels=sample.shape[0], latent_channels=sample.shape[1]
+        )
+    else:
+        grid = _as_audio_grid(sample)
     first = _require_int(start, "start", minimum=0)
     last = _require_int(stop, "stop", minimum=1)
     if not 0 <= first < last <= grid.shape[2]:
@@ -773,14 +833,19 @@ def tile_room_tone(
 def retime_audio(
     window: AudioSample | torch.Tensor, *, target_slots: int
 ) -> torch.Tensor:
-    """Temporally interpolate ``[2, 32, T]`` audio latents to ``target_slots``."""
-    grid = _as_audio_grid(window)
+    """Temporally interpolate ``[C_audio, C_lat, T]`` audio latents to ``target_slots``."""
+    if isinstance(window, AudioSample):
+        grid = _as_audio_grid(
+            window, channels=window.shape[0], latent_channels=window.shape[1]
+        )
+    else:
+        grid = _as_audio_grid(window)
     target = _require_int(target_slots, "target_slots", minimum=1)
     source_len = grid.shape[2]
     if source_len == target:
         return grid.clone()
     if source_len == 1:
-        return grid.expand(H3_AUDIO_CHANNELS, H3_AUDIO_LATENT_CHANNELS, target).clone()
+        return grid.expand(grid.shape[0], grid.shape[1], target).clone()
     if target == 1:
         return grid.mean(dim=-1, keepdim=True).contiguous()
     return F.interpolate(
@@ -788,13 +853,15 @@ def retime_audio(
     ).contiguous()
 
 
-def _validate_protect(protect, total: int) -> torch.Tensor | None:
+def _validate_protect(
+    protect, total: int, *, channels: int = H3_AUDIO_CHANNELS
+) -> torch.Tensor | None:
     if protect is None:
         return None
     mask = torch.as_tensor(protect, device="cpu")
-    if mask.dtype != torch.bool or mask.shape != (H3_AUDIO_CHANNELS, total):
+    if mask.dtype != torch.bool or mask.shape != (channels, total):
         raise ValueError(
-            f"protect must be a boolean tensor of shape ({H3_AUDIO_CHANNELS}, {total})"
+            f"protect must be a boolean tensor of shape ({channels}, {total})"
         )
     return mask.detach().clone()
 
@@ -819,8 +886,10 @@ def insert_audio(
         raise TypeError("base must be an AudioSample")
     if (at_slot is None) == (at_frame is None):
         raise ValueError("specify exactly one of at_slot or at_frame")
-    donor_grid = _as_audio_grid(donor)
-    total = base.frames
+    channels, latent_channels, total = base.shape
+    donor_grid = _as_audio_grid(
+        donor, channels=channels, latent_channels=latent_channels
+    )
     donor_total = int(donor_grid.shape[2])
     gain_f = _require_real(gain, "gain", minimum=0.0, maximum=1.0)
     d_start = _require_int(donor_start, "donor_start", minimum=0)
@@ -858,7 +927,7 @@ def insert_audio(
         span_len = min(req_len, avail_base)
         truncated = req_len > avail_base
     stop_slot = target_slot + span_len
-    protect_mask = _validate_protect(protect, total)
+    protect_mask = _validate_protect(protect, total, channels=channels)
 
     env = fade_envelope(span_len, fade_in=fade_in, fade_out=fade_out)
     weight = env * gain_f  # [1, 1, span_len]
@@ -868,7 +937,7 @@ def insert_audio(
     donor_slice = donor_grid[:, :, d_start : d_start + span_len]
     blended = torch.lerp(base_slice, donor_slice, weight)
 
-    window_mask = torch.zeros((H3_AUDIO_CHANNELS, total), dtype=torch.bool)
+    window_mask = torch.zeros((channels, total), dtype=torch.bool)
     window_mask[:, target_slot:stop_slot] = True
     editable = (
         window_mask & (~protect_mask) if protect_mask is not None else window_mask
@@ -959,12 +1028,18 @@ def align_events(
     if any(a >= b for a, b in itertools.pairwise(slots)):
         raise ValueError("aligned event slots must be strictly increasing")
 
+    channels, latent_channels, _ = base.shape
     if isinstance(donor, (list, tuple)):
         if len(donor) != len(frame_list):
             raise ValueError("donor sequence length must match frames")
-        donors = [_as_audio_grid(d) for d in donor]
+        donors = [
+            _as_audio_grid(d, channels=channels, latent_channels=latent_channels)
+            for d in donor
+        ]
     else:
-        single = _as_audio_grid(donor)
+        single = _as_audio_grid(
+            donor, channels=channels, latent_channels=latent_channels
+        )
         donors = [single] * len(frame_list)
 
     if gains is None:
@@ -975,11 +1050,11 @@ def align_events(
             raise ValueError("gains length must match frames")
 
     d_start = _require_int(donor_start, "donor_start", minimum=0)
-    protect_mask = _validate_protect(protect, base.frames)
+    protect_mask = _validate_protect(protect, base.frames, channels=channels)
 
     current = base
     event_reports = []
-    union_window = torch.zeros((H3_AUDIO_CHANNELS, base.frames), dtype=torch.bool)
+    union_window = torch.zeros((channels, base.frames), dtype=torch.bool)
     for idx, (frame_idx, slot_idx, d_grid, gain_val) in enumerate(
         zip(frame_list, slots, donors, gain_list, strict=True)
     ):
@@ -1153,26 +1228,28 @@ def spectral_loss(
     return (total_loss / len(sizes)) / scale
 
 
-def _resolve_refine_mask(mask, total: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+def _resolve_refine_mask(
+    mask,
+    total: int,
+    *,
+    channels: int = H3_AUDIO_CHANNELS,
+    hop_samples: int = H3_AUDIO_HOP_SAMPLES,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     if mask is None:
-        return torch.ones((H3_AUDIO_CHANNELS, total), dtype=torch.bool), None
+        return torch.ones((channels, total), dtype=torch.bool), None
     m = torch.as_tensor(mask, device="cpu")
     if m.shape == (total,):
-        m = m.unsqueeze(0).expand(H3_AUDIO_CHANNELS, total)
-    elif m.shape != (H3_AUDIO_CHANNELS, total):
-        raise ValueError(
-            f"mask must have shape ({H3_AUDIO_CHANNELS}, {total}) or ({total},)"
-        )
+        m = m.unsqueeze(0).expand(channels, total)
+    elif m.shape != (channels, total):
+        raise ValueError(f"mask must have shape ({channels}, {total}) or ({total},)")
     if m.dtype == torch.bool:
         editable = m.detach().clone()
-        wave_mask = editable.repeat_interleave(H3_AUDIO_HOP_SAMPLES, dim=-1)
+        wave_mask = editable.repeat_interleave(hop_samples, dim=-1)
     elif m.is_floating_point():
         if not torch.isfinite(m).all() or (m < 0).any() or (m > 1).any():
             raise ValueError("float refinement mask must be finite in [0, 1]")
         editable = (m > 0).detach().clone()
-        wave_mask = (
-            m.detach().to(torch.float32).repeat_interleave(H3_AUDIO_HOP_SAMPLES, dim=-1)
-        )
+        wave_mask = m.detach().to(torch.float32).repeat_interleave(hop_samples, dim=-1)
     else:
         raise TypeError("mask must be boolean or floating-point")
     if not editable.any():
@@ -1239,8 +1316,11 @@ def refine_audio(
         raise TypeError("refine_audio requires an AudioSample")
     if type(align_to_slots) is not bool:
         raise TypeError("align_to_slots must be a boolean")
+    _, audio_spec = _require_audio_codec(sample.model)
     _ensure_audio_vae_onloaded(audio_vae, backward=True)
-    device, _dtype, mean, std = _validate_audio_vae(audio_vae, require_decode=True)
+    device, _dtype, mean, std = _validate_audio_vae(
+        audio_vae, require_decode=True, audio_spec=audio_spec
+    )
     iters = _require_int(iterations, "iterations", minimum=1)
     if iters > 256:
         raise ValueError("iterations must be <= 256")
@@ -1249,19 +1329,22 @@ def refine_audio(
     if loss_fn is not None and not callable(loss_fn):
         raise TypeError("loss_fn must be callable")
     target_stereo = _prepare_waveform(target_waveform)
-    expected_samples = sample.frames * H3_AUDIO_HOP_SAMPLES
+    hop = audio_spec.hop_samples
+    expected_samples = sample.frames * hop
     if target_stereo.shape[1] != expected_samples:
-        if (
-            not align_to_slots
-            or abs(target_stereo.shape[1] - expected_samples) > H3_AUDIO_HOP_SAMPLES
-        ):
+        if not align_to_slots or abs(target_stereo.shape[1] - expected_samples) > hop:
             raise ValueError(
                 f"target_waveform must have {expected_samples} samples, got {target_stereo.shape[1]}"
             )
         target_stereo = _align_waveform_samples(target_stereo, expected_samples)
-    editable_cpu, wave_mask_cpu = _resolve_refine_mask(mask, sample.frames)
+    editable_cpu, wave_mask_cpu = _resolve_refine_mask(
+        mask,
+        sample.frames,
+        channels=audio_spec.channels,
+        hop_samples=hop,
+    )
 
-    expected_decoded = (H3_AUDIO_CHANNELS, 1, expected_samples)
+    expected_decoded = (audio_spec.channels, 1, expected_samples)
     with torch.inference_mode(False), torch.enable_grad():
         base = sample.grid.detach().to(device=device, dtype=torch.float32, copy=True)
         target = target_stereo.detach().to(

@@ -14,6 +14,7 @@ from .contracts import Contract, Program, Request, is_h3
 from .ops import align_drift, checked
 from .regions import hole_release, normalize_holes
 from .scene import Sample, _clean_anchor, compose
+from .specs import get_denoiser_adapter
 
 
 class _State(Contract):
@@ -154,8 +155,8 @@ def scheduled_guide(
     align_strength: float = 1.0,
     align_per_frame: bool = False,
 ):
-    """Build a Runtime-compatible continuous g(t, h, w) schedule hook for MiniMax-H3."""
-    from .h3 import SchedulePlan
+    """Build a Runtime-compatible continuous g(t, h, w) schedule hook."""
+    from .adapters.base import SchedulePlan
 
     plan = SchedulePlan(
         source=source,
@@ -225,9 +226,11 @@ def complete_holes(
             )
 
     if clean:
-        if not is_h3(source.model):
-            raise ValueError("clean hole completion requires MiniMax H3")
         if continuous:
+            if not is_h3(source.model) and get_denoiser_adapter(source.model) is None:
+                raise ValueError(
+                    "clean hole completion requires MiniMax H3 or a DenoiserHookAdapter"
+                )
             hook = scheduled_guide(
                 source,
                 release,
@@ -241,6 +244,8 @@ def complete_holes(
                 align_per_frame=align_per_frame,
             )
         else:
+            if not is_h3(source.model):
+                raise ValueError("clean hole completion requires MiniMax H3")
             if align_drift or align_mask is not None or timestep_bins is not None:
                 raise ValueError(
                     "align_drift and timestep_bins require continuous=True"

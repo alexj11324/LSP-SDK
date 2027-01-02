@@ -796,6 +796,30 @@ def _default_diffusers_adapter_factory(model: Model, **options: Any) -> Any:
     return DiffusersAdapter(model, **options)
 
 
+def _h3_adapter_factory(model: Model, **options: Any) -> Any:
+    from .adapters.h3 import H3Adapter
+
+    return H3Adapter(model, **options)
+
+
+def _h3_denoiser_factory() -> DenoiserHookAdapter:
+    from .adapters.h3 import H3DenoiserAdapter
+
+    return H3DenoiserAdapter()
+
+
+def _qwen_image_adapter_factory(model: Model, **options: Any) -> Any:
+    from .adapters.qwen_image import QwenImageAdapter
+
+    return QwenImageAdapter(model, **options)
+
+
+def _qwen_image_denoiser_factory() -> DenoiserHookAdapter:
+    from .adapters.qwen_image import QwenImageDenoiserAdapter
+
+    return QwenImageDenoiserAdapter()
+
+
 def _h3_capabilities(model: Model, *, backend: str = "local") -> dict[str, Any]:
     local = backend == "local"
     return {
@@ -1135,7 +1159,8 @@ def _register_builtins() -> None:
             key="minimax-h3",
             model=_H3_PINNED_MODEL,
             codec=H3_CODEC,
-            adapter_factory=_default_diffusers_adapter_factory,
+            adapter_factory=_h3_adapter_factory,
+            denoiser_factory=_h3_denoiser_factory,
             capabilities_fn=_h3_capabilities,
             offload_block_attr="transformer_blocks",
             offload_phases=("text_encoder", "dit", "video_vae", "audio_vae"),
@@ -1151,7 +1176,8 @@ def _register_builtins() -> None:
             key="qwen-image",
             model=_QWEN_PINNED_MODEL,
             codec=QWEN_IMAGE_CODEC,
-            adapter_factory=_default_diffusers_adapter_factory,
+            adapter_factory=_qwen_image_adapter_factory,
+            denoiser_factory=_qwen_image_denoiser_factory,
             offload_block_attr="transformer_blocks",
             offload_phases=("text_encoder", "dit", "video_vae"),
             generator_name="Qwen-Image",

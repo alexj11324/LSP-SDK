@@ -1,5 +1,6 @@
 import gc
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -19,9 +20,16 @@ from .contracts import (
     Model,
     Request,
     ShotProgram,
-    h3_model,
     is_h3,
-    is_valid_h3_frames,
+)
+from .specs import (
+    StepClock,
+    find_registration,
+    get_codec,
+    get_denoiser_adapter,
+    get_registration,
+    list_registered_models,
+    model_with_frames,
 )
 from .support import adapter_plan, capabilities
 
@@ -51,6 +59,36 @@ def _frame_digest(frames):
     return digest.hexdigest()
 
 
+def _invoke_adapter_factory(factory, model, options):
+    """Invoke a registered adapter factory, forwarding only supported keyword options."""
+    try:
+        sig = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return factory(model, **options)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw:
+        return factory(model, **options)
+    accepted = {}
+    for key, value in options.items():
+        if key in params:
+            accepted[key] = value
+        elif value is not None and value is not False:
+            raise ValueError(
+                f"adapter factory for {model.id!r} does not accept option {key!r}"
+            )
+    return factory(model, **accepted)
+
+
+def _stamp_pipe_model(pipe, model):
+    if pipe is not None and getattr(pipe, "_lsp_model", None) is None:
+        try:
+            pipe._lsp_model = model
+        except (AttributeError, TypeError):
+            pass
+    return pipe
+
+
 class DiffusersAdapter:
     def __init__(
         self,
@@ -65,33 +103,39 @@ class DiffusersAdapter:
     ):
         self.model = model
         self.pipe = None
-        h3 = is_h3(model)
-        if type(int8_offload) is not bool or (int8_offload and not h3):
+        caps = capabilities(model, backend="local")
+        has_audio = bool(caps["audio"])
+        if type(int8_offload) is not bool or (
+            int8_offload and not caps["int8_offload"]
+        ):
             raise ValueError("INT8 offload requires MiniMax H3")
         self.int8_offload = int8_offload
         if audio is not None and type(audio) is not bool:
             raise TypeError("audio must be a boolean")
-        if audio is not None and not h3:
-            raise ValueError("audio control is only supported on MiniMax H3")
-        self.audio = h3 if audio is None else audio
+        if audio is not None and not has_audio:
+            raise ValueError(
+                "audio control is only supported on audio-capable models (e.g. MiniMax H3)"
+            )
+        self.audio = has_audio if audio is None else audio
 
-        def rgb(image):
+        def rgb(image, *, allowed):
             from PIL import Image
 
-            if not h3 or not isinstance(image, Image.Image):
+            if not allowed or not isinstance(image, Image.Image):
                 raise ValueError("image conditions require MiniMax H3 and PIL images")
             return image.convert("RGB")
 
         if pictures is not None and not isinstance(pictures, (list, tuple)):
             raise TypeError("pictures must be an ordered list or tuple of PIL images")
+        max_refs = int(caps["native_reference_images"])
         if references is not None:
             if (
                 not isinstance(references, (list, tuple))
-                or not 1
-                <= len(references)
-                <= capabilities(model)["native_reference_images"]
+                or not 1 <= len(references) <= max_refs
             ):
-                raise ValueError("Ref2VA requires 1 to 9 ordered PIL images")
+                raise ValueError(
+                    f"Ref2VA requires 1 to {max_refs or 9} ordered PIL images"
+                )
             if (
                 pictures is not None
                 or first_frame is not None
@@ -100,15 +144,21 @@ class DiffusersAdapter:
                 raise ValueError(
                     "references cannot be combined with pictures or keyframes"
                 )
-        self.references = tuple(rgb(image) for image in references or ())
+        self.references = tuple(
+            rgb(image, allowed=max_refs > 0) for image in references or ()
+        )
         for image in self.references:
             if min(image.size) <= 0 or max(image.size) > 4 * min(image.size):
                 raise ValueError(
                     "reference image aspect ratio must be between 1:4 and 4:1"
                 )
-        self.pictures = tuple(rgb(image) for image in pictures or ())
+        self.pictures = tuple(
+            rgb(image, allowed=bool(caps["semantic_pictures"]))
+            for image in pictures or ()
+        )
+        supported_keyframes = set(caps["keyframes"])
         self.keyframes = {
-            name: rgb(image)
+            name: rgb(image, allowed=name in supported_keyframes)
             for name, image in (
                 ("first_frame", first_frame),
                 ("last_frame", last_frame),
@@ -130,14 +180,13 @@ class DiffusersAdapter:
 
     def load(self):
         import torch
-        from diffusers import QwenImagePipeline, WanPipeline
 
         if self.pipe is None:
             if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
                 raise RuntimeError("a CUDA GPU with BF16 support is required")
             if is_h3(self.model):
+                from .adapters.h3 import load_pipeline
                 from .community import community_only, community_source
-                from .h3 import load_pipeline
 
                 pipe = load_pipeline(
                     self.model,
@@ -158,30 +207,33 @@ class DiffusersAdapter:
                     )
                 if not hasattr(pipe, "_lsp_int8_offload"):
                     pipe._lsp_int8_offload = bool(self.int8_offload or community_only())
-                self.pipe = pipe
+                self.pipe = _stamp_pipe_model(pipe, self.model)
                 return self.pipe
-            cls = QwenImagePipeline if self.model.frames == 1 else WanPipeline
-            pipe = cls.from_pretrained(
+            if self.model.frames == 1:
+                from .adapters.qwen_image import load_pipeline as load_qwen_pipeline
+
+                self.pipe = _stamp_pipe_model(
+                    load_qwen_pipeline(self.model), self.model
+                )
+                return self.pipe
+            from diffusers import WanPipeline
+
+            pipe = WanPipeline.from_pretrained(
                 self.model.id,
                 revision=self.model.revision,
                 torch_dtype=torch.bfloat16,
                 use_safetensors=True,
             )
-            if self.model.frames > 1:
-                pipe.vae.to(dtype=torch.float32)
-            vram = torch.cuda.get_device_properties(0).total_memory / 2**30
-            if self.model.frames == 1 and vram < 64:
-                pipe.enable_model_cpu_offload()
-            else:
-                pipe.to("cuda")
-            self.pipe = pipe
-        return self.pipe
+            pipe.vae.to(dtype=torch.float32)
+            pipe.to("cuda")
+            self.pipe = _stamp_pipe_model(pipe, self.model)
+        return _stamp_pipe_model(self.pipe, self.model)
 
     def generate(self, request, callback, *, audio_latents=False):
         import torch
 
         if is_h3(self.model):
-            from .h3 import generate
+            from .adapters.h3 import generate
 
             return generate(
                 self.pipe,
@@ -192,25 +244,25 @@ class DiffusersAdapter:
                 audio_latents=audio_latents,
                 **self.keyframes,
             )
-        video = self.model.frames > 1
-        options = (
-            {"num_frames": self.model.frames, "guidance_scale": 5.0}
-            if video
-            else {"true_cfg_scale": 4.0}
-        )
+        if self.model.frames == 1:
+            from .adapters.qwen_image import generate as generate_qwen
+
+            return generate_qwen(self.pipe, request, callback)
+        width, height = request.inputs.size
         result = self.pipe(
             prompt=request.inputs.prompt,
             negative_prompt=" ",
             output_type="pil",
-            height=256,
-            width=384,
+            height=height,
+            width=width,
             num_inference_steps=request.capability.steps,
             generator=torch.Generator(device="cuda").manual_seed(request.seed),
             callback_on_step_end=callback,
             callback_on_step_end_tensor_inputs=["latents"],
-            **options,
+            num_frames=request.capability.model.frames,
+            guidance_scale=5.0,
         )
-        return result.frames[0] if video else result.images
+        return result.frames[0]
 
 
 def weights(pipe):
@@ -234,11 +286,11 @@ def weights(pipe):
 
 def _sdk_digest():
     """Identify the Python implementation independently of a portable capability."""
+    root = Path(__file__).resolve().parent
     digest = hashlib.sha256()
-    for path in sorted(Path(__file__).parent.glob("*.py")):
-        digest.update(
-            path.name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest()
-        )
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        digest.update(rel.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 
@@ -398,29 +450,69 @@ class Result:
                 from .audio import save_audio_latents
 
                 path = stage / "audio_latents.safetensors"
+                model = None
+                codec = None
                 if self.sample is not None:
                     model = self.sample.model
-                elif self.model_revision == MODELS["minimax-h3"].revision:
-                    req_frames = (
+                    codec = get_codec(model)
+                else:
+                    req_model = (
                         self.metrics.get("request", {})
                         .get("capability", {})
                         .get("model", {})
-                        .get("frames")
                     )
-                    if is_valid_h3_frames(req_frames):
-                        model = h3_model(frames=req_frames)
-                    elif is_valid_h3_frames(len(self.frames)):
-                        model = h3_model(frames=len(self.frames))
-                    else:
-                        model = MODELS["minimax-h3"]
-                else:
-                    model = None
+                    reg = None
+                    if isinstance(req_model, dict) and isinstance(
+                        req_model.get("id"), str
+                    ):
+                        reg = find_registration(
+                            req_model["id"],
+                            str(req_model.get("revision") or self.model_revision),
+                        )
+                    if reg is None:
+                        for key in list_registered_models():
+                            cand = get_registration(key)
+                            if (
+                                cand.model.revision == self.model_revision
+                                and cand.codec.audio is not None
+                            ):
+                                reg = cand
+                                break
+                    if reg is not None and reg.codec.audio is not None:
+                        codec = reg.codec
+                        req_frames = (
+                            req_model.get("frames")
+                            if isinstance(req_model, dict)
+                            else None
+                        )
+                        if codec.is_valid_frames(req_frames):
+                            model = model_with_frames(
+                                reg.key, frames=req_frames, exact=True
+                            )
+                        elif codec.is_valid_frames(len(self.frames)):
+                            model = model_with_frames(
+                                reg.key, frames=len(self.frames), exact=True
+                            )
+                        else:
+                            model = reg.model
+                default_fps = codec.fps if codec is not None else 24
+                default_sr = (
+                    codec.audio.sample_rate
+                    if codec is not None and codec.audio is not None
+                    else 32000
+                )
+                default_lr = (
+                    codec.audio.latent_rate
+                    if codec is not None and codec.audio is not None
+                    else 40
+                )
                 digest = save_audio_latents(
                     self.audio_latents,
                     path,
                     model=model,
-                    fps=self.metrics.get("fps", 24),
-                    sample_rate=self.sample_rate or 32000,
+                    fps=self.metrics.get("fps", default_fps),
+                    sample_rate=self.sample_rate or default_sr,
+                    latent_rate=default_lr,
                 )
                 report.update(
                     audio_latents=path.name,
@@ -465,13 +557,13 @@ class Runtime:
         """Detach offload hooks, drop the loaded pipeline, and release CUDA memory."""
         import torch
 
-        from .offload import detach_h3_offload
+        from .offload import detach_offload
 
         with self._lock:
             pipe = getattr(self.adapter, "pipe", None)
             if pipe is not None:
                 try:
-                    detach_h3_offload(pipe)
+                    detach_offload(pipe)
                 finally:
                     if hasattr(self.adapter, "pipe"):
                         self.adapter.pipe = None
@@ -512,24 +604,26 @@ class Runtime:
         int8_offload=False,
         audio=None,
     ):
-        for spec in MODELS.values():
-            if (spec.id, spec.revision) == (model, revision):
-                if frames is not None or seconds is not None:
-                    if not is_h3(spec):
-                        raise ValueError("variable duration requires MiniMax H3")
-                    spec = h3_model(frames=frames, seconds=seconds)
-                return cls(
-                    DiffusersAdapter(
-                        spec,
-                        first_frame=first_frame,
-                        last_frame=last_frame,
-                        pictures=pictures,
-                        references=references,
-                        int8_offload=int8_offload,
-                        audio=audio,
-                    )
+        reg = find_registration(model, revision)
+        if reg is None:
+            raise ValueError("unsupported model revision")
+        spec = reg.model
+        if frames is not None or seconds is not None:
+            if not reg.codec.variable_duration:
+                raise ValueError(
+                    f"variable duration is not supported for {reg.codec.name} "
+                    "(requires a variable-duration model such as MiniMax H3)"
                 )
-        raise ValueError("unsupported model revision")
+            spec = model_with_frames(reg.key, frames=frames, seconds=seconds)
+        options = {
+            "first_frame": first_frame,
+            "last_frame": last_frame,
+            "pictures": pictures,
+            "references": references,
+            "int8_offload": int8_offload,
+            "audio": audio,
+        }
+        return cls(_invoke_adapter_factory(reg.adapter_factory, spec, options))
 
     def run(
         self,
@@ -647,11 +741,18 @@ class Runtime:
             result.metrics.setdefault("external_attention", False)
             return result
         spec = cap.attention
+        reg = get_registration(cap.model)
+        codec = reg.codec
+        denoiser = get_denoiser_adapter(cap.model)
+        caps = capabilities(cap.model, backend="local")
+        has_audio = bool(caps["audio"])
         start = time.monotonic()
-        pipe = self.adapter.load()
+        pipe = _stamp_pipe_model(self.adapter.load(), cap.model)
         scheduler = pipe.scheduler
-        if type(scheduler).__name__ != cap.model.scheduler or (
-            cap.model == MODELS["wan"] and not scheduler.config.use_flow_sigmas
+        if denoiser is not None:
+            denoiser.validate_scheduler(pipe, cap.model)
+        elif type(scheduler).__name__ != cap.model.scheduler or (
+            cap.model == MODELS.get("wan") and not scheduler.config.use_flow_sigmas
         ):
             raise ValueError("unsupported scheduler")
         external = (
@@ -666,24 +767,50 @@ class Runtime:
             context = steer_request(pipe, request)
         anchor_context = nullcontext()
         anchor_info = {}
-        if is_h3(cap.model) and hook is not None:
+        if hook is not None:
             from .scene import _clean_anchor
 
             if (anchor := _clean_anchor(hook)) is not None:
-                from .h3 import clean_context
+                plan = getattr(anchor, "_schedule_plan", None)
+                if plan is not None:
+                    from .adapters.base import _run_scheduled_context
 
-                anchor_context = clean_context(pipe, request, anchor, anchor_info)
+                    anchor_context = _run_scheduled_context(
+                        pipe,
+                        request,
+                        plan,
+                        anchor_info,
+                        denoiser=denoiser,
+                        anchor=anchor,
+                    )
+                elif denoiser is not None and callable(
+                    getattr(denoiser, "clean_context", None)
+                ):
+                    anchor_context = denoiser.clean_context(
+                        pipe, request, anchor, anchor_info
+                    )
+                elif is_h3(cap.model):
+                    from .adapters.h3 import clean_context
+
+                    anchor_context = clean_context(pipe, request, anchor, anchor_info)
         before = self._verify_weights(pipe)
         events, rng = (
             checkpoint.prepare(pipe, before) if checkpoint is not None else ([], None)
         )
         sample = audio_sample = None
         audio_events = []
+        blocks = getattr(pipe, "blocks", None)
+        pipe_has_audio_decode = (
+            "decode.audio" in getattr(blocks, "sub_blocks", ())
+            if blocks is not None
+            else getattr(pipe, "audio_vae", None) is not None
+        )
         capture_audio = (
             capture
             and isinstance(self.adapter, DiffusersAdapter)
-            and self.adapter.audio
-            and "decode.audio" in pipe.blocks.sub_blocks
+            and has_audio
+            and getattr(self.adapter, "audio", False)
+            and pipe_has_audio_decode
         )
 
         def remember(grid, i):
@@ -695,28 +822,50 @@ class Runtime:
 
         def callback(p, i, t, values):
             nonlocal rng, audio_sample
-            if capture_audio and i == cap.steps - 1:
+            live_pipe = p if p is not None else pipe
+            if capture_audio and i == cap.steps - 1 and "audio_latents" in values:
                 audio_sample = values["audio_latents"].detach().to("cpu", copy=True)
             x = values["latents"]
-            image = cap.model.frames == 1
-            if image and x.ndim == 3 and tuple(x.shape[:2]) == (1, 16 * 24):
-                grid = x.transpose(1, 2).reshape(1, -1, 1, 16, 24)
-            elif (
-                not image
-                and x.ndim == 5
-                and x.shape[0] == 1
-                and x.shape[2:] == request.latent_shape[2:]
-            ):
-                grid = x
+            if denoiser is not None:
+                grid = denoiser.unpack_latents(x, request)
             else:
-                raise ValueError(f"unsupported latent layout {x.shape}")
+                image = cap.model.frames == 1
+                if (
+                    image
+                    and x.ndim == 3
+                    and tuple(x.shape[:2])
+                    == (1, request.latent_shape[3] * request.latent_shape[4])
+                ):
+                    grid = x.transpose(1, 2).reshape(
+                        1,
+                        -1,
+                        request.latent_shape[2],
+                        request.latent_shape[3],
+                        request.latent_shape[4],
+                    )
+                elif (
+                    not image
+                    and x.ndim == 5
+                    and x.shape[0] == 1
+                    and x.shape[2:] == request.latent_shape[2:]
+                ):
+                    grid = x
+                else:
+                    raise ValueError(f"unsupported latent layout {x.shape}")
             checked(grid, grid)
             if not cap.program.start <= i < cap.program.stop:
                 remember(grid, i)
                 return {}
-            if scheduler.step_index != i + 1:
-                raise RuntimeError("unexpected scheduler step index")
-            sigma = float(scheduler.sigmas[i + 1])
+            clock = None
+            if denoiser is not None:
+                clock = denoiser.step_clock(live_pipe, i, t, values)
+                if not isinstance(clock, StepClock) or clock.step != i:
+                    raise RuntimeError("unexpected scheduler step clock")
+                sigma = float(clock.sigma)
+            else:
+                if scheduler.step_index != i + 1:
+                    raise RuntimeError("unexpected scheduler step index")
+                sigma = float(scheduler.sigmas[i + 1])
             if rng is None:
                 rng = torch.Generator(device=x.device).manual_seed(
                     request.seed ^ 0x4C5350
@@ -729,32 +878,42 @@ class Runtime:
                 # Audio-only hook runs must never silently apply declarative video edits.
                 updated = snapshot
             else:
-                updated = intervene(snapshot, request.inputs, cap.program, sigma, rng)
+                updated = intervene(
+                    snapshot, request.inputs, cap.program, sigma, rng, codec=codec
+                )
             checked(grid, updated)
             remember(updated, i)
+            delta = float((updated.float() - grid.float()).abs().mean())
             events.append(
                 {
                     "step": i,
                     "sigma": sigma,
-                    "delta": float((updated.float() - grid.float()).abs().mean()),
+                    "delta": delta,
                 }
             )
-            if cap.model == MODELS["wan"] and events[-1]["delta"] > 0:
+            if denoiser is not None:
+                denoiser.on_latent_replaced(live_pipe, i, delta)
+            elif cap.model == MODELS.get("wan") and delta > 0:
                 # UniPC would otherwise correct the replacement toward the pre-edit trajectory.
                 scheduler.last_sample = None
                 scheduler.lower_order_nums = 0
-            updates = (
-                {}
-                if audio_only
-                else {
+            if audio_only:
+                updates = {}
+            elif denoiser is not None:
+                updates = {"latents": denoiser.pack_latents(updated, request)}
+            else:
+                updates = {
                     "latents": updated.flatten(2).transpose(1, 2).contiguous()
-                    if image
+                    if cap.model.frames == 1
                     else updated
                 }
-            )
             if audio_hook is not None:
                 stereo = values["audio_latents"]
-                audio_sigma = float(p.audio_scheduler.sigmas[i + 1])
+                audio_sigma = (
+                    float(clock.audio_sigma)
+                    if clock is not None and clock.audio_sigma is not None
+                    else float(live_pipe.audio_scheduler.sigmas[i + 1])
+                )
                 edited = checked(
                     stereo, audio_hook(stereo.clone(), i, audio_sigma, request.inputs)
                 )
@@ -773,9 +932,10 @@ class Runtime:
         in_flight = None
         after = None
         try:
-            # H3 can move the VAE mid-call. Its new weights must support decoder feedback.
+            # Keep inference_mode disabled under no_grad so offloaded VAEs and
+            # autograd hooks (e.g. decoder_refine / stage feedback) work on any model.
             with (
-                torch.inference_mode(not is_h3(cap.model)),
+                torch.inference_mode(False),
                 torch.no_grad(),
                 context as attention,
                 anchor_context,
@@ -795,7 +955,8 @@ class Runtime:
                 if external is not None:
                     # External contexts exit only after the caller receives the result.
                     cfg = (
-                        cap.model == MODELS["wan"] and pipe.do_classifier_free_guidance
+                        cap.model == MODELS.get("wan")
+                        and pipe.do_classifier_free_guidance
                     )
                     passes = 2 if cfg else 1
                     if Counter(current) != {
@@ -809,13 +970,13 @@ class Runtime:
             raise
         finally:
             if in_flight is not None:
-                from .offload import offload_stranded_h3
+                from .offload import offload_stranded
 
                 try:
-                    offload_stranded_h3(pipe)
+                    offload_stranded(pipe)
                 except Exception:
                     _LOGGER.debug(
-                        "failed to offload stranded H3 state after execution error",
+                        "failed to offload stranded pipeline state after execution error",
                         exc_info=True,
                     )
                 try:
@@ -833,7 +994,7 @@ class Runtime:
         if checkpoint is not None and checkpoint.paused:
             return checkpoint.save(events, rng)
         audio = sample_rate = None
-        if is_h3(cap.model) and isinstance(frames, tuple) and len(frames) == 3:
+        if has_audio and isinstance(frames, tuple) and len(frames) == 3:
             frames, audio, sample_rate = frames
         if audio_hook is not None and (
             audio is None or len(audio_events) != len(events)
@@ -870,12 +1031,20 @@ class Runtime:
             if torch.cuda.is_available()
             else "cpu",
         }
-        if is_h3(cap.model):
+        if cap.model.frames > 1:
+            metrics["fps"] = codec.fps
+        if reg.generator_name:
+            metrics["generator"] = reg.generator_name
+        if has_audio:
             metrics.update(
-                fps=24,
-                generator="MiniMax H3",
                 audio_events=audio_events,
                 audio_source="generated" if audio is not None else "silent",
+            )
+        if is_h3(cap.model) or any(
+            getattr(self.adapter, attr, None)
+            for attr in ("keyframe_digests", "picture_digests", "reference_digests")
+        ):
+            metrics.update(
                 keyframes=getattr(self.adapter, "keyframe_digests", {}),
                 pictures=getattr(self.adapter, "picture_digests", []),
                 references=getattr(self.adapter, "reference_digests", []),

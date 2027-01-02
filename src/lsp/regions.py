@@ -9,8 +9,9 @@ import torch
 from pydantic import Field
 from torch.nn import functional as F
 
-from .contracts import Contract, Unit
+from .contracts import Contract, Model, Unit
 from .ops import center, frame_end, time_at
+from .specs import CodecSpec, get_codec
 
 
 class _Rule(Contract):
@@ -28,7 +29,20 @@ class _Change(Contract):
     before: Unit = 0.3
 
 
-def _windows(n):
+def _resolve_codec(codec) -> CodecSpec | None:
+    if codec is None:
+        return None
+    if isinstance(codec, CodecSpec):
+        return codec
+    if isinstance(codec, (Model, str)):
+        return get_codec(codec)
+    raise TypeError("codec must be a CodecSpec, Model, or model key")
+
+
+def _windows(n, *, codec=None):
+    resolved = _resolve_codec(codec)
+    if resolved is not None:
+        return list(resolved.latent_windows(n))
     windows = []
     start = 0
     while start < n:
@@ -40,14 +54,26 @@ def _windows(n):
     return windows
 
 
-def _pool(frames):
-    return torch.stack([frames[span].mean(0) for span in _windows(len(frames))])
+def _pool(frames, *, codec=None):
+    return torch.stack(
+        [frames[span].mean(0) for span in _windows(len(frames), codec=codec)]
+    )
 
 
-def time_ramp(levels, change):
+def _pixel_frames_for_latents(latent_frames: int, codec: CodecSpec | None) -> int:
+    if codec is None:
+        return frame_end(latent_frames - 1) + 1
+    if codec.frame_end_fn is not None:
+        return codec.frame_end_fn(latent_frames - 1) + 1
+    if codec.temporal_compression == 1:
+        return latent_frames
+    return 1 + (latent_frames - 1) * codec.temporal_compression
+
+
+def time_ramp(levels, change, *, codec=None):
     """Ramp THW release levels from 'before' to their targets in pixel-frame time.
 
-    'frame' is zero-based. Average the linear ramp over each H3 causal window.
+    'frame' is zero-based. Average the linear ramp over each causal window.
     Set before=0 for an initially locked source. Return float32 on the same device.
     """
     if (
@@ -58,12 +84,13 @@ def time_ramp(levels, change):
         or not ((levels >= 0) & (levels <= 1)).all()
     ):
         raise ValueError("expected floating THW levels in [0, 1]")
+    resolved = _resolve_codec(codec)
     spec = _Change.model_validate(change)
-    frames = frame_end(len(levels) - 1) + 1
+    frames = _pixel_frames_for_latents(len(levels), resolved)
     if spec.frame >= frames:
         raise ValueError("change frame outside clip")
     t = torch.arange(frames, device=levels.device, dtype=torch.float32)
-    weight = _pool(((t - spec.frame) / spec.ramp).clamp(0, 1))
+    weight = _pool(((t - spec.frame) / spec.ramp).clamp(0, 1), codec=resolved)
     target = levels.float()
     # Cap the pre-transition floor by each cell's target and keep locked (0) cells locked.
     start = torch.minimum(target, target.new_tensor(spec.before))
@@ -105,7 +132,17 @@ def _hull(mask):
     )
 
 
-def _cover(mask, grow=0, hull=False):
+def _cover(mask, grow=0, hull=False, *, codec=None, token_size=None):
+    resolved = _resolve_codec(codec)
+    if token_size is None:
+        if resolved is not None:
+            stride = resolved.grid_spatial_stride
+            _, ph, pw = resolved.grid_patch_size
+            th, tw = stride * ph, stride * pw
+        else:
+            th, tw = 32, 32
+    else:
+        th, tw = token_size
     n, h, w = mask.shape
     if grow or hull:
         for frame in mask:
@@ -123,25 +160,38 @@ def _cover(mask, grow=0, hull=False):
             pixels = F.max_pool2d(
                 pixels, kernel, stride=1, padding=[k // 2 for k in kernel]
             )
-    return _pool(pixels.reshape(n, h // 32, 32, w // 32, 32).mean((2, 4)))
+    return _pool(
+        pixels.reshape(n, h // th, th, w // tw, tw).mean((2, 4)),
+        codec=resolved,
+    )
 
 
-def release_map(labels, names, rules, change=None):
-    """Convert uint8 FHW labels to float32 THW levels for H3 Sample.guide.
+def release_map(labels, names, rules, change=None, *, codec=None):
+    """Convert uint8 FHW labels to float32 THW levels for Sample.guide.
 
-    Start with 'all'. Later rules win when their share of a 32x32 token exceeds
+    Start with 'all'. Later rules win when their share of a patch token exceeds
     cover, and touching (if supplied) covers over 45% of the same token.
     Higher noise releases earlier. Zero keeps the source through the last step.
     """
+    resolved = _resolve_codec(codec)
+    if resolved is not None:
+        stride = resolved.grid_spatial_stride
+        _, ph, pw = resolved.grid_patch_size
+        th, tw = stride * ph, stride * pw
+    else:
+        ph, pw = 2, 2
+        th, tw = 32, 32
     if (
         not isinstance(labels, torch.Tensor)
         or labels.ndim != 3
         or labels.dtype != torch.uint8
         or not all(labels.shape)
-        or labels.shape[1] % 32
-        or labels.shape[2] % 32
+        or labels.shape[1] % th
+        or labels.shape[2] % tw
     ):
-        raise ValueError("expected uint8 FHW labels with H and W divisible by 32")
+        raise ValueError(
+            f"expected uint8 FHW labels with H divisible by {th} and W divisible by {tw}"
+        )
     if (
         not isinstance(names, dict)
         or any(
@@ -163,9 +213,9 @@ def release_map(labels, names, rules, change=None):
         if rule.region == "all":
             if rule.model_fields_set != {"region", "noise"}:
                 raise ValueError("'all' accepts only noise")
-            t = len(_windows(n))
+            t = len(_windows(n, codec=resolved))
             levels = torch.full(
-                (t, h // 32, w // 32),
+                (t, h // th, w // tw),
                 rule.noise,
                 device=labels.device,
                 dtype=torch.float32,
@@ -183,15 +233,27 @@ def release_map(labels, names, rules, change=None):
         mask = labels == names[regions[0]]
         for region in regions[1:]:
             mask |= labels == names[region]
-        claimed = _cover(mask, rule.grow, rule.hull) > rule.cover
+        claimed = (
+            _cover(mask, rule.grow, rule.hull, codec=resolved, token_size=(th, tw))
+            > rule.cover
+        )
         if "touching" in rule.model_fields_set:
             if rule.touching not in names:
                 raise ValueError("unknown touching region")
-            claimed &= _cover(labels == names[rule.touching]) > 0.45
+            claimed &= (
+                _cover(
+                    labels == names[rule.touching],
+                    codec=resolved,
+                    token_size=(th, tw),
+                )
+                > 0.45
+            )
         levels[claimed] = rule.noise
     if change is not None:
-        levels = time_ramp(levels, change)
-    return levels.repeat_interleave(2, 1).repeat_interleave(2, 2)
+        levels = time_ramp(levels, change, codec=resolved)
+    if ph == 1 and pw == 1:
+        return levels
+    return levels.repeat_interleave(ph, 1).repeat_interleave(pw, 2)
 
 
 def _unit_float(value, name):
@@ -237,31 +299,51 @@ def validate_schedule(levels, *, shape=None):
     return levels.float()
 
 
-def patch_schedule(levels, *, reduce="max"):
-    """Reduce a cell-grid THW schedule to H3's 2x2 patch grid (T, H//2, W//2)."""
+def _validate_patch_size(patch_size) -> tuple[int, int]:
+    if (
+        not isinstance(patch_size, (tuple, list))
+        or len(patch_size) != 2
+        or any(type(dim) is not int or dim <= 0 for dim in patch_size)
+    ):
+        raise ValueError("patch_size must be a (ph, pw) pair of positive integers")
+    return int(patch_size[0]), int(patch_size[1])
+
+
+def patch_schedule(levels, *, reduce="max", patch_size=(2, 2)):
+    """Reduce a cell-grid THW schedule to a patch grid (T, H//ph, W//pw)."""
     levels = validate_schedule(levels)
     if reduce not in ("max", "mean"):
         raise ValueError("reduce must be 'max' or 'mean'")
+    ph, pw = _validate_patch_size(patch_size)
     t, h, w = levels.shape
-    if h % 2 or w % 2:
-        raise ValueError("expected even spatial dimensions for 2x2 H3 patch reduction")
-    blocks = levels.reshape(t, h // 2, 2, w // 2, 2)
+    if h % ph or w % pw:
+        raise ValueError(
+            f"expected spatial dimensions divisible by patch size {(ph, pw)}"
+        )
+    if ph == 1 and pw == 1:
+        return levels.clone()
+    blocks = levels.reshape(t, h // ph, ph, w // pw, pw)
     return blocks.amax(dim=(2, 4)) if reduce == "max" else blocks.mean(dim=(2, 4))
 
 
-def resolve_schedule_grids(levels, cell_shape, *, reduce="max"):
-    """Resolve a cell-grid (T, H, W) or patch-grid (T, H//2, W//2) schedule into both."""
+def resolve_schedule_grids(levels, cell_shape, *, reduce="max", patch_size=(2, 2)):
+    """Resolve a cell-grid (T, H, W) or patch-grid (T, H//ph, W//pw) schedule into both."""
     t, h, w = _positive_shape(cell_shape, 3, "cell_shape")
-    if h % 2 or w % 2:
-        raise ValueError("expected even spatial dimensions for H3 cell grid")
+    ph, pw = _validate_patch_size(patch_size)
+    if h % ph or w % pw:
+        raise ValueError(
+            f"expected spatial dimensions divisible by patch size {(ph, pw)}"
+        )
     if reduce not in ("max", "mean"):
         raise ValueError("reduce must be 'max' or 'mean'")
     levels = validate_schedule(levels)
-    patch_shape = (t, h // 2, w // 2)
+    patch_shape = (t, h // ph, w // pw)
     if tuple(levels.shape) == (t, h, w):
-        return levels, patch_schedule(levels, reduce=reduce)
+        return levels, patch_schedule(levels, reduce=reduce, patch_size=(ph, pw))
     if tuple(levels.shape) == patch_shape:
-        cell = levels.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+        if ph == 1 and pw == 1:
+            return levels, levels
+        cell = levels.repeat_interleave(ph, dim=1).repeat_interleave(pw, dim=2)
         return cell, levels
     raise ValueError(
         f"expected schedule shape {(t, h, w)} or {patch_shape}, got {tuple(levels.shape)}"
@@ -366,6 +448,7 @@ def moving_envelope(
     feather=0.0,
     frames=None,
     clock="auto",
+    codec=None,
     device=None,
 ):
     """Build a continuous moving-region schedule g(t, h, w) in [0, 1].
@@ -420,14 +503,26 @@ def moving_envelope(
         ry, rx = _parse_radius(radius, allow_zero=False)
         if clock not in ("auto", "uniform", "h3_latent"):
             raise ValueError("clock must be 'auto', 'uniform', or 'h3_latent'")
-        resolved_clock = (
-            ("h3_latent" if 37 <= t_len <= 102 and (t_len - 2) % 5 == 0 else "uniform")
-            if clock == "auto"
-            else clock
-        )
-        centers = [
-            center(path, time_at(i, t_len, clock=resolved_clock)) for i in range(t_len)
-        ]
+        resolved_codec = _resolve_codec(codec)
+        if resolved_codec is not None and clock == "auto":
+            centers = [
+                center(path, time_at(i, t_len, clock="auto", codec=resolved_codec))
+                for i in range(t_len)
+            ]
+        else:
+            resolved_clock = (
+                (
+                    "h3_latent"
+                    if 37 <= t_len <= 102 and (t_len - 2) % 5 == 0
+                    else "uniform"
+                )
+                if clock == "auto"
+                else clock
+            )
+            centers = [
+                center(path, time_at(i, t_len, clock=resolved_clock))
+                for i in range(t_len)
+            ]
         boxes = None
     elif arity == 2:
         if len(path) != t_len:
@@ -485,6 +580,8 @@ def schedule_map(
     temporal=None,
     change=None,
     reduce=None,
+    codec=None,
+    patch_size=None,
     device=None,
 ):
     """Compose a continuous spatio-temporal schedule g(t, h, w) in [0, 1].
@@ -492,8 +589,9 @@ def schedule_map(
     Each entry in `layers` is either a THW (or broadcastable 3D) tensor combined with
     elementwise maximum, or a `(op, tensor)` pair with `op` in `('max', 'min', 'mul',
     'replace')`. Optionally modulate by `temporal` (1D or 3D), apply pixel-time
-    `change` via `time_ramp`, or reduce to H3's 2x2 patch grid via `reduce`.
+    `change` via `time_ramp`, or reduce to a patch grid via `reduce`.
     """
+    resolved_codec = _resolve_codec(codec)
     t_len, h, w = _positive_shape(shape, 3, "shape")
     base_v = _unit_float(base, "base")
     grid = torch.full((t_len, h, w), base_v, device=device, dtype=torch.float32)
@@ -545,11 +643,20 @@ def schedule_map(
         grid = grid * mod
 
     if change is not None:
-        grid = time_ramp(grid, change)
+        grid = time_ramp(grid, change, codec=resolved_codec)
 
     grid = validate_schedule(grid, shape=(t_len, h, w))
     if reduce is not None:
-        return patch_schedule(grid, reduce=reduce)
+        resolved_patch = (
+            patch_size
+            if patch_size is not None
+            else (
+                resolved_codec.grid_patch_size[1:]
+                if resolved_codec is not None
+                else (2, 2)
+            )
+        )
+        return patch_schedule(grid, reduce=reduce, patch_size=resolved_patch)
     return grid
 
 
