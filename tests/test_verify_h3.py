@@ -640,6 +640,11 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
                     weights_before=sha,
                     weights_after=sha,
                     events=[{"step": s} for s in range(steps_used)],
+                    guided_cells={
+                        "editable": 2112,
+                        "total": 14208,
+                        "locked_unchanged": True,
+                    },
                 )
             return SimpleNamespace(
                 metrics=metrics,
@@ -685,6 +690,11 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
         # steps=0 passes VAE-only isolation; steps=16 fails acceptance on border streaks!
         self.assertTrue(res0["checks_met"])
         self.assertFalse(res16["checks_met"])
+        self.assertIsNone(res0["guided_cells"])
+        self.assertEqual(
+            res16["guided_cells"],
+            {"editable": 2112, "total": 14208, "locked_unchanged": True},
+        )
 
     def test_check_border_outpaint_rejects_clamped_streaks_and_passes_textured_borders(
         self,
@@ -1090,15 +1100,28 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
                 preview_existed_before_render.append(
                     (folder / "review" / "preview.png").is_file()
                 )
-                captured_redraws.append(kwargs.get("redraw"))
+                redraw_arg = kwargs.get("redraw")
+                captured_redraws.append(redraw_arg)
+                metrics = {
+                    "weights_before": sha,
+                    "weights_after": sha,
+                    "encoder": {"weights_before": sha, "weights_after": sha},
+                    "events": [{"step": s} for s in range(16)],
+                    "audio_source": "silent",
+                }
+                if redraw_arg is not None:
+                    metrics["redraw"] = {
+                        "prompt": redraw_arg.prompt,
+                        "strength": redraw_arg.strength,
+                        "shadow_halo": redraw_arg.shadow_halo,
+                    }
+                    metrics["guided_cells"] = {
+                        "editable": 1440,
+                        "total": 14208,
+                        "locked_unchanged": True,
+                    }
                 return SimpleNamespace(
-                    metrics={
-                        "weights_before": sha,
-                        "weights_after": sha,
-                        "encoder": {"weights_before": sha, "weights_after": sha},
-                        "events": [{"step": s} for s in range(16)],
-                        "audio_source": "silent",
-                    },
+                    metrics=metrics,
                     save=lambda path: path / "video.mp4",
                 )
 
@@ -1139,16 +1162,77 @@ class VerifyH3GuardrailsAndComparisonTests(unittest.TestCase):
             plan_json = json.loads((folder / "plan.json").read_text())
             return report, plan_json, preview_existed_before_render
 
-        # 1. Clean tracking on planned path passes, uses strength=1.0, 5 dense anchors, and writes preview pre-render.
+        # 1. Clean tracking on planned path passes, uses strength=1.0 + shadow_halo=1,
+        #    records guided_cells telemetry, 5 dense anchors, and writes preview pre-render.
         rep_ok, plan_ok, pre_ok = run_case(lambda p: p.copy())
         self.assertTrue(rep_ok["checks_met"], msg=rep_ok)
         self.assertEqual(pre_ok, [True])
         self.assertEqual(captured_redraws[-1].strength, 1.0)
+        self.assertEqual(captured_redraws[-1].shadow_halo, 1)
+        self.assertEqual(rep_ok["shadow_halo"], 1)
+        self.assertEqual(
+            rep_ok["guided_cells"],
+            {"editable": 1440, "total": 14208, "locked_unchanged": True},
+        )
         target_frames = [t["frame"] for t in plan_ok["goal"]["targets"]]
         self.assertEqual(target_frames, [0, n // 4, n // 2, (3 * n) // 4, n - 1])
         self.assertAlmostEqual(rep_ok["max_target_error_px"], 0.0, places=5)
         self.assertAlmostEqual(rep_ok["p95_target_error_px"], 0.0, places=5)
         self.assertAlmostEqual(rep_ok["mean_target_error_px"], 0.0, places=5)
+
+        # 1b. Zero-step VAE isolation omits Redraw and stamps shadow_halo=0, guided_cells=None.
+        tmp0 = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder0 = tmp0 / "object0"
+        folder0.mkdir()
+        scene0 = verify_h3.Scene(frames, subjects={"lead": matte}, device="cpu")
+        with (
+            patch.object(
+                scene0,
+                "render",
+                return_value=SimpleNamespace(
+                    metrics={
+                        "encoder": {"weights_before": sha, "weights_after": sha},
+                        "audio_source": "silent",
+                    },
+                    save=lambda path: path / "video.mp4",
+                ),
+            ),
+            patch.object(
+                verify_h3,
+                "observe_motion",
+                side_effect=lambda *a, **kw: {
+                    "complete": True,
+                    "observed": [
+                        [x, y]
+                        for _, x, y in json.loads((folder0 / "plan.json").read_text())[
+                            "target"
+                        ]
+                    ],
+                    "plan": {"passed": True},
+                    "evaluation": {"passed": True, "reasons": [], "targets": []},
+                },
+            ),
+            patch.object(
+                verify_h3,
+                "_probe_streams",
+                return_value={"probed": True, "has_audio": False},
+            ),
+        ):
+            rep0 = verify_h3._motion_check(
+                scene0,
+                scene0.find("lead"),
+                folder0,
+                lambda: None,
+                lambda: None,
+                rebound=False,
+                path_mode="along-track",
+                contact=None,
+                steps=0,
+                prompt="clean highway",
+            )
+        self.assertTrue(rep0["checks_met"], msg=rep0)
+        self.assertEqual(rep0["shadow_halo"], 0)
+        self.assertIsNone(rep0["guided_cells"])
 
         # 2. Single mid-clip spike (55 px at frame n // 8, off all 5 anchors!) fails dense max_target_error_px > 42.
         def spike_mid(planned):

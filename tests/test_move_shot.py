@@ -172,6 +172,58 @@ class ObjectShot(unittest.TestCase):
         self.assertFalse(release[:, 0:2, 0:2].any())
         self.assertFalse(release[:, 2:4, 4:6].any())
 
+    def test_motion_release_shadow_halo_unlocks_cast_and_contact_rings_while_locking_cores(
+        self,
+    ):
+        from lsp.ops import _align_release_to_patches
+
+        # 256x384 -> 16x24 cells (8x12 patches of 2x2).
+        # Source sits at single cell (6, 4) inside patch (6:8, 4:6);
+        # destination sits at single cell (6, 16) inside patch (6:8, 16:18);
+        # protected region sits adjacent to destination at patch (4:6, 16:18).
+        src = torch.zeros(8, 256, 384)
+        src[:, 96:112, 64:80] = 1
+        dst = torch.zeros_like(src)
+        dst[:, 96:112, 256:272] = 1
+        lock = torch.zeros_like(src)
+        lock[:, 64:80, 256:272] = 1
+        support = motion_support(src, dst, lock)
+
+        rel1 = motion_release(support, dst, lock, 17, 124, 0.75)
+        rel0 = motion_release(support, dst, lock, 17, 124, 0.75, shadow_halo=0)
+        rel2 = motion_release(support, dst, lock, 17, 124, 0.75, shadow_halo=2)
+
+        for rel in (rel0, rel1, rel2):
+            self.assertTrue(torch.equal(_align_release_to_patches(rel), rel))
+            # Destination core patch (6:8, 16:18) and protected patch (4:6, 16:18) stay 100% locked!
+            self.assertFalse(rel[:, 6:8, 16:18].any())
+            self.assertFalse(rel[:, 4:6, 16:18].any())
+
+        # shadow_halo=1 unlocks FULL 1-patch (2-cell / 32px) ring on all 4 sides + diagonals
+        # around BOTH vacated (6:8, 4:6) -> (4:10, 2:8) AND destination (6:8, 16:18) -> (4:10, 14:20) \ locked!
+        self.assertTrue((rel1[5:8, 4:10, 2:8] == 0.75).all())
+        self.assertTrue((rel1[5:8, 4:6, 14:16] == 0.75).all())
+        self.assertTrue((rel1[5:8, 4:6, 18:20] == 0.75).all())
+        self.assertTrue((rel1[5:8, 6:8, 14:16] == 0.75).all())
+        self.assertTrue((rel1[5:8, 6:8, 18:20] == 0.75).all())
+        self.assertTrue((rel1[5:8, 8:10, 14:20] == 0.75).all())
+        # Far background outside the 1-patch ring remains locked.
+        self.assertFalse(rel1[:, 0:4, :].any())
+        self.assertFalse(rel1[:, 10:, :].any())
+        self.assertFalse(rel1[:, :, 8:14].any())
+
+        # shadow_halo=0 preserves legacy 3x3 cell dilation (does NOT reach lower/right rings (8:10, *) or (*, 18:20)).
+        self.assertFalse(rel0[:, 8:10, 2:8].any())
+        self.assertFalse(rel0[:, 8:10, 14:20].any())
+        self.assertFalse(rel0[:, 6:8, 18:20].any())
+        self.assertGreater(int((rel1 > 0).sum()), int((rel0 > 0).sum()))
+        self.assertGreater(int((rel2 > 0).sum()), int((rel1 > 0).sum()))
+
+        # Invalid shadow_halo fails closed.
+        for bad in (-1, 5, 99, True, False, 1.5, None):
+            with self.assertRaisesRegex(ValueError, "shadow_halo"):
+                motion_release(support, dst, lock, 17, 124, 0.75, shadow_halo=bad)
+
     def test_specks_do_not_drag_the_background(self):
         track = np.zeros((4, 64, 96), np.float32)
         track[:, 26:38, 12:32] = 1

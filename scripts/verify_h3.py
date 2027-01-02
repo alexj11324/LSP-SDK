@@ -619,6 +619,7 @@ def _camera_check(
             )
         ),
         "steps": steps,
+        "guided_cells": result.metrics.get("guided_cells"),
         "integrity": integrity,
         "audio_source": result.metrics.get("audio_source"),
         "streams": _probe_streams(media),
@@ -751,12 +752,14 @@ def _motion_check(
     xy = planned["xy"]
     direction = planned["direction"]
     tick = planned["tick"]
+    shadow_halo = 1
     kwargs = {"vae": get_vae()}
     if steps > 0:
         kwargs["redraw"] = Redraw(
             prompt=prompt,
             strength=1.0,
             steps=steps,
+            shadow_halo=shadow_halo,
         )
         kwargs["runtime"] = get_runtime()
         kwargs["max_steps"] = steps
@@ -772,10 +775,18 @@ def _motion_check(
     _save_json(folder / "observed.json", measured)
     evaluation = measured["evaluation"]
     integrity = _check_runtime_integrity(result, steps=steps)
+    redraw_meta = result.metrics.get("redraw")
+    effective_halo = (
+        redraw_meta["shadow_halo"]
+        if isinstance(redraw_meta, dict) and "shadow_halo" in redraw_meta
+        else (shadow_halo if steps > 0 else 0)
+    )
     report = {
         "checks_met": bool(evaluation["passed"] and integrity["passed"]),
         "preview_image": planned["preview_image"],
         "steps": steps,
+        "shadow_halo": effective_halo,
+        "guided_cells": result.metrics.get("guided_cells"),
         "integrity": integrity,
         "path_mode": "rebound" if rebound else path_mode,
         "audio_source": result.metrics.get("audio_source"),
